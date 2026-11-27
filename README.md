@@ -593,7 +593,7 @@ remove_module()
 f.remove_module("my-module")
 ```
 
-The API `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry(section, key)` returns an entry as stored, so treat it as read only, and `get_entry_keys(section)` lists a section's keys. `match_conditions(conditions, context, options)` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `options["readers"]` answer leaves only the package knows, such as `input`, returning `featurevisor.conditions.MISSING` for no value. Feature and variable leaves reach modules as dependencies, with `dependencyOf` naming the package's entry by `type` and `key`. This is how [schemas](#schemas) read their schemas.
+The API `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry(section, key)` returns an entry as stored, so treat it as read only, and `get_entry_keys(section)` lists a section's keys. `match_conditions(conditions, context, options)` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `options["readers"]` answer leaves only the package knows, such as `input`, returning `featurevisor.conditions.MISSING` for no value. `evaluate({"type": ..., "key": ..., "context": ...}, callback)` evaluates a package's own entry as a getter evaluates a feature: every module's `beforeEvaluation` runs first, with `type` and `key` naming the entry, and the conditions the callback answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The callback's result is returned. Feature and variable leaves reach modules as dependencies, with `dependencyOf` naming the package's entry by `type` and `key`. This is how [schemas](#schemas) read their schemas.
 
 ## Child instance
 
@@ -753,7 +753,7 @@ if not result.valid:
 
 A value can be dicts, lists, strings, numbers, booleans and `None`, or a dataclass, a pydantic model, a tuple or another mapping or sequence, which is converted first. A `bool` is never a number, although Python makes it an `int`. `parse` returns the value when it passes and raises a `SchemaValidationError` with the issues when it does not. `flatten()` on a result or an error groups the messages by field name, such as `displayName` or `items.0.name`, for an error response.
 
-Every call reads the current datafile, so a new datafile takes effect at the next validation. A context passed to `validate` is merged over the instance's, for rules that change by segment.
+Every call reads the current datafile, so a new datafile takes effect at the next validation. A context passed to `validate` is merged over the instance's, for rules that change by segment. Validation runs as the schema's evaluation, so a module's `beforeEvaluation` sees `type` `schema` and the schema's `key`, and context it adds reaches every condition, as it does for flags.
 
 ### Handles
 

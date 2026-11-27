@@ -84,6 +84,36 @@ class ModuleConditionsTests(unittest.TestCase):
         self.assertTrue(api["match_conditions"]([{"feature": "paid"}], {}, {"type": "schema", "key": "signUp"}))
         self.assertEqual(seen, [{"featureKey": "paid", "dependencyOf": {"type": "schema", "key": "signUp"}}])
 
+    def test_evaluate_runs_the_modules_for_the_entry_as_a_getter_does_and_answers_in_one_session(self) -> None:
+        before = []
+        after = []
+
+        def geo_before(options):
+            if options.get("key"):
+                before.append({"type": options["type"], "key": options["key"], "country": options["context"].get("country")})
+            # A module that adds context, as one reading a request's country would.
+            return {**options, "context": {**options["context"], "country": "nl"}}
+
+        def geo_after(evaluation, options):
+            after.append({"featureKey": evaluation.get("featureKey"), "dependencyOf": options.get("dependencyOf")})
+            return evaluation
+
+        api, _ = self.setup_api([{"name": "geo", "beforeEvaluation": geo_before, "afterEvaluation": geo_after}])
+        result = api["evaluate"](
+            {"type": "schema", "key": "signUp", "context": {"country": "de"}},
+            lambda scope: {
+                "country": scope.context["country"],
+                "dutch": scope.match_conditions("dutch"),
+                "paid": scope.match_conditions([{"feature": "paid"}]),
+                "payingDutch": scope.match_conditions("payingDutch"),
+            },
+        )
+
+        self.assertEqual(result, {"country": "nl", "dutch": True, "paid": True, "payingDutch": True})
+        self.assertEqual(before, [{"type": "schema", "key": "signUp", "country": "de"}])
+        # The feature is read once in the evaluation's session, for the entry.
+        self.assertEqual(after, [{"featureKey": "paid", "dependencyOf": {"type": "schema", "key": "signUp"}}])
+
     def test_a_condition_that_cannot_be_answered_reports_evaluation_error(self) -> None:
         api, diagnostics = self.setup_api()
 

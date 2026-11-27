@@ -46,6 +46,41 @@ class SchemasTests(unittest.TestCase):
         self.f = create_featurevisor({"datafile": datafile("1", SCHEMAS), "logLevel": "warn",
                                       "onDiagnostic": lambda diagnostic: self.diagnostics.append(diagnostic["code"])})
 
+    def test_context_a_module_adds_reaches_mutations_issue_entries_and_views_as_it_reaches_flags(self) -> None:
+        seen = []
+
+        def geo(options):
+            seen.append((options.get("type"), options.get("key")))
+            return {**options, "context": {**options["context"], "country": "nl"}}
+
+        dutch = [{"attribute": "country", "operator": "equals", "value": "nl"}]
+        f = create_featurevisor({
+            "datafile": {
+                **datafile("1", {"signUp": {
+                    "hash": "s1", "type": "object",
+                    "properties": {"taxId": {"type": "string"}, "name": {"type": "string"}},
+                    "mutations": [{"key": "dutch", "conditions": dutch,
+                                   "operations": [{"op": "appendUnique", "path": ["required"], "value": "taxId"}]}],
+                    "issues": [{"key": "noAda", "conditions": ["dutch", {"input": "name", "operator": "equals", "value": "Ada"}],
+                                "path": "name", "message": "Pick another name"}],
+                }}),
+                "segments": {"dutch": {"conditions": dutch}},
+            },
+            "logLevel": "fatal",
+            "modules": [{"name": "geo", "beforeEvaluation": geo}],
+        })
+        s = create_schemas(f)
+
+        def codes(result):
+            return [(issue.code, ".".join(str(part) for part in issue.path)) for issue in result.issues]
+
+        self.assertEqual(codes(s.validate("signUp", {"name": "Ada"})), [("required", "taxId")])
+        self.assertEqual(codes(s.validate("signUp", {"name": "Ada", "taxId": "x"})), [("refine", "name")])
+        self.assertTrue(s.get("signUp").with_input({}).at("taxId").constraints.required)
+        # One evaluation per validation and per view, each the schema's own.
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {("schema", "signUp")})
+
     def test_validates_dicts_dataclasses_and_tuples(self) -> None:
         s = create_schemas(self.f)
         self.assertTrue(s.validate("signUp", VALID).valid)

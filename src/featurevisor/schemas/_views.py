@@ -5,18 +5,18 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Sequence
 
-from ._engine import Resolver, has_mutations, matching_mutations, mutated_rules
+from ._engine import Matcher, Resolver, has_mutations, matching_mutations, mutated_rules
 from ._paths import Step
 
 
-def adjuster(resolve: Resolver, context: dict[str, Any], schema: str) -> Callable[[Any, Any], Any]:
-    """Applies a node's mutations whose conditions match the value at it and the context."""
+def adjuster(match: Matcher) -> Callable[[Any, Any], Any]:
+    """Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation."""
 
     def adjust(node: Any, value: Any) -> Any:
         if not has_mutations(node):
             return node
         try:
-            return mutated_rules(node, matching_mutations(node, value, context, resolve, schema))
+            return mutated_rules(node, matching_mutations(node, value, match))
         except Exception:  # noqa: BLE001
             return node
 

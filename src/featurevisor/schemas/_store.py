@@ -48,7 +48,7 @@ class Store(Resolver):
             remove = f.add_module(FeaturevisorModule({"setup": api.update}))
         self._holds_name = takes_name
         self._remove = remove
-        if "get_entry" not in api or "match_conditions" not in api:
+        if "get_entry" not in api or "evaluate" not in api:
             self.close()
             raise RuntimeError("featurevisor.schemas needs a featurevisor whose modules can read datafile sections.")
         self.api = api
@@ -95,9 +95,14 @@ class Store(Resolver):
             self._compiled[key] = (node, validate)
         return node, validate
 
-    def match(self, conditions: Any, context: dict[str, Any], input_reader: Callable[[str], Any], schema: str) -> bool:
-        # Conditions read through the SDK, so a segment means in a schema what it means in a flag.
-        return self.api["match_conditions"](conditions, context, {"type": "schema", "key": schema, "readers": {"input": input_reader}})
+    def evaluate(self, schema: str, context: dict[str, Any] | None, callback: Callable[[dict[str, Any], Any], Any]) -> Any:
+        """Runs the callback in the schema's package evaluation, so modules see it as they
+        see a getter, and its conditions read the context they leave. Conditions read
+        through the SDK, so a segment means in a schema what it means in a flag."""
+        return self.api["evaluate"](
+            {"type": "schema", "key": schema, "context": context or {}},
+            lambda scope: callback(scope.context, lambda conditions, reader: scope.match_conditions(conditions, {"input": reader})),
+        )
 
     def _once(self, key: str) -> bool:
         with self._lock:

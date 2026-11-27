@@ -15,6 +15,10 @@ from ._patterns import compile_pattern
 from ._types import SchemaIssue
 
 
+Matcher = Callable[[Any, Callable[[str], Any]], bool]
+"""Answers a schema's conditions in its package evaluation, with input leaves reading the value at the node."""
+
+
 @dataclass
 class Run:
     """One validation: where issues go and how they are worded."""
@@ -30,9 +34,11 @@ class Run:
     """How many issues of shape were found, which hold back the issues of every object around them."""
     depth: int = 0
     """How many references the walk follows at this point, which only a value nested as deep can need."""
+    match: Matcher | None = None
+    """Answers conditions in the schema's package evaluation, with the context its modules leave."""
 
     def trial_run(self) -> Run:
-        return Run(self.schema, self.sources, self.translate, trial=True, shape=self.shape, depth=self.depth)
+        return Run(self.schema, self.sources, self.translate, trial=True, shape=self.shape, depth=self.depth, match=self.match)
 
 
 @dataclass
@@ -50,7 +56,6 @@ class Resolver(Protocol):
     def resolve(self, key: str) -> tuple[dict[str, Any], Validator] | None: ...
     def node(self, key: str) -> dict[str, Any] | None: ...
     def reference_too_deep(self, schema: str) -> None: ...
-    def match(self, conditions: Any, context: dict[str, Any], input_reader: Callable[[str], Any], schema: str) -> bool: ...
     def unsupported_pattern(self, pattern: str) -> None: ...
     def mutation_failed(self, schema: str, error: Exception) -> None: ...
 
@@ -488,14 +493,14 @@ def has_mutations(node: Any) -> bool:
     return isinstance(node, dict) and isinstance(node.get("mutations"), list) and bool(node["mutations"])
 
 
-def matching_mutations(node: dict[str, Any], value: Any, context: dict[str, Any], resolve: Resolver, schema: str) -> str:
+def matching_mutations(node: dict[str, Any], value: Any, match: Matcher) -> str:
     """Which of a node's mutations match the value at it, as an id such as "0,2,"."""
     # input reads the value at this node, so a mutation in address reads the address's own fields.
     reader = lambda path: read_input(value, path)  # noqa: E731
     return "".join(
         f"{index},"
         for index, mutation in enumerate(node["mutations"])
-        if resolve.match(mutation.get("conditions") if isinstance(mutation, dict) else None, context, reader, schema)
+        if match(mutation.get("conditions") if isinstance(mutation, dict) else None, reader)
     )
 
 
@@ -520,7 +525,7 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
     lock = threading.Lock()
 
     def validate(value: Any, run: Run, at: Position) -> None:
-        mutation_id = matching_mutations(node, value, run.sources.info.context, resolve, run.schema)
+        mutation_id = matching_mutations(node, value, run.match)
         with lock:
             variant = variants.get(mutation_id)
         if variant is None:
@@ -576,7 +581,7 @@ def _compile_issues(node: dict[str, Any], rules: Validator, resolve: Resolver) -
             return
         reader = lambda path: read_input(value, path)  # noqa: E731
         for entry in entries:
-            if not isinstance(entry, dict) or not resolve.match(entry.get("conditions"), run.sources.info.context, reader, run.schema):
+            if not isinstance(entry, dict) or not run.match(entry.get("conditions"), reader):
                 continue
             parts = entry["path"].split(".") if entry.get("path") else []
             scopes = list(at.lookup.scopes)

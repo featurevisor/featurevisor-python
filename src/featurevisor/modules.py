@@ -6,6 +6,23 @@ from typing import Any, Callable
 DiagnosticHandler = Callable[[dict[str, Any]], None]
 
 
+class PackageEvaluationScope:
+    """What a package evaluation's callback reads with: the context after every
+    module's beforeEvaluation, as a getter's conditions see it, and conditions
+    answered with it in the evaluation's one dependency session."""
+
+    def __init__(self, context: dict[str, Any], match: Callable[..., bool]) -> None:
+        self.context = context
+        self._match = match
+
+    def match_conditions(self, conditions: Any, readers: dict[str, Callable[[str], Any]] | None = None) -> bool:
+        """Answers conditions as the module API's match_conditions does, with
+        readers for leaves only the package knows, such as "input"."""
+        return self._match(conditions, readers)
+
+    matchConditions = match_conditions
+
+
 class FeaturevisorModule:
     def __init__(self, options: dict[str, Any] | None = None) -> None:
         options = options or {}

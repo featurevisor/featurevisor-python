@@ -18,7 +18,7 @@ from .events import get_changed_sections
 from .normalize import normalize_datafile, InvalidConditions, ConditionsParseFailure
 from .diagnostics import DEFAULT_LOG_LEVEL, LOG_LEVELS, _EvaluationDiagnostics, should_report, write_diagnostic_to_console
 from .mutations import _array_index, apply_variable_operations
-from .modules import FeaturevisorModule, ModulesManager
+from .modules import FeaturevisorModule, ModulesManager, PackageEvaluationScope
 from .types import DatafileContent, LogLevel
 
 empty_datafile: DatafileContent = {"schemaVersion": "2", "revision": "unknown", "segments": {}, "features": {}, "variables": {}}
@@ -376,7 +376,7 @@ class Featurevisor:
         session = dependencies["_evaluationSession"]
         nested = {key: value for key, value in dependencies.items()
                   if key not in {"type", "featureKey", "variableKey", "defaultVariableValue",
-                                 "defaultVariationValue", "dependencyOf", "dependencyPurpose"}}
+                                 "defaultVariationValue", "dependencyOf", "dependencyPurpose", "key"}}
         if reference.get("feature") is None and type_ == "variable":
             result = self._evaluate_global_variable(reference["variable"], dependencies["context"], {
                 "__featurevisor_session": session, "__dependency_of": session.parent(),
@@ -720,6 +720,7 @@ class Featurevisor:
             "get_entry_keys": self._get_entry_keys,
             "matchConditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
             "match_conditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
+            "evaluate": lambda request, callback: self._evaluate_package(request, callback, module),
         }
 
     def _get_entry(self, section: str, key: str) -> Any:
@@ -750,6 +751,52 @@ class Featurevisor:
                 "originalError": error, "details": {"type": type_, **({"key": key} if key is not None else {})},
             }, module)
             return False
+
+    def _evaluate_package(self, request, callback, module: FeaturevisorModule):
+        """A package's own entry, evaluated as a getter evaluates a feature: the
+        request's context is merged over the instance's, and every module's
+        beforeEvaluation runs in registration order with options whose "type" is
+        the request's, such as "schema", and whose "key" is its key. The callback
+        reads with the context that results, and every condition it matches
+        answers in this one dependency session, with the entry as the requester
+        of feature and variable leaves. A module that raises reports
+        evaluation_error, and the evaluation goes on with the options before the
+        modules. The callback's result is returned as it is."""
+        type_ = request.get("type")
+        key = request.get("key")
+        identity = {"type": type_, **({"key": key} if key is not None else {})}
+        details = dict(identity)
+        dependencies = self._get_evaluation_dependencies(request.get("context") or {})
+        session = dependencies["_evaluationSession"]
+        # One session for every condition the package answers in this evaluation.
+        with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity):
+            session.retain(dependencies)
+            evaluated = {**dependencies, "type": type_, "key": key}
+            if self.modules_manager.modules:
+                private = {name: value for name, value in evaluated.items()
+                           if name == "_evaluationSession" or name.startswith("__featurevisor_")}
+                public = {name: value for name, value in evaluated.items() if name not in private}
+                try:
+                    evaluated = {**self.modules_manager.run_before_evaluation_modules(public, session.retain), **private}
+                    session.retain(evaluated)
+                except Exception as error:
+                    self.report_diagnostic({
+                        "level": "error", "code": "evaluation_error", "message": "beforeEvaluation failed",
+                        "originalError": error, "details": details,
+                    }, module)
+            refresh_evaluation_state(evaluated)
+
+            def match(conditions, readers=None) -> bool:
+                try:
+                    return self._package_conditions_are_matched(conditions, evaluated, readers or {})
+                except Exception as error:
+                    self.report_diagnostic({
+                        "level": "error", "code": "evaluation_error", "message": "matchConditions failed",
+                        "originalError": error, "details": details,
+                    }, module)
+                    return False
+
+            return callback(PackageEvaluationScope(evaluated["context"], match))
 
     def _package_conditions_are_matched(self, conditions, dependencies, readers) -> bool:
         """A package's conditions, such as a schema mutation's: groups, JSON text and

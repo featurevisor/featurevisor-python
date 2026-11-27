@@ -114,8 +114,8 @@ class SchemaHandle:
         once. A check that is a coroutine function reports refineError here, so
         await avalidate where the handle has one."""
         input_ = plain(value)
-        run = self._run(context)
-        located = self._apply_rules(input_, run)
+        # The rules run in the schema's evaluation, and checks in code after it.
+        run, located = self._evaluated(context, lambda run: (run, self._apply_rules(input_, run)))
         checks = self._checks() if located else []
         if not checks:
             return ValidationResult(value, tuple(run.issues))
@@ -144,8 +144,8 @@ class SchemaHandle:
         """Validates a value, awaiting every check in code, which run concurrently. A
         cancelled task cancels them."""
         input_ = plain(value)
-        run = self._run(context)
-        located = self._apply_rules(input_, run)
+        # The rules run in the schema's evaluation, and checks in code after it.
+        run, located = self._evaluated(context, lambda run: (run, self._apply_rules(input_, run)))
         checks = self._checks() if located else []
         if not checks:
             return ValidationResult(value, tuple(run.issues))
@@ -173,9 +173,11 @@ class SchemaHandle:
 
     def validate_rules(self, value: Any, context: Mapping[str, Any] | None = None) -> ValidationResult:
         """The schema's own rules, without checks in code."""
-        run = self._run(context)
-        self._apply_rules(plain(value), run)
-        return ValidationResult(value, tuple(run.issues))
+        def rules(run: Run) -> ValidationResult:
+            self._apply_rules(plain(value), run)
+            return ValidationResult(value, tuple(run.issues))
+
+        return self._evaluated(context, rules)
 
     def is_valid(self, value: Any, context: Mapping[str, Any] | None = None) -> bool:
         return self.validate(value, context).valid
@@ -202,15 +204,20 @@ class SchemaHandle:
     def _passes(check: _Check, answer: Any) -> bool:
         return answer is True if check.kind == "refine" else _found(answer)
 
-    def _run(self, given: Mapping[str, Any] | None) -> Run:
-        # A view's context, with one given to the call merged over it.
+    def _evaluated(self, given: Mapping[str, Any] | None, callback: Callable[[Run], Any]) -> Any:
+        """Runs the callback with a run in the schema's package evaluation, so modules see it
+        and its conditions read the context they leave. A view's context comes first, with
+        one given to the call merged over it."""
         merged = dict(given) if given else None
         if self._view is not None and self._view.context:
             merged = {**self._view.context, **(given or {})}
-        f = self._store.f
-        info = MessageInfo(lambda: f.get_context(merged))
-        sources = Sources(self._form, self._schemas._messages, info)
-        return Run(self.key, sources, self._schemas._translate)
+
+        def run(context: dict[str, Any], match: Any) -> Any:
+            info = MessageInfo(lambda: context)
+            sources = Sources(self._form, self._schemas._messages, info)
+            return callback(Run(self.key, sources, self._schemas._translate, match=match))
+
+        return self._store.evaluate(self.key, merged, run)
 
     def _locate(self, value: Any, run: Run) -> tuple[Validator, Any, Lookup] | None:
         """Where this handle's field sits in its schema, or None when the datafile lacks
@@ -239,7 +246,7 @@ class SchemaHandle:
             return entry[1], entry[2], entry[3]
         view = self._view
         walk = Walk(place(view.values, self._steps[view.start:], value), view.start,
-                    adjuster(store, run.sources.info.context, self.key))
+                    adjuster(run.match))
         field = locate(store, node, self._steps, walk=walk)
         if field is None:
             return None
@@ -306,10 +313,12 @@ class SchemaHandle:
         root = self._store.resolve(self.key)
         if root is None:
             return []
-        run = self._run(given)
-        run.translate = None
-        root[1](input_value, run, Position([], Lookup([])))
-        return run.issues
+        def rules(run: Run) -> list[SchemaIssue]:
+            run.translate = None
+            root[1](input_value, run, Position([], Lookup([])))
+            return run.issues
+
+        return self._evaluated(given, rules)
 
     def _report_check(self, run: Run, located, code: str, check: _Check, path: list[Any]) -> list[SchemaIssue]:
         _, node, lookup = located
@@ -319,7 +328,7 @@ class SchemaHandle:
         else:
             found = Lookup([*lookup.mpath, *(str(part) for part in path)], list(lookup.scopes))
         params = {"refine": check.key} if check.kind == "refine" else {"optionSource": check.key}
-        reporting = Run(run.schema, run.sources, run.translate)
+        reporting = Run(run.schema, run.sources, run.translate, match=run.match)
         report(reporting, Position(path, found), code, params, path, found, None if code == "refineError" else check.message)
         return reporting.issues
 
@@ -361,11 +370,15 @@ class SchemaHandle:
         if view is None:
             field = locate(store, root[0], self._steps)
             return (field.node, field.required) if field is not None else None
-        adjust = adjuster(store, store.f.get_context(view.context), self.key)
-        field = locate(store, root[0], self._steps, walk=Walk(view.values, view.start, adjust))
-        if field is None:
-            return None
-        return resolve_tree(field.node, field.value, adjust, store), field.required
+        # A view's mutations match in the schema's evaluation, with the view's context.
+        def described(_context: dict[str, Any], match: Any) -> tuple[Any, bool] | None:
+            adjust = adjuster(match)
+            field = locate(store, root[0], self._steps, walk=Walk(view.values, view.start, adjust))
+            if field is None:
+                return None
+            return resolve_tree(field.node, field.value, adjust, store), field.required
+
+        return store.evaluate(self.key, view.context, described)
 
     def _derive(self, kind: str, make: Callable[[Any, bool], Any], otherwise: Any) -> Any:
         store = self._store
@@ -493,7 +506,7 @@ class SchemaHandle:
         return make_option(value, answer if isinstance(answer, dict) else None)
 
     def _source_info(self, given: Mapping[str, Any] | None) -> CheckInfo:
-        return CheckInfo(self._view.values if self._view else None, self._run(given).sources.info.context)
+        return CheckInfo(self._view.values if self._view else None, self._evaluated(given, lambda run: run.sources.info.context))
 
     # Changes
 
