@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--target", type=nonempty_value, action="append", default=[])
     common.add_argument("--set")
     test_parser = subparsers.add_parser("test", parents=[common], allow_abbrev=False)
-    test_parser.add_argument("--entity-type", "--entityType", dest="entityType", choices=("feature", "segment", "variable", "scenario"))
+    test_parser.add_argument("--entity-type", "--entityType", dest="entityType", choices=("feature", "segment", "variable", "scenario", "schema"))
     test_parser.add_argument("--json", action="store_true")
     test_parser.add_argument("--pretty", action="store_true")
     test_parser.add_argument("--case", dest="case_id")

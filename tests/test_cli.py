@@ -259,7 +259,7 @@ class CLITests(unittest.TestCase):
             self.assertEqual(project.list_tests(key_pattern="ready"), valid["tests"])
             self.assertEqual(
                 run.call_args.args,
-                ("list", "--tests", "--execution-protocol", "--json", "--keyPattern=ready"),
+                ("list", "--tests", "--execution-protocol", "--json", "--with-schemas", "--keyPattern=ready"),
             )
 
     def test_target_datafile_cache_key(self) -> None:
@@ -930,7 +930,7 @@ print(json.dumps(value))
             }])
             with open(log_path, encoding="utf-8") as handle:
                 self.assertIn(
-                    "list --tests --execution-protocol --json --case=opaque case",
+                    "list --tests --execution-protocol --json --with-schemas --case=opaque case",
                     handle.read(),
                 )
 
@@ -1097,7 +1097,7 @@ print(json.dumps(value))
             )
             self.assertEqual(malformed_result.returncode, 1, malformed_result.stdout + malformed_result.stderr)
             self.assertIn("scenario spec requires assertions", malformed_result.stdout)
-            self.assertIn("requires exactly one of feature, variable, segment or scenario", malformed_result.stdout)
+            self.assertIn("requires exactly one of feature, variable, segment, scenario or schema", malformed_result.stdout)
 
             with open(log_path, "w", encoding="utf-8"):
                 pass

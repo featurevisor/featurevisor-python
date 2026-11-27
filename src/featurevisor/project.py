@@ -32,6 +32,9 @@ class FeaturevisorProjectError(ValueError):
 
 
 class FeaturevisorProject:
+    lists_schema_specs = True
+    """Whether the Node.js CLI lists schema specs, which one from before them does not."""
+
     def __init__(self, project_directory_path: str | None = None, set_name: str | None = None) -> None:
         self.project_directory_path = pathlib.Path(project_directory_path or os.getcwd())
         self.set_name = set_name
@@ -54,7 +57,10 @@ class FeaturevisorProject:
         return self.run_json("config", "--json", include_set=False)
 
     def list_tests(self, key_pattern: str | None = None, assertion_pattern: str | None = None, entity_type: str | None = None, case_id: str | None = None) -> list[dict[str, Any]]:
+        # Schema specs come too, validated with featurevisor.schemas.
         args = ["list", "--tests", "--execution-protocol", "--json"]
+        if FeaturevisorProject.lists_schema_specs:
+            args.append("--with-schemas")
         if key_pattern:
             args.append(f"--keyPattern={key_pattern}")
         if assertion_pattern:
@@ -64,6 +70,11 @@ class FeaturevisorProject:
         if case_id:
             args.append(f"--case={case_id}")
         result = self.run(*args, check=False)
+        output = (result.stdout or "") + (result.stderr or "")
+        if result.returncode != 0 and "--with-schemas" in args and "Unknown argument" in output and "with-schemas" in output:
+            # A CLI from before schema specs rejects the option, and has none to list.
+            FeaturevisorProject.lists_schema_specs = False
+            result = self.run(*[arg for arg in args if arg != "--with-schemas"], check=False)
         if result.returncode != 0:
             try:
                 payload = json.loads(result.stderr)
