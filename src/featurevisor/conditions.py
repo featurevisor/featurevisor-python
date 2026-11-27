@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -14,13 +15,29 @@ MIN_PORTABLE_DATE = dt.datetime(1, 1, 1, tzinfo=dt.timezone.utc)
 MAX_PORTABLE_DATE = dt.datetime(9999, 12, 31, 23, 59, 59, 999000, tzinfo=dt.timezone.utc)
 
 
-def normalize_portable_regex(pattern: str) -> str:
-    """Use JS ASCII digit and word shorthands without altering Unicode whitespace."""
+_PORTABLE_SPACES = "\\t\\n\\x0b\\f\\r \\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff"
+_PORTABLE_NOT_SPACES = ("\\x00-\\x08\\x0e-\\x1f\\x21-\\x9f\\xa1-\\u167f\\u1681-\\u1fff\\u200b-\\u2027\\u202a-\\u202e"
+                        "\\u2030-\\u205e\\u2060-\\u2fff\\u3001-\\ufefe\\uff00-\\U0010ffff")
+
+
+def normalize_portable_regex(pattern: str, flags: str = "") -> str:
+    """A portable pattern in Python's syntax, meaning what it means in JavaScript with the same flags.
+
+    \\d and \\w are ASCII, \\s is JavaScript's whitespace, a dot refuses only
+    JavaScript's line terminators, and without m a $ matches at the very end,
+    never before a final line break as Python's does.
+    """
+    multiline = "m" in flags
+    dot_all = "s" in flags
     inside = {
         "d": "0-9", "D": r"\x00-\x2F\x3A-\U0010FFFF",
         "w": "A-Za-z0-9_", "W": r"\x00-\x2F\x3A-\x40\x5B-\x5E\x60\x7B-\U0010FFFF",
+        "s": _PORTABLE_SPACES, "S": _PORTABLE_NOT_SPACES,
     }
-    outside = {"d": "[0-9]", "D": "[^0-9]", "w": "(?-i:[A-Za-z0-9_])", "W": "(?-i:[^A-Za-z0-9_])"}
+    outside = {
+        "d": "[0-9]", "D": "[^0-9]", "w": "(?-i:[A-Za-z0-9_])", "W": "(?-i:[^A-Za-z0-9_])",
+        "s": f"[{_PORTABLE_SPACES}]", "S": f"[^{_PORTABLE_SPACES}]",
+    }
     result: list[str] = []
     in_class = False
     index = 0
@@ -31,10 +48,19 @@ def normalize_portable_regex(pattern: str) -> str:
             result.append((inside if in_class else outside).get(escaped, pattern[index:index + 2]))
             index += 2
             continue
-        if char == "[" and not in_class:
+        if in_class:
+            if char == "]":
+                in_class = False
+        elif char == "[":
             in_class = True
-        elif char == "]" and in_class:
-            in_class = False
+        elif char == "$" and not multiline:
+            result.append("\\Z")
+            index += 1
+            continue
+        elif char == "." and not dot_all:
+            result.append("[^\\n\\r\\u2028\\u2029]")
+            index += 1
+            continue
         result.append(char)
         index += 1
     return "".join(result)
@@ -79,11 +105,19 @@ def prepare_conditions(conditions: Any) -> Any:
     return conditions
 
 
+def _binary64(number: int | float) -> float:
+    """A number as JavaScript reads it, a double, so integers above 2^53 compare as JavaScript compares them."""
+    try:
+        return float(number)
+    except OverflowError:
+        return math.inf if number > 0 else -math.inf
+
+
 def _strict_equal(left: Any, right: Any) -> bool:
     if isinstance(left, bool) or isinstance(right, bool):
         return isinstance(left, bool) and isinstance(right, bool) and left == right
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-        return left == right
+        return _binary64(left) == _binary64(right)
     if left is None or right is None:
         return left is None and right is None
     if isinstance(left, str) and isinstance(right, str):
@@ -250,14 +284,15 @@ def _value_is_matched(
         if operator == "notMatches":
             return not get_regex(value, regex_flags).search(context_value)
     if not isinstance(context_value, bool) and not isinstance(value, bool) and isinstance(context_value, (int, float)) and isinstance(value, (int, float)):
+        left, right = _binary64(context_value), _binary64(value)
         if operator == "greaterThan":
-            return context_value > value
+            return left > right
         if operator == "greaterThanOrEquals":
-            return context_value >= value
+            return left >= right
         if operator == "lessThan":
-            return context_value < value
+            return left < right
         if operator == "lessThanOrEquals":
-            return context_value <= value
+            return left <= right
     if operator == "exists":
         return context_value is not MISSING
     if operator == "notExists":

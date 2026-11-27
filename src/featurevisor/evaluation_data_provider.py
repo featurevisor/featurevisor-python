@@ -200,7 +200,7 @@ class _InstanceEvaluationDataProvider:
                 flags |= re.MULTILINE
             if "s" in regex_flags:
                 flags |= re.DOTALL
-            self.regex_cache[key] = re.compile(normalize_portable_regex(regex_string), flags)
+            self.regex_cache[key] = re.compile(normalize_portable_regex(regex_string, regex_flags), flags)
         return self.regex_cache[key]
 
     def all_conditions_are_matched(self, conditions: Any, context: Context) -> bool:
