@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 SEMVER_REGEX = re.compile(
     r"^[v^~<>=]*?([0-9]+)(?:\.([x*]|[0-9]+)(?:\.([x*]|[0-9]+)(?:\.([x*]|[0-9]+))?(?:-([0-9a-z\-]+(?:\.[0-9a-z\-]+)*))?(?:\+[0-9a-z\-]+(?:\.[0-9a-z\-]+)*)?)?)?$",
@@ -61,3 +62,14 @@ def compare_versions(v1: str, v2: str) -> int:
     if p1 or p2:
         return -1 if p1 else 1
     return 0
+
+
+def is_valid_version(version: Any) -> bool:
+    """Whether the version operators can compare a value, as a schema's format "semver" asks."""
+    if not isinstance(version, str):
+        return False
+    try:
+        compare_versions(version, version)
+        return True
+    except Exception:
+        return False

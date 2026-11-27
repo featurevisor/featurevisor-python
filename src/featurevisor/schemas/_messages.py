@@ -1,0 +1,205 @@
+"""How issues are worded: the form's messages, then the schema's, then the application's, then the default."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Sequence
+
+from ._json import is_number, number_text, stringify
+from ._paths import message_path
+from ._types import Message, MessageInfo
+
+
+@dataclass(frozen=True)
+class Scope:
+    """A schema's messages, for issues below base, the depth of the node carrying them."""
+
+    messages: Mapping[str, Any]
+    base: int
+
+
+@dataclass
+class Lookup:
+    """Where an issue's message is looked for: the field's message path, with [] for
+    items and * for an open object's values, the schema messages around it, the
+    field's title and an issue entry's own message."""
+
+    mpath: list[str]
+    scopes: list[Scope] = field(default_factory=list)
+    title: str | None = None
+    own: str | None = None
+
+
+@dataclass(frozen=True)
+class Sources:
+    """What wording an instance and a form bring, for one validation."""
+
+    form: Mapping[str, Mapping[str, Message]]
+    app: Mapping[str, Message]
+    info: MessageInfo
+
+
+SEPARATOR = "\x1f"
+
+
+def form_messages(messages: Mapping[str, Mapping[str, Message]] | None) -> dict[str, dict[str, Message]]:
+    by_path: dict[str, dict[str, Message]] = {}
+    for field_path, codes in (messages or {}).items():
+        by_path.setdefault(SEPARATOR.join(message_path(field_path)), {}).update(codes)
+    return by_path
+
+
+def _navigate(messages: Mapping[str, Any], steps: Sequence[str], start: int) -> Mapping[str, Any] | None:
+    node: Any = messages
+    for step in steps[start:]:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(step)
+    return node if isinstance(node, dict) else None
+
+
+def format_param(value: Any) -> str:
+    if isinstance(value, list):
+        return ", ".join(format_param(item) for item in value)
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if is_number(value):
+        return number_text(value)
+    return stringify(value)
+
+
+_PLACEHOLDER = re.compile(r"\{\{|\}\}|\{([^{}]*)\}")
+
+
+def fill_template(template: str, params: Mapping[str, Any]) -> str:
+    """Fills {name} from params. Lists are joined with commas, and {{ and }} write braces."""
+
+    def replace(match: re.Match[str]) -> str:
+        text = match.group(0)
+        if text == "{{":
+            return "{"
+        if text == "}}":
+            return "}"
+        name = match.group(1)
+        # A name the params lack fills nothing, as undefined does in JavaScript.
+        return format_param(params[name]) if name in params else ""
+
+    return _PLACEHOLDER.sub(replace, template)
+
+
+def _apply(message: Message, params: Mapping[str, Any], info: MessageInfo) -> str:
+    return fill_template(message, params) if isinstance(message, str) else message(params, info)
+
+
+_TYPE_NAMES = {
+    "string": "a string", "integer": "an integer", "number": "a number", "boolean": "a boolean",
+    "object": "an object", "array": "an array", "primitive": "a string, number, boolean or null",
+}
+
+
+def _subject(path: Sequence[Any]) -> str:
+    return "Value" if not path else "Value at " + json.dumps(".".join(str(part) for part in path), ensure_ascii=False)
+
+
+def _param(params: Mapping[str, Any], name: str) -> str:
+    return format_param(params[name]) if name in params else "undefined"
+
+
+def _items(count: Any) -> str:
+    return "item" if is_number(count) and count == 1 else "items"
+
+
+def default_message(code: str, params: Mapping[str, Any], path: Sequence[Any]) -> str:
+    """The default wording of each issue, in lint's English."""
+    at = _subject(path)
+    if code == "type":
+        kind = params.get("type")
+        name = _TYPE_NAMES.get(kind, format_param(kind)) if isinstance(kind, str) else format_param(kind)
+        return f"{at} must be {name} (got {_param(params, 'received')})."
+    if code == "const":
+        return f"{at} must equal {stringify(params.get('const'))}."
+    if code == "enum":
+        listed = params.get("titles", params.get("options"))
+        # An option source's lookup knows no list to name.
+        if not isinstance(listed, list):
+            return f"{at} is not one of its choices."
+        names = [option if isinstance(option, str) else stringify(option) for option in listed]
+        return f"{at} must be one of {', '.join(names)}."
+    if code == "minimum":
+        return f"{at} must be at least {_param(params, 'minimum')} (got {_param(params, 'value')})."
+    if code == "maximum":
+        return f"{at} must be at most {_param(params, 'maximum')} (got {_param(params, 'value')})."
+    if code == "minLength":
+        return f"{at} must be at least {_param(params, 'minLength')} characters long (got {_param(params, 'length')})."
+    if code == "maxLength":
+        return f"{at} must be at most {_param(params, 'maxLength')} characters long (got {_param(params, 'length')})."
+    if code == "pattern":
+        return f"{at} does not match the expected pattern."
+    if code == "format":
+        if params.get("format") == "date-time":
+            return f"{at} must be a timestamp such as 2026-01-31T09:00:00Z."
+        return f"{at} must be a version such as 1.2.3."
+    if code == "minItems":
+        return f"{at} must have at least {_param(params, 'minItems')} {_items(params.get('minItems'))} (got {_param(params, 'count')})."
+    if code == "maxItems":
+        return f"{at} must have at most {_param(params, 'maxItems')} {_items(params.get('maxItems'))} (got {_param(params, 'count')})."
+    if code == "uniqueItems":
+        return f"{at} must not repeat items (item {_param(params, 'index')} repeats an earlier one)."
+    if code == "required":
+        return f"{at} is required."
+    if code == "additionalProperties":
+        return f"{at} is not allowed."
+    if code == "oneOf":
+        if params.get("matches") == 0:
+            return f"{at} does not match any of the allowed shapes."
+        return f"{at} must match exactly one of the allowed shapes (matched {_param(params, 'matches')})."
+    if code == "refine":
+        return f"{at} is not valid."
+    if code == "refineError":
+        return f"{at} could not be checked."
+    if code == "schemaNotFound":
+        if "field" in params:
+            return f"Field {stringify(params['field'])} was not found in schema {stringify(params.get('schema'))}."
+        return f"Schema {stringify(params.get('schema'))} was not found."
+    return f"{at} is not valid."
+
+
+_LIST_PLACEHOLDER = re.compile(r"\{(options|titles)\}")
+
+
+def _fits(message: Any, listless: bool) -> bool:
+    return not listless or not isinstance(message, str) or not _LIST_PLACEHOLDER.search(message)
+
+
+def choose_message(code: str, params: Mapping[str, Any], path: Sequence[Any], lookup: Lookup,
+                   sources: Sources, own_message: str | None = None) -> str:
+    """The message an issue carries, the first of: a check's own message, the form's
+    for the field, the schema's from the outside in, an issue entry's own, the
+    application's for the code, and the default. A message is for the field it
+    names, never for fields inside it."""
+    if own_message is not None:
+        return fill_template(own_message, params)
+    # An option source's enum names no list, so a wording that fills one in is passed over.
+    listless = code == "enum" and "options" not in params and "titles" not in params
+    form = sources.form.get(SEPARATOR.join(lookup.mpath), {}).get(code)
+    if form is not None and _fits(form, listless):
+        return _apply(form, params, sources.info)
+    for scope in lookup.scopes:
+        if scope.base > len(lookup.mpath):
+            continue
+        messages = _navigate(scope.messages, lookup.mpath, scope.base)
+        template = messages.get(code) if messages else None
+        if isinstance(template, str) and _fits(template, listless):
+            return fill_template(template, params)
+    if lookup.own is not None and _fits(lookup.own, listless):
+        return fill_template(lookup.own, params)
+    app = sources.app.get(code)
+    if app is not None and _fits(app, listless):
+        return _apply(app, params, sources.info)
+    return default_message(code, params, path)

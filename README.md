@@ -47,6 +47,10 @@ The package name is `featurevisor`, and it targets Python 3.10+.
 - [Child instance](#child-instance)
 - [Close](#close)
 - [OpenFeature](#openfeature)
+- [Schemas](#schemas)
+  - [Handles](#handles)
+  - [Messages](#messages)
+  - [Checks in code](#checks-in-code)
   - [Installation](#installation-1)
   - [Provider setup](#provider-setup)
   - [Flag key mapping](#flag-key-mapping)
@@ -589,6 +593,8 @@ remove_module()
 f.remove_module("my-module")
 ```
 
+The API `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry(section, key)` returns an entry as stored, so treat it as read only, and `get_entry_keys(section)` lists a section's keys. `match_conditions(conditions, context, options)` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `options["readers"]` answer leaves only the package knows, such as `input`, returning `featurevisor.conditions.MISSING` for no value. Feature and variable leaves reach modules as dependencies, with `dependencyOf` naming the package's entry by `type` and `key`. This is how [schemas](#schemas) read their schemas.
+
 ## Child instance
 
 A child snapshots the parent keys that exist when it is spawned. Child values win for those keys. Parent keys introduced later are still inherited. Calling `close()` removes both child-owned listeners and subscriptions delegated to the parent.
@@ -726,6 +732,80 @@ The caller owns an instance passed this way. Provider shutdown does not close it
 An invalid initial datafile in an owned instance fails `set_provider_and_wait` with `ParseError`, independently of `logLevel`. A valid datafile update clears the error and emits readiness. Supplied diagnostic callbacks keep their normal filtering. Shutdown removes provider subscriptions and closes only an owned instance.
 
 See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeature/) for resolution reasons, errors, metadata, tracking, lifecycle, and providers for other languages.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/) a datafile carries, such as a sign up form's request, with the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript. They are the `featurevisor.schemas` subpackage, installed with the SDK and needing nothing more:
+
+```python
+from featurevisor import create_featurevisor
+from featurevisor.schemas import create_schemas
+
+f = create_featurevisor({"datafile": datafile})
+s = create_schemas(f)
+
+result = s.validate("signUp", request)
+
+if not result.valid:
+    for issue in result.issues:
+        print(issue.field, issue.message)
+```
+
+A value can be dicts, lists, strings, numbers, booleans and `None`, or a dataclass, a pydantic model, a tuple or another mapping or sequence, which is converted first. A `bool` is never a number, although Python makes it an `int`. `parse` returns the value when it passes and raises a `SchemaValidationError` with the issues when it does not. `flatten()` on a result or an error groups the messages by field name, such as `displayName` or `items.0.name`, for an error response.
+
+Every call reads the current datafile, so a new datafile takes effect at the next validation. A context passed to `validate` is merged over the instance's, for rules that change by segment.
+
+### Handles
+
+`s.get("signUp")` returns a schema's handle, and `at(path)` a field's, such as `address.city` or `items[].name`. A handle describes what its rules imply for rendering a form:
+
+```python
+sign_up = s.get("signUp")
+
+sign_up.field_keys                     # ["accountType", "displayName", "taxId"], in the schema's order
+sign_up.at("displayName").constraints  # required, min_length and max_length
+sign_up.at("accountType").options      # personal and business, with their titles
+sign_up.at("accountType").kind         # "select"
+```
+
+`constraints.attributes()` gives them as HTML attributes, such as `required` and `maxlength`, for a template. `with_input(values)` returns the same handle for the values a form has so far, so its members describe the rules every matching mutation sets, such as a VAT number that becomes required for a business account.
+
+### Messages
+
+Issues are worded by the form's messages, then the schema's, then the application's, then a default in English:
+
+```python
+s = create_schemas(
+    f,
+    messages={"required": "{title} is required"},
+    translate=lambda issue, info: translations.get(issue.code),
+)
+```
+
+A message can also be a function of the params and the info. A translator returning `None` keeps the chosen message.
+
+### Checks in code
+
+Refinements check what rules cannot express, and option sources check a value against choices from the application. Both run after the rules, only where the rules found nothing:
+
+```python
+from featurevisor.schemas import OptionSource, Refinement
+
+async def username_is_free(value, info):
+    return await users.is_free(value)
+
+sign_up = s.get(
+    "signUp",
+    refine=[Refinement("usernameFree", username_is_free, path="username")],
+    option_sources=[OptionSource("cities", "city", lookup=lambda value, info: cities.find(value))],
+)
+
+result = await sign_up.avalidate(request)
+```
+
+`avalidate` awaits every check, running them concurrently, and `aparse` is its `parse`. `validate` answers at once, so a check that is a coroutine function reports `refineError` there. A lookup that finds nothing reports `enum`, and a check that raises reports `refineError`. `await handle.search(query)` returns the source's suggestions.
+
+Handles are safe to use from many threads. `close()` on the instance, or leaving a `with create_schemas(f) as s:` block, stops its subscriptions and removes its module from the Featurevisor instance.
 
 ## CLI usage
 

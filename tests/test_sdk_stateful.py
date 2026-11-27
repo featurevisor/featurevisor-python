@@ -18,6 +18,8 @@ class SDKStatefulConformanceTests(unittest.TestCase):
         normalized = []
         for event in events:
             copy = {**event, "details": dict(event["details"])}
+            # "sections" in datafile_set is not yet part of the portable fixtures, as in JavaScript.
+            copy["details"].pop("sections", None)
             for key in ("features", "variables"):
                 if key in copy["details"]:
                     copy["details"][key] = sorted(copy["details"][key])

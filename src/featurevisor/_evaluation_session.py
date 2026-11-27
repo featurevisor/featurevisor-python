@@ -112,13 +112,13 @@ class EvaluationSession:
         return (options.get("type"), options.get("featureKey"), options.get("variableKey"))
 
     @contextmanager
-    def frame(self, options: dict[str, Any]) -> Iterator[None]:
+    def frame(self, options: dict[str, Any], parent: dict[str, Any] | None = None) -> Iterator[None]:
         identity = self.identity(options)
         if len(self.active) + len(self.segments) > 256:
             raise RequirementInputError("Evaluation dependency depth exceeded")
         if identity in self.active or any(identity == self.identity(current) for current in self.current):
             raise RequirementInputError("Circular evaluation requirement")
-        parent = dependency_of(options)
+        parent = parent if parent is not None else dependency_of(options)
         self.active.append(identity)
         self.current.append(parent)
         try:

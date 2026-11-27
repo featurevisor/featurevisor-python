@@ -275,3 +275,10 @@ def _value_is_matched(
         if operator == "notIncludes":
             return not any(_strict_equal(value, candidate) for candidate in context_value)
     return False
+
+
+def get_portable_timestamp(value: Any) -> dt.datetime | None:
+    """A portable timestamp, as before, after and a schema's format "date-time" read
+    it, to the millisecond, or None: years 0001 to 9999, offsets up to 14 hours,
+    and fractions up to nine digits."""
+    return _to_datetime(value)

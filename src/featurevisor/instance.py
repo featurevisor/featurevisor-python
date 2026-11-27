@@ -13,6 +13,8 @@ from .events import get_params_for_datafile_set_event, get_params_for_sticky_fea
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
 from .conditions import MISSING, value_is_matched, _strict_equal
+from .evaluation_data_provider import DATAFILE_KEYS
+from .events import get_changed_sections
 from .normalize import normalize_datafile, InvalidConditions, ConditionsParseFailure
 from .diagnostics import DEFAULT_LOG_LEVEL, LOG_LEVELS, _EvaluationDiagnostics, should_report, write_diagnostic_to_console
 from .mutations import _array_index, apply_variable_operations
@@ -96,6 +98,7 @@ class Featurevisor:
                                 "variable": parsed.get("variables") or {}}
                     new_datafile.retain_entities(previous_datafile, incoming)
                 details = get_params_for_datafile_set_event(previous_datafile, new_datafile, replace, parsed)
+                details["sections"] = get_changed_sections(previous_datafile, new_datafile)
                 self.datafile = new_datafile
                 self._state_version += 1
             for diagnostic in errors:
@@ -711,7 +714,102 @@ class Featurevisor:
             "on_diagnostic": on_diagnostic,
             "reportDiagnostic": lambda diagnostic: self.report_diagnostic(diagnostic, module),
             "report_diagnostic": lambda diagnostic: self.report_diagnostic(diagnostic, module),
+            "getEntry": self._get_entry,
+            "get_entry": self._get_entry,
+            "getEntryKeys": self._get_entry_keys,
+            "get_entry_keys": self._get_entry_keys,
+            "matchConditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
+            "match_conditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
         }
+
+    def _get_entry(self, section: str, key: str) -> Any:
+        """An entry of a datafile section, such as ("schemas", "signUp"), as stored, so treat it as read only, or None."""
+        entries = self.datafile.get_section(section)
+        return entries.get(key) if entries is not None else None
+
+    def _get_entry_keys(self, section: str) -> list[str]:
+        entries = self.datafile.get_section(section)
+        return list(entries.keys()) if entries is not None else []
+
+    def _match_package_conditions(self, conditions, context, options, module: FeaturevisorModule) -> bool:
+        """A package's conditions, answered in one dependency session of their own,
+        whose feature and variable leaves read as dependencies of the package's entry."""
+        options = options or {}
+        type_ = options.get("type") or module.name or "package"
+        key = options.get("key")
+        readers = options.get("readers") or {}
+        dependencies = self._get_evaluation_dependencies(context or {})
+        session = dependencies["_evaluationSession"]
+        parent = {"type": type_, **({"key": key} if key is not None else {})}
+        try:
+            with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=parent):
+                return self._package_conditions_are_matched(conditions, dependencies, readers)
+        except Exception as error:
+            self.report_diagnostic({
+                "level": "error", "code": "evaluation_error", "message": "matchConditions failed",
+                "originalError": error, "details": {"type": type_, **({"key": key} if key is not None else {})},
+            }, module)
+            return False
+
+    def _package_conditions_are_matched(self, conditions, dependencies, readers) -> bool:
+        """A package's conditions, such as a schema mutation's: groups, JSON text and
+        leaves only the package knows, such as "input", are answered here, and every
+        other leaf by the instance's engine, in the same session."""
+        if isinstance(conditions, str):
+            if conditions == "*":
+                return True
+            text = conditions.lstrip()
+            # Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
+            if text[:1] in ("{", "[", '"'):
+                try:
+                    return self._package_conditions_are_matched(strict_json_loads(text), dependencies, readers)
+                except ValueError:
+                    return False
+            return self._conditions_are_matched(conditions, dependencies)
+        if isinstance(conditions, list):
+            return bool(conditions) and all(self._package_conditions_are_matched(item, dependencies, readers) for item in conditions)
+        if not isinstance(conditions, dict):
+            return False
+        if "attribute" in conditions or "variable" in conditions or "feature" in conditions:
+            return self._conditions_are_matched(conditions, dependencies)
+        # A leaf only a package knows, such as "input", is read through the package's reader.
+        kind = next((name for name in conditions if name in readers), None)
+        if kind is not None:
+            return self._reader_leaf_is_matched(conditions, kind, readers, dependencies)
+        for operator in ("and", "or", "not"):
+            if operator in conditions:
+                items = conditions[operator]
+                if not isinstance(items, list) or not items:
+                    return False
+                if operator == "or":
+                    return any(self._package_conditions_are_matched(item, dependencies, readers) for item in items)
+                result = all(self._package_conditions_are_matched(item, dependencies, readers) for item in items)
+                return not result if operator == "not" else result
+        return False
+
+    def _reader_leaf_is_matched(self, leaf, kind, readers, dependencies) -> bool:
+        operator = leaf.get("operator")
+        if not isinstance(operator, str):
+            return False
+        # "value" is always a value. "valueFrom" reads the other side, such as another input.
+        value = leaf.get("value", MISSING)
+        if "valueFrom" in leaf:
+            source = leaf["valueFrom"]
+            other = next((name for name in source if name in readers), None) if isinstance(source, dict) else None
+            # A source no reader answers matches nothing, and a pattern read from a value is one nobody reviewed, so it never runs.
+            if other is None or operator.endswith("atches"):
+                return False
+            value = readers[other](source[other])
+        actual = readers[kind](leaf[kind])
+        if value is MISSING:
+            # Without a value to compare, JavaScript compares with undefined, which only an absent read equals.
+            if operator == "equals":
+                return actual is MISSING
+            if operator == "notEquals":
+                return actual is not MISSING
+            value = None
+        condition = {"operator": operator, "value": value, "regexFlags": leaf.get("regexFlags", "")}
+        return value_is_matched(actual, condition, dependencies["datafile"].get_regex)
 
     def clear_module_diagnostic_subscriptions(self, module: FeaturevisorModule) -> None:
         self.module_diagnostic_subscriptions = [
@@ -773,7 +871,7 @@ class Featurevisor:
         return should_report(subscriber_level, diagnostic_level)
 
     def _merge_datafiles(self, previous: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-        return {
+        merged = {
             "schemaVersion": incoming.get("schemaVersion"),
             "revision": incoming.get("revision"),
             "featurevisorVersion": incoming.get("featurevisorVersion"),
@@ -781,6 +879,17 @@ class Featurevisor:
             "features": {**(previous.get("features") or {}), **(incoming.get("features") or {})},
             "variables": {**(previous.get("variables") or {}), **(incoming.get("variables") or {})},
         }
+        # Sections merge by entry, as segments do. A top level value that is not an object is replaced whole.
+        for source in (previous, incoming):
+            for key, value in source.items():
+                if key in DATAFILE_KEYS:
+                    continue
+                current = merged.get(key)
+                if source is incoming and isinstance(value, dict) and isinstance(current, dict):
+                    merged[key] = {**current, **value}
+                else:
+                    merged[key] = value
+        return merged
 
     setLogLevel = set_log_level
     setDatafile = set_datafile

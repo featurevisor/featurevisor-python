@@ -90,3 +90,27 @@ def _entity_changed(previous, current) -> bool:
     if previous is None or current is None:
         return True
     return not previous.get("hash") or not current.get("hash") or previous.get("hash") != current.get("hash")
+
+
+def get_changed_sections(previous_datafile, new_datafile) -> dict[str, list[str]]:
+    """The changed entries of every section in either datafile, by hash: added,
+    changed or, on replace, removed. The first datafile reports every entry."""
+    names = [name for name, value in previous_datafile.sections.items() if isinstance(value, dict)]
+    names += [name for name, value in new_datafile.sections.items() if isinstance(value, dict) and name not in names]
+    sections: dict[str, list[str]] = {}
+    for name in names:
+        before = previous_datafile.get_section(name) or {}
+        after = new_datafile.get_section(name) or {}
+        if not before:
+            sections[name] = list(after.keys())
+            continue
+        keys = [
+            key for key, entry in before.items()
+            if key not in after
+            or not isinstance(entry, dict) or not entry.get("hash")
+            or not isinstance(after[key], dict) or not after[key].get("hash")
+            or entry.get("hash") != after[key].get("hash")
+        ]
+        keys += [key for key in after if key not in before]
+        sections[name] = keys
+    return sections
