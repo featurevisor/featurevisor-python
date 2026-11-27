@@ -807,6 +807,10 @@ result = await sign_up.avalidate(request)
 
 Handles are safe to use from many threads. `close()` on the instance, or leaving a `with create_schemas(f) as s:` block, stops its subscriptions and removes its module from the Featurevisor instance.
 
+### Patterns
+
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
+
 ## CLI usage
 
 Install the package in your Python environment:

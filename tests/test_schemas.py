@@ -137,8 +137,10 @@ class SchemasTests(unittest.TestCase):
         self.assertTrue(s.is_valid("spaced", "a b"))
         self.assertTrue(s.is_valid("spaced", "a﻿b"))
         self.assertFalse(s.is_valid("spaced", "a\u001cb"))
-        # A brace that starts no quantifier is a brace.
-        self.assertTrue(s.is_valid("braces", "a{"))
+        # A brace that starts no quantifier does not compile with the u flag, so it fails every value, as in JavaScript.
+        self.assertFalse(s.is_valid("braces", "a{"))
+        # The u flag reads code points, so a dot takes an emoji whole.
+        self.assertTrue(s.is_valid("dots", "a\U0001F600b"))
         # A dot refuses a carriage return, as JavaScript's does.
         self.assertTrue(s.is_valid("dots", "a\u0085b"))
         self.assertFalse(s.is_valid("dots", "a\rb"))
@@ -148,7 +150,7 @@ class SchemasTests(unittest.TestCase):
         # A pattern Python cannot compile fails every value, and says so once.
         self.assertEqual([issue.code for issue in s.validate("broken", "x").issues], ["pattern"])
         s.validate("broken", "y")
-        self.assertEqual(self.diagnostics.count("schema_pattern_unsupported"), 1)
+        self.assertEqual(self.diagnostics.count("schema_pattern_unsupported"), 2)
 
     def test_a_missing_schema_or_field_is_an_issue_reported_once(self) -> None:
         s = create_schemas(self.f)

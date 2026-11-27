@@ -8,7 +8,7 @@ from featurevisor.schemas._json import stringify
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = json.loads((ROOT / "conformance" / "schemas-validation.json").read_text())
-BUILT = ROOT / "tests" / "fixtures" / "schemas"
+BUILT = json.loads((ROOT / "conformance" / "schemas-datafile.json").read_text())
 
 
 def canonical(value):
@@ -40,10 +40,13 @@ class SchemasValidationConformanceTests(unittest.TestCase):
     def test_every_case(self) -> None:
         for case in FIXTURE["cases"]:
             with self.subTest(case=case["name"]):
+                diagnostics: list[str] = []
                 f = create_featurevisor({
                     "datafile": {"schemaVersion": "4", "revision": "1", "segments": case.get("segments", {}),
                                  "features": {}, "variables": {}, "schemas": case["schemas"]},
-                    "context": case.get("context", {}), "logLevel": "fatal",
+                    # Errors reach onDiagnostic only at their own level or below.
+                    "context": case.get("context", {}), "logLevel": "error",
+                    "onDiagnostic": lambda diagnostic: diagnostics.append(diagnostic["code"]),
                 })
                 s = create_schemas(f)
                 expected = sorted(canonical({key: issue[key] for key in ("code", "path", "params", "mutation") if key in issue})
@@ -52,15 +55,22 @@ class SchemasValidationConformanceTests(unittest.TestCase):
                 for _ in range(2):
                     actual = sorted(portable(issue) for issue in s.validate(case["schema"], case["value"]).issues)
                     self.assertEqual(actual, expected)
+                # The error diagnostics the case reports, each once, when it gives them.
+                if "diagnostics" in case:
+                    self.assertEqual(sorted(diagnostics), sorted(case["diagnostics"]))
 
 
 class BuiltDatafileTests(unittest.TestCase):
-    """A datafile the CLI built, with conditions as JSON text, against what the JavaScript
-    package answers for it, messages included. Regenerate built-datafile-expected.json
-    with the JavaScript package when the datafile changes."""
+    """conformance/schemas-datafile.json: a datafile the CLI built, with conditions as JSON
+    text, against what the JavaScript package answers for it, messages and handle members
+    included."""
 
-    datafile = json.loads((BUILT / "built-datafile.json").read_text())
-    expected = json.loads((BUILT / "built-datafile-expected.json").read_text())
+    datafile = BUILT["datafile"]
+    expected = BUILT
+
+    def test_fixture_version(self) -> None:
+        self.assertEqual(BUILT["kind"], "featurevisor.schemas-datafile")
+        self.assertEqual(BUILT["schemaVersion"], 1)
 
     def schemas(self, context=None):
         return create_schemas(create_featurevisor({"datafile": self.datafile, "context": context or {}, "logLevel": "fatal"}))

@@ -1,13 +1,11 @@
-"""Schema patterns, written for JavaScript's RegExp without flags, compiled to mean the same in Python's re.
+"""Schema patterns, written for JavaScript's RegExp with the u flag, compiled to mean the same in Python's re.
 
-Patterns compile with re.ASCII, so \\w, \\d and \\b keep to ASCII as in
-JavaScript. Without the rewrites, Python's $ matches before a final line break,
-its \\s takes U+001C to U+001F and misses the BOM, its . takes \\r, U+2028 and
-U+2029, and it refuses unknown letter escapes such as \\p, which JavaScript reads
-as the letter.
-
-One difference stays: JavaScript without flags reads a string in UTF-16 units,
-so ^.$ refuses an emoji there and accepts it here.
+Both read code points, so ^.$ takes an emoji in each. Patterns compile with
+re.ASCII, so \\w, \\d and \\b keep to ASCII as in JavaScript. Without the
+rewrites, Python's $ matches before a final line break, its \\s takes U+001C to
+U+001F and misses the BOM, and its . takes \\r, U+2028 and U+2029. What the u
+flag rejects, such as an escaped letter without a meaning or a lone brace, does
+not compile here either, so it fails every value as it does in JavaScript.
 """
 
 from __future__ import annotations
@@ -30,8 +28,9 @@ def compile_pattern(source: str) -> re.Pattern[str] | None:
     with _lock:
         if source in _cache:
             return _cache[source]
+    translated = translate(source)
     try:
-        compiled: re.Pattern[str] | None = re.compile(translate(source), re.ASCII)
+        compiled: re.Pattern[str] | None = None if translated is None else re.compile(translated, re.ASCII)
     except (re.error, OverflowError, ValueError):
         compiled = None
     with _lock:
@@ -58,17 +57,45 @@ def _quantifier_end(source: str, start: int) -> int:
     return index if index < len(source) and source[index] == "}" else -1
 
 
-def translate(source: str) -> str:
-    """JavaScript's pattern in Python's syntax."""
+_HEX = "0123456789abcdefABCDEF"
+# Characters the u flag lets an escape name as themselves, besides - in a class.
+_SYNTAX = "^$\\.*+?()[]{}|/"
+_NO_ATOM, _CHARACTER, _CLASS_ESCAPE = 0, 1, 2
+
+
+def translate(source: str) -> str | None:
+    """JavaScript's pattern in Python's syntax, or None for one the u flag rejects."""
     out: list[str] = []
     in_class = False
+    # The class's last item, which a dash can make the low end of a range, and whether one waits for its high end.
+    last_atom = _NO_ATOM
+    range_pending = False
     index = 0
     length = len(source)
+
+    def class_item(atom: int) -> bool:
+        nonlocal last_atom, range_pending
+        if not in_class:
+            return True
+        if range_pending:
+            # The u flag lets no class, such as \\d, bound a range.
+            if atom == _CLASS_ESCAPE or last_atom == _CLASS_ESCAPE:
+                return False
+            last_atom = _NO_ATOM
+            range_pending = False
+        else:
+            last_atom = atom
+        return True
+
     while index < length:
         current = source[index]
-        if current == "\\" and index + 1 < length:
+        if current == "\\":
+            if index + 1 >= length:
+                return None
             code = source[index + 1]
             index += 2
+            if not class_item(_CLASS_ESCAPE if code in "dDwWsS" else _CHARACTER):
+                return None
             if code == "d":
                 out.append("0-9" if in_class else "[0-9]")
             elif code == "D":
@@ -86,46 +113,62 @@ def translate(source: str) -> str:
             elif code == "b":
                 out.append("\\x08" if in_class else "\\b")
             elif code == "B":
-                out.append("B" if in_class else "\\B")
+                if in_class:
+                    return None
+                out.append("\\B")
             elif code in "nrtf":
                 out.append("\\" + code)
             elif code == "u":
                 hexadecimal = source[index:index + 4]
-                if len(hexadecimal) == 4 and all(c in "0123456789abcdefABCDEF" for c in hexadecimal):
+                if len(hexadecimal) == 4 and all(c in _HEX for c in hexadecimal):
                     out.append("\\u" + hexadecimal)
                     index += 4
+                elif index < length and source[index] == "{":
+                    end = source.find("}", index + 1)
+                    digits = source[index + 1:end] if end != -1 else ""
+                    if not digits or not all(c in _HEX for c in digits) or int(digits, 16) > 0x10FFFF:
+                        return None
+                    out.append(f"\\U{int(digits, 16):08x}")
+                    index = end + 1
                 else:
-                    out.append("u")
+                    return None
             elif code == "x":
                 hexadecimal = source[index:index + 2]
-                if len(hexadecimal) == 2 and all(c in "0123456789abcdefABCDEF" for c in hexadecimal):
-                    out.append("\\x" + hexadecimal)
-                    index += 2
-                else:
-                    out.append("x")
+                if len(hexadecimal) != 2 or not all(c in _HEX for c in hexadecimal):
+                    return None
+                out.append("\\x" + hexadecimal)
+                index += 2
             elif code == "c":
                 letter = source[index] if index < length else ""
-                if letter.isascii() and letter.isalpha():
-                    out.append(f"\\x{ord(letter) % 32:02x}")
-                    index += 1
-                else:
-                    out.append("\\\\c")
+                if not (letter.isascii() and letter.isalpha()):
+                    return None
+                out.append(f"\\x{ord(letter) % 32:02x}")
+                index += 1
             elif code == "0":
+                if index < length and source[index] in "0123456789":
+                    return None
                 out.append("\\x00")
-            elif code.isdigit():
+            elif code in "123456789":
                 # A back reference, which lint refuses in delivered schemas.
                 out.append("\\" + code)
-            elif code.isalpha():
-                # Without flags JavaScript reads an unknown escape, such as \p, as the letter.
-                out.append(code)
-            else:
+            elif code in _SYNTAX or (in_class and code == "-"):
                 out.append(re.escape(code))
+            else:
+                # The u flag rejects an escape without a meaning, such as \\a or \\- outside a class.
+                return None
             continue
         if in_class:
             if current == "]":
                 in_class = False
                 out.append("]")
-            elif current in "[&~|" or (current == "-" and index + 1 < length and source[index + 1] == "-"):
+                index += 1
+                continue
+            if current == "-" and last_atom != _NO_ATOM and not range_pending and index + 1 < length \
+                    and source[index + 1] != "]":
+                range_pending = True
+            elif not class_item(_CHARACTER):
+                return None
+            if current in "[&~|" or (current == "-" and index + 1 < length and source[index + 1] == "-"):
                 # Python warns of set operations on these, where JavaScript reads the characters.
                 out.append("\\" + current)
             else:
@@ -144,6 +187,8 @@ def translate(source: str) -> str:
                 index += 2
                 continue
             in_class = True
+            last_atom = _NO_ATOM
+            range_pending = False
             out.append("[")
             if index + 1 < length and source[index + 1] == "^":
                 out.append("^")
@@ -155,12 +200,11 @@ def translate(source: str) -> str:
         elif current == "{":
             end = _quantifier_end(source, index)
             if end == -1:
-                out.append("\\{")
-            else:
-                out.append(source[index:end + 1])
-                index = end
-        elif current == "}":
-            out.append("\\}")
+                return None
+            out.append(source[index:end + 1])
+            index = end
+        elif current in "}]":
+            return None
         else:
             out.append(current)
         index += 1

@@ -59,7 +59,10 @@ class Resolver(Protocol):
 # without reading deeper into the value gets this far, so the walk fails closed there.
 MAX_REFERENCE_DEPTH = 128
 
-SHAPE_CODES = frozenset({"type", "required", "enum", "const", "additionalProperties", "oneOf", "schemaNotFound"})
+# Issues after which an object's issues could not trust the values they compare, format among them,
+# since the operators that read timestamps and versions cannot compare a value that is neither.
+SHAPE_CODES = frozenset({"type", "required", "enum", "const", "additionalProperties", "oneOf", "schemaNotFound",
+                         "format"})
 
 
 def report(run: Run, at: Position, code: str, params: dict[str, Any], path: list[Any] | None = None,
@@ -299,7 +302,9 @@ def _compile_object(node: dict[str, Any], resolve: Resolver) -> Validator:
     required = [key for key in node.get("required", []) if isinstance(key, str)] if isinstance(node.get("required"), list) else []
     has_additional = "additionalProperties" in node
     additional = node.get("additionalProperties")
-    compiled_additional = compile_node(additional, resolve) if has_additional and additional is not True else None
+    compiled_additional = compile_node(additional, resolve) if isinstance(additional, dict) else None
+    # Anything but true or a schema, false included, takes no key beyond properties.
+    closed = has_additional and additional is not True and compiled_additional is None
 
     def validate(value: Any, run: Run, at: Position) -> None:
         if properties is not None:
@@ -318,7 +323,7 @@ def _compile_object(node: dict[str, Any], resolve: Resolver) -> Validator:
                 continue
             elif compiled_additional is not None:
                 compiled_additional(child, run, Position([*at.path, key], Lookup([*at.lookup.mpath, "*"], at.lookup.scopes)))
-            elif properties is not None:
+            elif properties is not None or closed:
                 # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
                 report(run, at, "additionalProperties", {"key": key}, [*at.path, key], Lookup(at.lookup.mpath, at.lookup.scopes))
             elif not is_primitive(child):
