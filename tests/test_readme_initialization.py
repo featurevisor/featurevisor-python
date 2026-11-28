@@ -13,8 +13,8 @@ from featurevisor import Featurevisor, create_featurevisor
 class ReadmeInitializationTests(unittest.TestCase):
     def setUp(self):
         readme = Path(__file__).resolve().parents[1] / "README.md"
-        match = re.search(r"## Initialization\n.*?```python\n(.*?)\n```", readme.read_text(), re.S)
-        self.assertIsNotNone(match, "README initialization fence not found")
+        match = re.search(r"## Create an instance\n.*?```python\n(.*?)\n```", readme.read_text(), re.S)
+        self.assertIsNotNone(match, "README create an instance fence not found")
         self.code = compile(match[1], str(readme), "exec")
 
     def fixture(self, enabled):
@@ -34,7 +34,7 @@ class ReadmeInitializationTests(unittest.TestCase):
                 with patch("urllib.request.urlopen", return_value=response) as fetch:
                     with contextlib.redirect_stdout(output):
                         exec(self.code, namespace)
-                fetch.assert_called_once_with("https://cdn.yoursite.com/featurevisor-all.json")
+                fetch.assert_called_once_with("https://cdn.example.com/featurevisor-all.json")
                 self.assertIn(str(enabled), output.getvalue().splitlines())
                 self.assertTrue(response.closed)
                 self.assertTrue(namespace["f"].closed)
