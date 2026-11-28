@@ -35,6 +35,9 @@ class Featurevisor:
         self.sticky_variables = options.get("stickyVariables")
         self.closed = False
         self._state_version = 0
+        # A package's conditions as Core writes them, JSON text, parsed once per
+        # text for the current datafile.
+        self._package_conditions: dict[str, Any] = {}
         self._datafile_lock = Lock()
         self.module_diagnostic_subscriptions: list[dict[str, Any]] = []
         self.evaluation_diagnostics = _EvaluationDiagnostics(
@@ -100,6 +103,7 @@ class Featurevisor:
                 details = get_params_for_datafile_set_event(previous_datafile, new_datafile, replace, parsed)
                 details["sections"] = get_changed_sections(previous_datafile, new_datafile)
                 self.datafile = new_datafile
+                self._package_conditions.clear()
                 self._state_version += 1
             for diagnostic in errors:
                 self.report_diagnostic(diagnostic)
@@ -521,7 +525,7 @@ class Featurevisor:
             return cached
         input_options = evaluation_options
         try:
-            had_modules = bool(self.modules_manager.modules)
+            had_modules = self.modules_manager.has_before_evaluation
             if had_modules:
                 evaluation_options = self.modules_manager.run_before_evaluation_modules(
                     {key: value for key, value in evaluation_options.items() if not key.startswith("__featurevisor_")},
@@ -613,7 +617,7 @@ class Featurevisor:
 
             if "variableValue" not in evaluation and "defaultVariableValue" in evaluation_options:
                 evaluation["variableValue"] = evaluation_options["defaultVariableValue"]
-            if self.modules_manager.modules:
+            if self.modules_manager.has_after_evaluation:
                 public_options = (evaluation_options if had_modules else {
                     key: value for key, value in evaluation_options.items()
                     if not key.startswith("__featurevisor_")
@@ -772,7 +776,7 @@ class Featurevisor:
         with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity):
             session.retain(dependencies)
             evaluated = {**dependencies, "type": type_, "key": key}
-            if self.modules_manager.modules:
+            if self.modules_manager.has_before_evaluation:
                 private = {name: value for name, value in evaluated.items()
                            if name == "_evaluationSession" or name.startswith("__featurevisor_")}
                 public = {name: value for name, value in evaluated.items() if name not in private}
@@ -808,10 +812,23 @@ class Featurevisor:
             text = conditions.lstrip()
             # Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
             if text[:1] in ("{", "[", '"'):
-                try:
-                    return self._package_conditions_are_matched(strict_json_loads(text), dependencies, readers)
-                except ValueError:
-                    return False
+                parsed = self._package_conditions.get(conditions, MISSING)
+                if parsed is MISSING:
+                    try:
+                        parsed = strict_json_loads(text)
+                    except ValueError as error:
+                        # Reported on every call, as JavaScript does, and never kept.
+                        self.report_diagnostic({
+                            "level": "error", "code": "conditions_parse_error",
+                            "message": "Error parsing conditions", "originalError": error,
+                            "details": {"conditions": conditions},
+                        })
+                        return False
+                    # Text a package makes up at run time cannot grow the cache without bound.
+                    if len(self._package_conditions) >= 1000:
+                        self._package_conditions.clear()
+                    self._package_conditions[conditions] = parsed
+                return self._package_conditions_are_matched(parsed, dependencies, readers)
             return self._conditions_are_matched(conditions, dependencies)
         if isinstance(conditions, list):
             return bool(conditions) and all(self._package_conditions_are_matched(item, dependencies, readers) for item in conditions)

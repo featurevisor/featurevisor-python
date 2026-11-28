@@ -34,8 +34,9 @@ class Run:
     """How many issues of shape were found, which hold back the issues of every object around them."""
     depth: int = 0
     """How many references the walk follows at this point, which only a value nested as deep can need."""
-    match: Matcher | None = None
-    """Answers conditions in the schema's package evaluation, with the context its modules leave."""
+    match: Matcher = field(default=lambda conditions, reader: False)
+    """Answers conditions in the schema's package evaluation, with the context its modules leave.
+    Every run is made with one, and a run without one matches nothing."""
 
     def trial_run(self) -> Run:
         return Run(self.schema, self.sources, self.translate, trial=True, shape=self.shape, depth=self.depth, match=self.match)

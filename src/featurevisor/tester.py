@@ -311,9 +311,9 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
                 else:
                     left.pop(index)
             if missing or left:
-                lines = [f"       missing: {_compact_json(issue)}" for issue in missing]
-                lines += [f"       unexpected: {_compact_json(issue)}" for issue in left]
-                fail("The issues differ from expectedIssues:\n" + "\n".join(lines), assertion["expectedIssues"], issues)
+                differences = [f"       missing: {_compact_json(issue)}" for issue in missing]
+                differences += [f"       unexpected: {_compact_json(issue)}" for issue in left]
+                fail("The issues differ from expectedIssues:\n" + "\n".join(differences), assertion["expectedIssues"], issues)
     return {
         "description": assertion.get("description", ""),
         "duration": int((time.perf_counter() - started) * 1000),

@@ -74,12 +74,28 @@ class ModulesManager:
         clear_module_diagnostic_subscriptions: Callable[[FeaturevisorModule], None] | None = None,
     ) -> None:
         self.modules: list[FeaturevisorModule] = []
+        self.has_before_evaluation = self.has_after_evaluation = False
+        self.has_bucket_key = self.has_bucket_value = False
         self.report_diagnostic = report_diagnostic
         self.module_api_factory = module_api_factory
         self.clear_module_diagnostic_subscriptions = clear_module_diagnostic_subscriptions
 
         for module in modules or []:
             self.add(module)
+
+    def _set_modules(self, modules: list[FeaturevisorModule]) -> None:
+        # The list is replaced whole on every change, so which phases any module
+        # takes part in is known up front, and a getter skips the others. A
+        # module without hooks, such as a package's, costs evaluations nothing.
+        self.modules = modules
+        if not modules:
+            self.has_before_evaluation = self.has_after_evaluation = False
+            self.has_bucket_key = self.has_bucket_value = False
+            return
+        self.has_before_evaluation = any(module.before_evaluation for module in modules)
+        self.has_after_evaluation = any(module.after_evaluation for module in modules)
+        self.has_bucket_key = any(module.bucket_key for module in modules)
+        self.has_bucket_value = any(module.bucket_value for module in modules)
 
     def add(self, module: dict[str, Any] | FeaturevisorModule):
         module = FeaturevisorModule(module) if isinstance(module, dict) else module
@@ -118,7 +134,7 @@ class ModulesManager:
                 return None
 
         # Replace membership so an active phase keeps its starting list.
-        self.modules = [*self.modules, module]
+        self._set_modules([*self.modules, module])
 
         def remove() -> None:
             self.remove(module)
@@ -134,7 +150,7 @@ class ModulesManager:
                 removed.append(module)
             else:
                 kept.append(module)
-        self.modules = kept
+        self._set_modules(kept)
 
         for module in removed:
             if self.clear_module_diagnostic_subscriptions:
@@ -177,7 +193,7 @@ class ModulesManager:
             if self.clear_module_diagnostic_subscriptions:
                 self.clear_module_diagnostic_subscriptions(module)
             self._close_module(module)
-        self.modules = []
+        self._set_modules([])
 
     def _close_module(self, module: FeaturevisorModule) -> None:
         try:

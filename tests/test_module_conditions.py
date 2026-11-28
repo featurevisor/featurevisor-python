@@ -123,6 +123,50 @@ class ModuleConditionsTests(unittest.TestCase):
         self.assertFalse(api["match_conditions"]({"input": "x", "operator": "equals", "value": 1}, {}, {"readers": {"input": broken}}))
         self.assertEqual(diagnostics, ["evaluation_error"])
 
+    def test_evaluate_without_a_before_evaluation_module_answers_in_one_session(self) -> None:
+        after = []
+        api, diagnostics = self.setup_api([{
+            "name": "reads",
+            "after_evaluation": lambda evaluation, options: (
+                after.append({"featureKey": evaluation.get("featureKey"), "dependencyOf": options.get("dependencyOf")}) or evaluation
+            ),
+        }])
+
+        result = api["evaluate"]({"type": "schema", "key": "signUp"}, lambda scope: [
+            scope.match_conditions([{"feature": "paid"}]),
+            scope.match_conditions("payingDutch"),
+        ])
+
+        self.assertEqual(result, [True, True])
+        self.assertEqual(after, [{"featureKey": "paid", "dependencyOf": {"type": "schema", "key": "signUp"}}])
+
+    def test_json_text_is_parsed_once_per_datafile(self) -> None:
+        import featurevisor.instance as instance_module
+
+        f = create_featurevisor({"datafile": DATAFILE, "logLevel": "fatal", "context": {"country": "nl"}})
+        api = {}
+        f.add_module({"name": "@featurevisor/schemas", "setup": lambda module_api: api.update(module_api)})
+        text = '{"attribute": "country", "operator": "equals", "value": "nl"}'
+        calls = []
+        original = instance_module.strict_json_loads
+        instance_module.strict_json_loads = lambda value: calls.append(value) or original(value)
+        try:
+            self.assertTrue(api["match_conditions"](text, {}))
+            self.assertFalse(api["match_conditions"](text, {"country": "de"}))
+            self.assertEqual(calls.count(text), 1)
+            f.set_datafile({**DATAFILE, "revision": "2"})
+            self.assertTrue(api["match_conditions"](text, {}))
+            self.assertEqual(calls.count(text), 2)
+        finally:
+            instance_module.strict_json_loads = original
+
+    def test_json_text_that_does_not_parse_is_reported_on_every_call(self) -> None:
+        api, diagnostics = self.setup_api()
+
+        self.assertFalse(api["match_conditions"]('{"attribute":', {}))
+        self.assertFalse(api["match_conditions"]('{"attribute":', {}))
+        self.assertEqual(diagnostics.count("conditions_parse_error"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
