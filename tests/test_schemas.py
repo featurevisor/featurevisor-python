@@ -125,7 +125,7 @@ class SchemasTests(unittest.TestCase):
             Refinement("usernameFree", free, path="username"),
             Refinement("broken", down, path="city"),
         ])
-        self.assertTrue(sign_up.has_checks)
+        self.assertTrue(sign_up._has_checks)
         self.assertTrue(asyncio.run(sign_up.avalidate(VALID)).valid)
         result = asyncio.run(sign_up.avalidate({"username": "taken", "password": "long enough", "confirm": "other", "city": "Utrecht"}))
         self.assertEqual([issue.code for issue in result.issues], ["refine", "refine", "refineError"])
@@ -137,7 +137,7 @@ class SchemasTests(unittest.TestCase):
         # A rule's issue at the field, or in a field a check reads, holds the check back.
         held = asyncio.run(sign_up.avalidate({"username": "ab", "password": "short", "confirm": "other"}))
         self.assertEqual([issue.code for issue in held.issues], ["minLength", "minLength"])
-        self.assertTrue(sign_up.validate_rules({"username": "taken", "password": "long enough"}).valid)
+        self.assertTrue(sign_up._validate_rules({"username": "taken", "password": "long enough"}).valid)
 
     def test_option_sources_look_up_values_and_suggest_choices(self) -> None:
         cities = {"utrecht": "Utrecht", "rotterdam": "Rotterdam", "amsterdam": "Amsterdam"}

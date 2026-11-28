@@ -171,7 +171,7 @@ class SchemaHandle:
                 issues += self._report_check(run, located, "refine" if check.kind == "refine" else "enum", check, path)
         return ValidationResult(value, tuple(issues))
 
-    def validate_rules(self, value: Any, context: Mapping[str, Any] | None = None) -> ValidationResult:
+    def _validate_rules(self, value: Any, context: Mapping[str, Any] | None = None) -> ValidationResult:
         """The schema's own rules, without checks in code."""
         def rules(run: Run) -> ValidationResult:
             self._apply_rules(plain(value), run)
@@ -196,7 +196,7 @@ class SchemaHandle:
         return value
 
     @property
-    def has_checks(self) -> bool:
+    def _has_checks(self) -> bool:
         """Whether the handle has checks in code, which can make validation wait for an answer."""
         return bool(self._checks())
 
@@ -338,7 +338,7 @@ class SchemaHandle:
         """The handle for a field at a path, such as "address.city", "items[].name" or "labels.*"."""
         return self._handle(path, lambda: parse_path(path))
 
-    def child(self, key: str) -> SchemaHandle:
+    def _child(self, key: str) -> SchemaHandle:
         """The handle for one of an object's fields by its key, the same handle at gives
         when the key reads as itself, and its own for a key such as "a.b", "*" or "2024"."""
         if key and key[0] not in ".[]*" and not key[0].isdigit() and not any(c in key for c in ".[]"):
@@ -409,14 +409,14 @@ class SchemaHandle:
         return self._derive("annotations", lambda node, required: dict(annotations_of(node, self._store) or {}), {})
 
     @property
-    def field_keys(self) -> list[str]:
+    def _field_keys(self) -> list[str]:
         """The keys of an object's fields, in its order."""
         return self._derive("field_keys", lambda node, required: field_keys_of(node, self._store), [])
 
     @property
     def fields(self) -> list[SchemaHandle]:
         """An object's fields' handles, in its order, or none for any other value."""
-        return [self.child(key) for key in self.field_keys]
+        return [self._child(key) for key in self._field_keys]
 
     @property
     def constraints(self) -> Constraints:

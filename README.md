@@ -730,20 +730,20 @@ sign_up = s.get("signUp")
 
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Member                                      | What it is                                                           |
-| ------------------------------------------- | -------------------------------------------------------------------- |
-| `validate`, `is_valid`, `parse`             | As on `s`, without the key                                           |
-| `avalidate`, `aparse`                       | The same, awaiting your [checks in code](#check-in-code)             |
-| `at(path)`                                  | The handle of one field, such as `at("displayName")`                 |
-| `fields`, `field_keys`                      | An object's fields' handles and names, in [order](#read-annotations) |
-| `constraints`, `field_constraints`          | HTML validation attributes, [below](#read-constraints-and-choices)   |
-| `options`, `field_options`, `option(value)` | Its choices, and one of them by value                                |
-| `kind`                                      | What its rules make the field, such as `"select"`                    |
-| `annotations`                               | Its [annotations](#read-annotations)                                 |
-| `with_input(input)`                         | The same handle with an [input](#follow-the-values-typed-so-far)     |
-| `reads`                                     | The fields its rules' conditions read                                |
-| `subscribe(listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema |
-| `key`, `path`, `name`                       | The schema's key, and the field's path and own name                  |
+| Member                                      | What it is                                                                       |
+| ------------------------------------------- | -------------------------------------------------------------------------------- |
+| `validate`, `is_valid`, `parse`             | As on `s`, without the key                                                       |
+| `avalidate`, `aparse`                       | The same, awaiting your [checks in code](#check-in-code)                         |
+| `at(path)`                                  | The handle of one field, such as `at("displayName")`                             |
+| `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name` |
+| `constraints`, `field_constraints`          | HTML validation attributes, [below](#read-constraints-and-choices)               |
+| `options`, `field_options`, `option(value)` | Its choices, and one of them by value                                            |
+| `kind`                                      | What its rules make the field, such as `"select"`                                |
+| `annotations`                               | Its [annotations](#read-annotations)                                             |
+| `with_input(input)`                         | The same handle with an [input](#follow-the-values-typed-so-far)                 |
+| `reads`                                     | The fields its rules' conditions read                                            |
+| `subscribe(listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema             |
+| `key`, `path`, `name`                       | The schema's key, and the field's path and own name                              |
 
 `at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
@@ -1068,10 +1068,10 @@ Every call reads the current datafile, so a new datafile takes effect at the nex
 ```python
 sign_up = s.get("signUp")
 
-sign_up.field_keys                     # ["accountType", "displayName", "taxId"], in the schema's order
-sign_up.at("displayName").constraints  # required, min_length and max_length
-sign_up.at("accountType").options      # personal and business, with their titles
-sign_up.at("accountType").kind         # "select"
+[field.name for field in sign_up.fields]  # ["accountType", "displayName", "taxId"], in the schema's order
+sign_up.at("displayName").constraints     # required, min_length and max_length
+sign_up.at("accountType").options         # personal and business, with their titles
+sign_up.at("accountType").kind            # "select"
 ```
 
 `constraints.attributes()` gives them as HTML attributes, such as `required` and `maxlength`, for a template. `with_input(values)` returns the same handle for the values a form has so far, so its members describe the rules every matching mutation sets, such as a VAT number that becomes required for a business account.

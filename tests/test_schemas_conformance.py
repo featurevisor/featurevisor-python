@@ -104,7 +104,7 @@ class BuiltDatafileTests(unittest.TestCase):
             with self.subTest(handle=name):
                 wanted = self.expected["members"][name]
                 self.assertEqual(handle.path, wanted["path"])
-                self.assertEqual(handle.field_keys, wanted["fieldKeys"])
+                self.assertEqual([field.name for field in handle.fields], wanted["fieldKeys"])
                 self.assertEqual(handle.kind, wanted["kind"])
                 self.assertEqual(handle.reads, wanted["reads"])
                 self.assertEqual(canonical(handle.annotations), canonical(wanted["annotations"]))
