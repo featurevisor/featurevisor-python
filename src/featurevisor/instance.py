@@ -100,15 +100,22 @@ class Featurevisor:
                     incoming = {"feature": parsed.get("features", {}), "segment": parsed.get("segments", {}),
                                 "variable": parsed.get("variables") or {}}
                     new_datafile.retain_entities(previous_datafile, incoming)
-                details = get_params_for_datafile_set_event(previous_datafile, new_datafile, replace, parsed)
-                details["sections"] = get_changed_sections(previous_datafile, new_datafile)
+                # Only a datafile_set listener or an info diagnostic receiver reads the
+                # details, so only then are they and the dependency closure worked out.
+                # Without them the new provider keeps no index, and the next update that
+                # is read builds it again from the datafile it has.
+                details: dict[str, Any] | None = None
+                if self.emitter.listeners.get("datafile_set") or self._diagnostic_is_observed("info"):
+                    details = get_params_for_datafile_set_event(previous_datafile, new_datafile, replace, parsed)
+                    details["sections"] = get_changed_sections(previous_datafile, new_datafile)
                 self.datafile = new_datafile
                 self._package_conditions.clear()
                 self._state_version += 1
             for diagnostic in errors:
                 self.report_diagnostic(diagnostic)
-            self.report_diagnostic({"level": "info", "code": "datafile_set", "message": "Datafile set", "details": details})
-            self.emitter.trigger("datafile_set", details)
+            if details is not None:
+                self.report_diagnostic({"level": "info", "code": "datafile_set", "message": "Datafile set", "details": details})
+                self.emitter.trigger("datafile_set", details)
             return True
         except Exception as exc:
             self.report_diagnostic({"level": "error", "code": "invalid_datafile", "message": "Could not parse datafile", "originalError": exc})
