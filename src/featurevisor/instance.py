@@ -9,7 +9,7 @@ from ._evaluation_session import DependencySnapshot, EvaluationSession, Requirem
 from .evaluation_data_provider import _InstanceEvaluationDataProvider
 from .emitter import Emitter
 from .evaluate import evaluate_with_modules
-from .events import get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
+from .events import get_changed_context_keys, get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
 from .conditions import MISSING, value_is_matched, _strict_equal
@@ -187,14 +187,20 @@ class Featurevisor:
     def set_context(self, context: dict[str, Any], replace: bool = False) -> None:
         if self.closed:
             return
+        previous = self.context
         self.context = dict(context) if replace else {**self.context, **context}
         self._state_version += 1
-        self.emitter.trigger("context_set", {"context": self.context, "replaced": replace})
+        details: dict[str, Any] = {"context": self.context, "replaced": replace}
+        # Only a listener or a debug diagnostic receiver reads the changed keys,
+        # so only then are they worked out.
+        if self.emitter.listeners.get("context_set") or self._diagnostic_is_observed("debug"):
+            details["keys"] = get_changed_context_keys(previous, self.context, None if replace else context)
+        self.emitter.trigger("context_set", details)
         self.report_diagnostic({
             "level": "debug",
             "code": "context_set",
             "message": "Context replaced" if replace else "Context updated",
-            "details": {"context": self.context, "replaced": replace},
+            "details": details,
         })
 
     def get_context(self, context: dict[str, Any] | None = None) -> dict[str, Any]:

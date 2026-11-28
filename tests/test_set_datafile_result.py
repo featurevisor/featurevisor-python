@@ -57,14 +57,15 @@ class SetDatafileResultTest(unittest.TestCase):
                         self.assertEqual(events[0], {
                             "revision": "2", "previousRevision": "1", "revisionChanged": True,
                             "features": ["original", "next"] if replace else ["next"],
-                            "variables": ["original", "next"] if replace else ["next"], "replaced": replace,
+                            "variables": ["original", "next"] if replace else ["next"],
+                            "segments": ["original", "next"] if replace else ["next"], "replaced": replace,
                             "sections": {},
                         })
                         self.assertIs(setter(encode(incoming), replace), True)
                         self.assertEqual(len(events), 2)
                         self.assertEqual(events[1], {
                             "revision": "2", "previousRevision": "2", "revisionChanged": False,
-                            "features": [], "variables": [], "replaced": replace,
+                            "features": [], "variables": [], "segments": [], "replaced": replace,
                             "sections": {},
                         })
 
