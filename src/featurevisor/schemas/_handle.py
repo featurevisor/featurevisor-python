@@ -171,14 +171,6 @@ class SchemaHandle:
                 issues += self._report_check(run, located, "refine" if check.kind == "refine" else "enum", check, path)
         return ValidationResult(value, tuple(issues))
 
-    def _validate_rules(self, value: Any, context: Mapping[str, Any] | None = None) -> ValidationResult:
-        """The schema's own rules, without checks in code."""
-        def rules(run: Run) -> ValidationResult:
-            self._apply_rules(plain(value), run)
-            return ValidationResult(value, tuple(run.issues))
-
-        return self._evaluated(context, rules)
-
     def is_valid(self, value: Any, context: Mapping[str, Any] | None = None) -> bool:
         return self.validate(value, context).valid
 
@@ -194,11 +186,6 @@ class SchemaHandle:
         if not result.valid:
             raise SchemaValidationError(self.key, result.issues)
         return value
-
-    @property
-    def _has_checks(self) -> bool:
-        """Whether the handle has checks in code, which can make validation wait for an answer."""
-        return bool(self._checks())
 
     @staticmethod
     def _passes(check: _Check, answer: Any) -> bool:
