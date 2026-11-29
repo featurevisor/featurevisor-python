@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any, Callable, Sequence
 
-from ._engine import Matcher, Resolver, has_mutations, matching_mutations, mutated_rules
+from ._engine import Matcher, Resolver, has_mutations, inputs_of, matching_mutations, mutated_rules
 from ._paths import Step
 
 
@@ -76,30 +75,6 @@ def place(values: Any, steps: Sequence[Step], value: Any) -> Any:
     return values
 
 
-def _inputs_of(conditions: Any, found: Callable[[Any], None]) -> None:
-    """Calls back with the input paths conditions read, in input and valueFrom, through every group."""
-    # Datafiles can carry conditions as JSON text, as features' are.
-    if isinstance(conditions, str):
-        text = conditions.strip()
-        if not text[:1] in ("{", "[", '"'):
-            return
-        try:
-            conditions = json.loads(text)
-        except ValueError:
-            return
-    if isinstance(conditions, list):
-        for item in conditions:
-            _inputs_of(item, found)
-        return
-    if not isinstance(conditions, dict):
-        return
-    found(conditions.get("input"))
-    if isinstance(conditions.get("valueFrom"), dict):
-        found(conditions["valueFrom"].get("input"))
-    for group in ("and", "or", "not"):
-        _inputs_of(conditions.get(group), found)
-
-
 def reads_of(node: Any, resolve: Resolver) -> list[str]:
     """The fields, relative to a node, that the conditions of its mutations and issues
     read, at any depth and through references, as at takes paths: accountType,
@@ -117,7 +92,7 @@ def reads_of(node: Any, resolve: Resolver) -> list[str]:
                 def add(path: Any) -> None:
                     if isinstance(path, str) and join(at, path) not in reads:
                         reads.append(join(at, path))
-                _inputs_of(entry.get("conditions") if isinstance(entry, dict) else None, add)
+                inputs_of(entry.get("conditions") if isinstance(entry, dict) else None, add)
         key = current.get("schema")
         if isinstance(key, str) and key not in seen:
             visit(resolve.node(key), at, [*seen, key])

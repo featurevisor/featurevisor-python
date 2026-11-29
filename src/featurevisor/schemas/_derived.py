@@ -152,7 +152,8 @@ def field_options_of(node: Any, resolve: Resolver) -> dict[str, list[SchemaOptio
 
 
 def field_keys_of(node: Any, resolve: Resolver) -> list[str]:
-    """The keys of an object's fields, the ones its order lists first, then the rest as written."""
+    """The keys of an object's fields, the ones its order lists first, then the rest in name order,
+    by code point, as every SDK orders them."""
     resolved = resolve_node(node, resolve)
     properties = resolved.get("properties") if resolved else None
     if not isinstance(properties, dict):
@@ -163,7 +164,7 @@ def field_keys_of(node: Any, resolve: Resolver) -> list[str]:
     for key in order if isinstance(order, list) else []:
         if key in properties and key not in first:
             first.append(key)
-    return first + [key for key in keys if key not in first]
+    return first + sorted(key for key in keys if key not in first)
 
 
 def kind_of_field(node: Any, resolve: Resolver, depth: int = 0) -> str | None:

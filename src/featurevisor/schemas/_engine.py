@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -30,8 +31,8 @@ class Run:
     trial: bool = False
     """Counting oneOf branches only notes whether a branch failed, without wording anything."""
     failed: bool = False
-    shape: int = 0
-    """How many issues of shape were found, which hold back the issues of every object around them."""
+    shapes: list[list[Any]] = field(default_factory=list)
+    """The paths of the issues of shape found so far, which hold back the issues entries that read them."""
     depth: int = 0
     """How many references the walk follows at this point, which only a value nested as deep can need."""
     match: Matcher = field(default=lambda conditions, reader: False)
@@ -39,7 +40,7 @@ class Run:
     Every run is made with one, and a run without one matches nothing."""
 
     def trial_run(self) -> Run:
-        return Run(self.schema, self.sources, self.translate, trial=True, shape=self.shape, depth=self.depth, match=self.match)
+        return Run(self.schema, self.sources, self.translate, trial=True, depth=self.depth, match=self.match)
 
 
 @dataclass
@@ -75,7 +76,7 @@ def report(run: Run, at: Position, code: str, params: dict[str, Any], path: list
            lookup: Lookup | None = None, own: str | None = None) -> None:
     run.failed = True
     if code in SHAPE_CODES:
-        run.shape += 1
+        run.shapes.append(list(path if path is not None else at.path))
     if run.trial:
         return
     path = at.path if path is None else path
@@ -569,19 +570,59 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
     return validate
 
 
+def inputs_of(conditions: Any, found: Callable[[Any], None]) -> None:
+    """Calls back with the input paths conditions read, in input and valueFrom, through every group."""
+    # Datafiles can carry conditions as JSON text, as features' are.
+    if isinstance(conditions, str):
+        text = conditions.strip()
+        if not text[:1] in ("{", "[", '"'):
+            return
+        try:
+            conditions = json.loads(text)
+        except ValueError:
+            return
+    if isinstance(conditions, list):
+        for item in conditions:
+            inputs_of(item, found)
+        return
+    if not isinstance(conditions, dict):
+        return
+    found(conditions.get("input"))
+    if isinstance(conditions.get("valueFrom"), dict):
+        found(conditions["valueFrom"].get("input"))
+    for group in ("and", "or", "not"):
+        inputs_of(conditions.get(group), found)
+
+
+def _at_or_inside(inner: list[Any], outer: list[str]) -> bool:
+    """Whether inner, a path relative to an object, is outer or a path inside it."""
+    return len(inner) >= len(outer) and all(str(inner[index]) == part for index, part in enumerate(outer))
+
+
 def _compile_issues(node: dict[str, Any], rules: Validator, resolve: Resolver) -> Validator:
-    """An object's issues: after its own rules, unless an issue of shape sits
-    anywhere inside it, each entry whose conditions match reports its issue at its
-    path, with that field's title and the messages around it."""
+    """An object's issues: after its own rules, each entry whose conditions match
+    reports its issue at its path, with that field's title and the messages around
+    it. An entry waits while an issue of shape sits at or inside its path, or
+    anywhere in the object for an entry without one, as a check in code does, or
+    at or inside a field its conditions read."""
     entries = node["issues"]
+    waits: list[list[list[str]]] = []
+    for entry in entries:
+        own: list[list[str]] = [entry["path"].split(".") if isinstance(entry, dict) and entry.get("path") else []]
+        if isinstance(entry, dict):
+            inputs_of(entry.get("conditions"), lambda path: own.append(path.split(".")) if isinstance(path, str) else None)
+        waits.append(own)
 
     def validate(value: Any, run: Run, at: Position) -> None:
-        shape = run.shape
+        before = len(run.shapes)
         rules(value, run, at)
-        if run.shape != shape or not isinstance(value, dict):
+        if not isinstance(value, dict):
             return
+        found = [path[len(at.path):] for path in run.shapes[before:]]
         reader = lambda path: read_input(value, path)  # noqa: E731
-        for entry in entries:
+        for index, entry in enumerate(entries):
+            if any(_at_or_inside(path, wait) for path in found for wait in waits[index]):
+                continue
             if not isinstance(entry, dict) or not run.match(entry.get("conditions"), reader):
                 continue
             parts = entry["path"].split(".") if entry.get("path") else []

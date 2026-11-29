@@ -74,7 +74,9 @@ class SchemasTests(unittest.TestCase):
         def codes(result):
             return [(issue.code, ".".join(str(part) for part in issue.path)) for issue in result.issues]
 
-        self.assertEqual(codes(s.validate("signUp", {"name": "Ada"})), [("required", "taxId")])
+        # The entry about the name reads no field, so a missing VAT number does not hold it back.
+
+        self.assertEqual(codes(s.validate("signUp", {"name": "Ada"})), [("required", "taxId"), ("refine", "name")])
         self.assertEqual(codes(s.validate("signUp", {"name": "Ada", "taxId": "x"})), [("refine", "name")])
         self.assertTrue(s.get("signUp").with_input({}).at("taxId").constraints.required)
         # One evaluation per validation and per view, each the schema's own.
