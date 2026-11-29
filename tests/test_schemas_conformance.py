@@ -92,6 +92,7 @@ class BuiltDatafileTests(unittest.TestCase):
         handles = {
             "signUp": sign_up, "accountType": sign_up.at("accountType"), "displayName": sign_up.at("displayName"),
             "taxId": sign_up.at("taxId"), "businessTaxId": business.at("taxId"), "business": business,
+            "newsletter": sign_up.at("newsletter"), "businessNewsletter": business.at("newsletter"),
             "checkout": s.get("checkout"), "register": s.get("register"),
         }
 
