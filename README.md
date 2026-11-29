@@ -733,7 +733,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | Member                                      | What it is                                                                       |
 | ------------------------------------------- | -------------------------------------------------------------------------------- |
 | `validate`, `is_valid`, `parse`             | As on `s`, without the key                                                       |
-| `avalidate`, `aparse`                       | The same, awaiting your [checks in code](#check-in-code)                         |
+| `avalidate`                                 | Validation awaiting your [checks in code](#check-in-code)                        |
 | `at(path)`                                  | The handle of one field, such as `at("displayName")`                             |
 | `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name` |
 | `constraints`, `field_constraints`          | HTML validation attributes, [below](#read-constraints-and-choices)               |
@@ -834,7 +834,7 @@ result = await sign_up.avalidate(value)
 - `check` gets the value at its path, and `info` with the whole `input` and the `context`. It returns `True` when the value passes, or a coroutine of it.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - Its issue has code `refine` and `params["refine"]` `"nameAvailable"`, with the field's title. A check that raises gives `refineError`, and validation fails closed.
-- `avalidate` awaits every check, running them concurrently, and `aparse` is its `parse`. `validate` answers at once, so a check that is a coroutine function reports `refineError` there.
+- `avalidate` awaits every check, running them concurrently, and returns the result, whose issues say what failed. `validate` answers at once, so a check that is a coroutine function reports `refineError` there.
 
 ### Options from your application
 
@@ -1109,7 +1109,7 @@ sign_up = s.get(
 result = await sign_up.avalidate(request)
 ```
 
-`avalidate` awaits every check, running them concurrently, and `aparse` is its `parse`. `validate` answers at once, so a check that is a coroutine function reports `refineError` there. A lookup that finds nothing reports `enum`, and a check that raises reports `refineError`. `await handle.search(query)` returns the source's suggestions.
+`avalidate` awaits every check, running them concurrently, and returns the result, whose issues say what failed. `validate` answers at once, so a check that is a coroutine function reports `refineError` there. A lookup that finds nothing reports `enum`, and a check that raises reports `refineError`. `await handle.search(query)` returns the source's suggestions.
 
 Handles are safe to use from many threads. `close()` on the instance, or leaving a `with create_schemas(f) as s:` block, stops its subscriptions and removes its module from the Featurevisor instance.
 

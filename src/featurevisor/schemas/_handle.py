@@ -181,12 +181,6 @@ class SchemaHandle:
             raise SchemaValidationError(self.key, result.issues)
         return value
 
-    async def aparse(self, value: Any, context: Mapping[str, Any] | None = None) -> Any:
-        result = await self.avalidate(value, context)
-        if not result.valid:
-            raise SchemaValidationError(self.key, result.issues)
-        return value
-
     @staticmethod
     def _passes(check: _Check, answer: Any) -> bool:
         return answer is True if check.kind == "refine" else _found(answer)

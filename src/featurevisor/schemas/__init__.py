@@ -72,9 +72,6 @@ class Schemas:
     def validate(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> ValidationResult:
         return self.get(key).validate(value, context)
 
-    async def avalidate(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> ValidationResult:
-        return await self.get(key).avalidate(value, context)
-
     def is_valid(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> bool:
         return self.get(key).is_valid(value, context)
 
