@@ -240,6 +240,72 @@ class SchemasTests(unittest.TestCase):
             self.assertTrue(third.is_valid("signUp", VALID))
         self.assertNotIn("duplicate_module", self.diagnostics)
 
+    def test_an_application_message_that_is_not_text_or_a_function_is_passed_over(self) -> None:
+        s = create_schemas(self.f, messages={"required": 5, "minLength": None})  # type: ignore[dict-item]
+        messages = sorted(issue.message for issue in s.validate("signUp", {"password": "x"}).issues)
+        self.assertEqual(messages, ["Value at \"password\" must be at least 8 characters long (got 1).",
+                                    "Value at \"username\" is required."])
+        form = s.get("signUp", messages={"password": {"minLength": 5}})  # type: ignore[dict-item]
+        self.assertEqual(form.validate({"username": "ada", "password": "x"}).issues[0].code, "minLength")
+
+    def test_a_field_whose_key_starts_with_a_digit_is_the_handle_at_gives(self) -> None:
+        f = create_featurevisor({"datafile": datafile("1", {"account": {
+            "hash": "a1", "type": "object", "properties": {"2fa": {"type": "boolean"}, "2024": {"type": "string"}}}}),
+            "logLevel": "error"})
+        handle = create_schemas(f).get("account")
+        by_key = {field.name: field for field in handle.fields}
+        self.assertIs(by_key["2fa"], handle.at("2fa"))
+        self.assertEqual(by_key["2fa"].path, "2fa")
+        self.assertEqual(by_key["2024"].path, "2024")
+        self.assertEqual(by_key["2024"].kind, "text")
+
+    def test_one_compiled_validator_serves_every_view_and_field_of_an_instance(self) -> None:
+        s = create_schemas(self.f)
+        store = s._store
+        handle = s.get("signUp")
+        handle.is_valid(VALID)
+        counts = []
+        for index in range(3):
+            view = handle.with_input({"username": f"user-{index}"})
+            view.at("username").validate("ada")
+            view.validate(VALID)
+            counts.append(len(store._compiled))
+        self.assertEqual(counts[0], counts[-1])
+
+    def test_a_field_named_like_a_built_in_member_is_kept_when_flattening(self) -> None:
+        f = create_featurevisor({"datafile": datafile("1", {"closed": {
+            "hash": "c1", "type": "object", "properties": {"name": {"type": "string"}},
+            "additionalProperties": False}}), "logLevel": "error"})
+        result = create_schemas(f).validate("closed", {"constructor": 1, "__proto__": 2})
+        self.assertEqual(result.flatten().field_errors.keys(), {"constructor", "__proto__"})
+
+    def test_compiled_validators_survive_a_datafile_that_keeps_the_schema_and_go_after_two_that_do_not_use_it(self) -> None:
+        from unittest import mock
+        from featurevisor.schemas import _store
+
+        s = create_schemas(self.f)
+        store = s._store
+        sign_up = s.get("signUp")
+        with mock.patch.object(_store, "compile_node", wraps=_store.compile_node) as compiling:
+            sign_up.validate(VALID)
+            sign_up.at("username").validate("ada")
+            first = compiling.call_count
+            self.assertGreater(first, 0)
+            # A merge that leaves the schemas out keeps the entry objects.
+            self.f.set_datafile(datafile("2", {}))
+            sign_up.validate(VALID)
+            sign_up.at("username").validate("ada")
+            self.assertEqual(compiling.call_count, first)
+        # Two more changes that never touch signUp drop it.
+        s.validate("spaced", "a b")
+        self.f.set_datafile(datafile("3", {}))
+        s.validate("spaced", "a b")
+        self.f.set_datafile(datafile("4", {}))
+        s.validate("spaced", "a b")
+        entry = store.entry("signUp")
+        self.assertNotIn(id(entry), store._compiled)
+        self.assertNotIn(id(entry), store._compiled_before)
+
     def test_validates_from_many_threads_at_once(self) -> None:
         sign_up = create_schemas(self.f).get("signUp")
         with ThreadPoolExecutor(max_workers=8) as pool:

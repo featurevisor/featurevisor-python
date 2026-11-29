@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 from ..modules import FeaturevisorModule
-from ._engine import Resolver, Validator, compile_node
+from ._engine import Resolver, Validator, compile_node, matched_of, mutated_rules
 from ._messages import Scope
 from ._paths import Step
 
@@ -31,7 +31,16 @@ class Store(Resolver):
                             "Pass a child's context to validate instead.")
         self.f = f
         self._lock = threading.Lock()
-        self._compiled: dict[str, tuple[Any, Validator]] = {}
+        # Validators by the identity of their node, one cache for every handle, view and field of this instance,
+        # and the rules of a node with the mutations of an id applied, so a view's nodes are the same objects
+        # for the same matches. Each entry holds its node, which keeps its identity, and a new datafile starts them again.
+        # Two generations of each: a new datafile makes the current maps the previous ones, and a hit in the
+        # previous map moves into the current one, so unchanged schemas keep theirs and memory holds two datafiles' worth.
+        self._compiled: dict[int, tuple[Any, Validator]] = {}
+        self._compiled_before: dict[int, tuple[Any, Validator]] = {}
+        self._mutated: dict[tuple[int, str], tuple[Any, dict[str, Any]]] = {}
+        self._mutated_before: dict[tuple[int, str], tuple[Any, dict[str, Any]]] = {}
+        self._revision: Any = None
         self._reported: set[str] = set()
         api: dict[str, Any] = {}
         with _named_lock:
@@ -86,14 +95,42 @@ class Store(Resolver):
         node = self.entry(key)
         if node is None:
             return None
+        return node, self.compile(node)
+
+    def _fresh(self) -> None:
+        revision = self.api["get_revision"]()
+        if revision != self._revision:
+            with self._lock:
+                self._compiled_before, self._compiled = self._compiled, {}
+                self._mutated_before, self._mutated = self._mutated, {}
+                self._revision = revision
+
+    def compile(self, node: dict[str, Any]) -> Validator:
+        """A node's validator, compiled once for this instance, however many handles and views reach it."""
+        self._fresh()
         with self._lock:
-            cached = self._compiled.get(key)
-        if cached is not None and cached[0] is node:
-            return node, cached[1]
+            cached = self._compiled.get(id(node)) or self._compiled_before.get(id(node))
+            if cached is not None and cached[0] is node:
+                self._compiled[id(node)] = cached
+                return cached[1]
         validate = compile_node(node, self)
         with self._lock:
-            self._compiled[key] = (node, validate)
-        return node, validate
+            self._compiled[id(node)] = (node, validate)
+        return validate
+
+    def mutated_rules(self, node: dict[str, Any], mutation_id: str) -> dict[str, Any]:
+        """A node's rules with the mutations an id names applied, the same object for the same id."""
+        self._fresh()
+        key = (id(node), mutation_id)
+        with self._lock:
+            cached = self._mutated.get(key) or self._mutated_before.get(key)
+            if cached is not None and cached[0] is node:
+                self._mutated[key] = cached
+                return cached[1]
+        rules = mutated_rules(node, mutation_id)
+        with self._lock:
+            self._mutated[key] = (node, rules)
+        return rules
 
     def evaluate(self, schema: str, context: dict[str, Any] | None, callback: Callable[[dict[str, Any], Any], Any]) -> Any:
         """Runs the callback in the schema's package evaluation, so modules see it as they
@@ -144,6 +181,11 @@ class Store(Resolver):
                 "message": f'Schema "{key}" is not in the datafile. Check that a target delivers it.',
                 "details": {"schemaKey": key},
             })
+
+
+# The node of an array without items, which holds strings, shared so that caches by node hit for its items.
+# Nothing writes to a located node.
+STRING_ITEMS: dict[str, Any] = {"type": "string"}
 
 
 @dataclass
@@ -227,7 +269,7 @@ def locate(resolve: Resolver, root: Any, steps: Sequence[Step], mpath: Sequence[
         # An index or []: every item of an array is described alike.
         if resolved.get("type") != "array":
             return None
-        node = resolved["items"] if "items" in resolved else {"type": "string"}
+        node = resolved["items"] if "items" in resolved else STRING_ITEMS
         mpath.append("[]")
         if in_view:
             value = value[step.index] if step.kind == "index" and isinstance(value, list) and step.index < len(value) else None

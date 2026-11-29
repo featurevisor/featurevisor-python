@@ -10,10 +10,10 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from ._derived import (constraints_of, field_constraints_of, field_keys_of, field_options_of, kind_of_field,
                        options_of)
-from ._engine import Position, Run, Validator, annotations_of, compile_node, report, title_of
+from ._engine import Position, Run, Validator, annotations_of, report, title_of
 from ._json import plain, same
 from ._messages import Lookup, Sources, form_messages
-from ._paths import ITEMS, Step, format_steps, is_at_or_inside, matches_steps, parse_path, steps_of
+from ._paths import ITEMS, Step, format_steps, is_at_or_inside, matches_steps, parse_path, reads_as_key, steps_of
 from ._store import Walk, locate
 from ._types import (CheckInfo, Constraints, Message, MessageInfo, OptionSource, Refinement, SchemaIssue,
                      SchemaOption, SchemaValidationError, ValidationResult, make_option)
@@ -95,7 +95,7 @@ class SchemaHandle:
         self._view = view
         self._lock = threading.Lock()
         self._handles: dict[str, SchemaHandle] = {}
-        self._compiled: tuple[Any, Validator, Any, Lookup] | None = None
+        self._located: tuple[Any, Any, Lookup] | None = None
         self._memo: tuple[Any, str, dict[str, Any]] | None = None
 
     @property
@@ -196,7 +196,7 @@ class SchemaHandle:
         def run(context: dict[str, Any], match: Any) -> Any:
             info = MessageInfo(lambda: context)
             sources = Sources(self._form, self._schemas._messages, info)
-            return callback(Run(self.key, sources, self._schemas._translate, match=match))
+            return callback(Run(self.key, sources, self._schemas._translate, match))
 
         return self._store.evaluate(self.key, merged, run)
 
@@ -212,26 +212,26 @@ class SchemaHandle:
         if not self._steps and self._view is None:
             return validate, node, Lookup([])
         if self._view is None:
-            # A field's node is kept until its schema changes.
+            # Where a field sits is kept until its schema changes, and its validator comes from the store.
             version = store.version(self.key)
             with self._lock:
-                compiled = self._compiled
-            if compiled is not None and compiled[0] == version:
-                return compiled[1], compiled[2], compiled[3]
+                known = self._located
+            if known is not None and known[0] == version:
+                return store.compile(known[1]), known[1], known[2]
             field = locate(store, node, self._steps)
             if field is None:
                 return None
-            entry = (version, compile_node(field.node, store), field.node, Lookup(field.mpath, field.scopes))
+            entry = (version, field.node, Lookup(field.mpath, field.scopes))
             with self._lock:
-                self._compiled = entry
-            return entry[1], entry[2], entry[3]
+                self._located = entry
+            return store.compile(entry[1]), entry[1], entry[2]
         view = self._view
         walk = Walk(place(view.values, self._steps[view.start:], value), view.start,
-                    adjuster(run.match))
+                    adjuster(run.match, store.mutated_rules))
         field = locate(store, node, self._steps, walk=walk)
         if field is None:
             return None
-        return compile_node(field.node, store), field.node, Lookup(field.mpath, field.scopes)
+        return store.compile(field.node), field.node, Lookup(field.mpath, field.scopes)
 
     def _apply_rules(self, value: Any, run: Run) -> tuple[Validator, Any, Lookup] | None:
         located = self._locate(value, run)
@@ -309,8 +309,8 @@ class SchemaHandle:
         else:
             found = Lookup([*lookup.mpath, *(str(part) for part in path)], list(lookup.scopes))
         params = {"refine": check.key} if check.kind == "refine" else {"optionSource": check.key}
-        reporting = Run(run.schema, run.sources, run.translate, match=run.match)
-        report(reporting, Position(path, found), code, params, path, found, None if code == "refineError" else check.message)
+        reporting = Run(run.schema, run.sources, run.translate, run.match)
+        report(reporting, Position(path, found), code, params, None if code == "refineError" else check.message)
         return reporting.issues
 
     # Fields
@@ -322,7 +322,7 @@ class SchemaHandle:
     def _child(self, key: str) -> SchemaHandle:
         """The handle for one of an object's fields by its key, the same handle at gives
         when the key reads as itself, and its own for a key such as "a.b", "*" or "2024"."""
-        if key and key[0] not in ".[]*" and not key[0].isdigit() and not any(c in key for c in ".[]"):
+        if reads_as_key(key):
             return self.at(key)
         return self._handle("\x00" + key, lambda: [Step("key", key=key)])
 
@@ -353,7 +353,7 @@ class SchemaHandle:
             return (field.node, field.required) if field is not None else None
         # A view's mutations match in the schema's evaluation, with the view's context.
         def described(_context: dict[str, Any], match: Any) -> tuple[Any, bool] | None:
-            adjust = adjuster(match)
+            adjust = adjuster(match, store.mutated_rules)
             field = locate(store, root[0], self._steps, walk=Walk(view.values, view.start, adjust))
             if field is None:
                 return None

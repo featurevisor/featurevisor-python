@@ -42,10 +42,10 @@ The Featurevisor Python SDK evaluates flags, variations and variables in Python 
   - [Get a handle](#get-a-handle)
   - [Read constraints and choices](#read-constraints-and-choices)
   - [Read annotations](#read-annotations)
+  - [Follow the values typed so far](#follow-the-values-typed-so-far)
   - [Choose the messages](#choose-the-messages)
   - [Check in code](#check-in-code)
   - [Options from your application](#options-from-your-application)
-  - [Follow the values typed so far](#follow-the-values-typed-so-far)
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
   - [Patterns](#patterns)
@@ -676,13 +676,13 @@ It holds no copy of the schemas. Every call reads the datafile `f` has now, so a
 ### Validate a value
 
 ```python
-sign_up = {
+value = {
     "email": "user-1@example.com",
     "displayName": "A",
     "country": "nl",
 }
 
-result = s.validate("signUp", sign_up)
+result = s.validate("signUp", value)
 
 if not result.valid:
     ...  # show result.issues beside the form's fields
@@ -724,7 +724,7 @@ Validation reports every issue it finds, so a form can mark every field at once.
 
 ### Get a handle
 
-`s.get(key)` gives the schema's handle:
+A handle is one schema as an object your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. `s.get(key)` gives one:
 
 ```python
 sign_up = s.get("signUp")
@@ -732,20 +732,20 @@ sign_up = s.get("signUp")
 
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Member                                      | What it is                                                                       |
-| ------------------------------------------- | -------------------------------------------------------------------------------- |
-| `validate`, `is_valid`, `parse`             | As on `s`, without the key                                                       |
-| `avalidate`                                 | Validation awaiting your [checks in code](#check-in-code)                        |
-| `at(path)`                                  | The handle of one field, such as `at("displayName")`                             |
-| `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name` |
-| `constraints`, `field_constraints`          | HTML validation attributes, [below](#read-constraints-and-choices)               |
-| `options`, `field_options`, `option(value)` | Its choices, and one of them by value                                            |
-| `kind`                                      | What its rules make the field, such as `"select"`                                |
-| `annotations`                               | Its [annotations](#read-annotations)                                             |
-| `with_input(input)`                         | The same handle with an [input](#follow-the-values-typed-so-far)                 |
-| `reads`                                     | The fields its rules' conditions read                                            |
-| `subscribe(listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema             |
-| `key`, `path`, `name`                       | The schema's key, and the field's path and own name                              |
+| Member                                      | What it is                                                                                                         |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `validate`, `is_valid`, `parse`             | As on `s`, without the key                                                                                         |
+| `avalidate`                                 | Validation awaiting your [checks in code](#check-in-code)                                                          |
+| `at(path)`                                  | The handle of one field, such as `at("displayName")`                                                               |
+| `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name`                                   |
+| `constraints`, `field_constraints`          | HTML validation attributes, `field_constraints` by field path on an object, [below](#read-constraints-and-choices) |
+| `options`, `field_options`, `option(value)` | Its choices, `field_options` by field path on an object, and one choice by value                                   |
+| `kind`                                      | What its rules make the field, such as `"select"`                                                                  |
+| `annotations`                               | Its [annotations](#read-annotations)                                                                               |
+| `with_input(input)`                         | The same handle with an [input](#follow-the-values-typed-so-far)                                                   |
+| `reads`                                     | The fields its rules' conditions read                                                                              |
+| `subscribe(listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                               |
+| `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                |
 
 `at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
@@ -792,6 +792,22 @@ sign_up.annotations["title"]  # "Create your account"
 
 `default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations, `{}`. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
 
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `with_input(input)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```python
+values = {
+    "accountType": "business",
+    "country": "nl",
+}
+
+sign_up.at("taxId").constraints.required                    # False
+sign_up.with_input(values).at("taxId").constraints.required  # True
+```
+
+Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+
 ### Choose the messages
 
 `messages` on `create_schemas` words every schema's issues, per code, as a template or a function of the params:
@@ -813,11 +829,11 @@ s = create_schemas(
 3. The application's, from `messages` on `create_schemas`.
 4. The default, in English.
 
-`translate` on `create_schemas` gets each issue, with the message chosen, and returns what the issue says, or `None` to keep it. Keep the text in your translation system, and let schemas and `messages` hold keys, such as `errors.required`, which `translate` turns into text.
+`translate` on `create_schemas` gets each issue, with the message chosen, and returns what the issue says, or `None` to keep it. With translations, `messages` holds keys, such as `errors.required`, and `translate` turns each into text.
 
 ### Check in code
 
-Some checks need your application, such as whether a display name is taken. Give them to a handle in `refine`, each a `Refinement` with a `key`, a `check`, a `path` and a `message`:
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `refine`, each a `Refinement` with a `key` and a `check`, and the `path` it checks, a `message` and `reads` as it needs them:
 
 ```python
 from featurevisor.schemas import Refinement
@@ -835,6 +851,7 @@ result = await sign_up.avalidate(value)
 
 - `check` gets the value at its path, and `info` with the whole `input` and the `context`. It returns `True` when the value passes, or a coroutine of it.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
+- Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
 - Its issue has code `refine` and `params["refine"]` `"nameAvailable"`, with the field's title. A check that raises gives `refineError`, and validation fails closed.
 - `avalidate` awaits every check, running them concurrently, and returns the result, whose issues say what failed. `validate` answers at once, so a check that is a coroutine function reports `refineError` there.
 
@@ -864,22 +881,6 @@ await city.search("am")
 - `search` returns choices shaped like `options`, or values alone, now or as a coroutine. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `can_search` says whether a field has one.
 - `lookup` returns the choice for a value, `True` when it carries nothing more, or `None` when there is none. A handle's `await lookup(value)` returns the schema's own choice first, then the source's.
 - Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by `message`.
-
-### Follow the values typed so far
-
-A handle's constraints and choices describe the schema's own rules, which no condition changes. `with_input(input)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
-
-```python
-values = {
-    "accountType": "business",
-    "country": "nl",
-}
-
-sign_up.at("taxId").constraints.required                    # False
-sign_up.with_input(values).at("taxId").constraints.required  # True
-```
-
-Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
 
 ### Validate on the server
 

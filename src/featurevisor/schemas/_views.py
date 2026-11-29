@@ -4,18 +4,19 @@ from __future__ import annotations
 
 from typing import Any, Callable, Sequence
 
-from ._engine import Matcher, Resolver, has_mutations, inputs_of, matching_mutations, mutated_rules
+from ._engine import Matcher, Resolver, has_mutations, inputs_of, matching_mutations
 from ._paths import Step
 
 
-def adjuster(match: Matcher) -> Callable[[Any, Any], Any]:
-    """Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation."""
+def adjuster(match: Matcher, rules_of: Callable[[Any, str], Any]) -> Callable[[Any, Any], Any]:
+    """Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
+    The rules come from the store, so the same matches give the same node."""
 
     def adjust(node: Any, value: Any) -> Any:
         if not has_mutations(node):
             return node
         try:
-            return mutated_rules(node, matching_mutations(node, value, match))
+            return rules_of(node, matching_mutations(node, value, match))
         except Exception:  # noqa: BLE001
             return node
 
@@ -89,8 +90,8 @@ def reads_of(node: Any, resolve: Resolver) -> list[str]:
             return
         for name in ("mutations", "issues"):
             for entry in current.get(name) or []:
-                def add(path: Any) -> None:
-                    if isinstance(path, str) and join(at, path) not in reads:
+                def add(path: str) -> None:
+                    if join(at, path) not in reads:
                         reads.append(join(at, path))
                 inputs_of(entry.get("conditions") if isinstance(entry, dict) else None, add)
         key = current.get("schema")

@@ -30,12 +30,18 @@ ITEMS = Step("items")
 VALUES = Step("values")
 
 
-def _step(text: str) -> Step:
+def _step(text: str, key: str | None = None) -> Step:
+    """What a piece of a path is: every value, an index or a key, which is the text unless given."""
     if text == "*":
         return VALUES
     if _INDEX.fullmatch(text):
         return Step("index", index=int(text))
-    return Step("key", key=text)
+    return Step("key", key=text if key is None else key)
+
+
+def reads_as_key(key: str) -> bool:
+    """Whether parse_path reads a key as itself, so at(key) and an object's own field are the same handle."""
+    return key != "" and not any(character in key for character in ".[]") and _step(key).kind == "key"
 
 
 def parse_path(path: str) -> list[Step]:
@@ -56,14 +62,8 @@ def parse_path(path: str) -> list[Step]:
             key = ""
             end = path.find("]", index)
             inside = path[index + 1:] if end == -1 else path[index + 1:end]
-            if inside == "":
-                steps.append(ITEMS)
-            elif inside == "*":
-                steps.append(VALUES)
-            elif _INDEX.fullmatch(inside):
-                steps.append(Step("index", index=int(inside)))
-            else:
-                steps.append(Step("key", key=inside.strip("\"'")))
+            # Classified before the quotes come off, so ["0"] stays the key 0.
+            steps.append(ITEMS if inside == "" else _step(inside, inside.strip("\"'")))
             index = len(path) if end == -1 else end + 1
         else:
             key += character

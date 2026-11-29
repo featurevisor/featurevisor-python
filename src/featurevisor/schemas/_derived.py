@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from ._engine import Resolver, annotations_of, is_const_list, option_entry, resolve_node
 from ._json import is_number, same
 from ._types import Constraints, SchemaOption, make_option
+
+
+T = TypeVar("T")
 
 
 def non_null_branch(node: dict[str, Any], resolve: Resolver) -> dict[str, Any] | None:
@@ -70,9 +73,10 @@ def constraints_of(node: Any, required: bool, resolve: Resolver) -> Constraints:
     return Constraints(required=is_required, multiple=kind == "array")
 
 
-def field_constraints_of(node: Any, resolve: Resolver) -> dict[str, Constraints]:
-    """An object's fields' constraints by dot path, nested objects included and lists left to their rows' handles."""
-    result: dict[str, Constraints] = {}
+def _by_path(node: Any, resolve: Resolver, read: Callable[[Any, bool], T | None]) -> dict[str, T]:
+    """What read says of each field of an object by dot path, nested objects included and lists left to their
+    rows' handles, for the fields it says something of."""
+    result: dict[str, T] = {}
 
     def collect(current: dict[str, Any], prefix: str, depth: int) -> None:
         properties = current.get("properties")
@@ -82,7 +86,9 @@ def field_constraints_of(node: Any, resolve: Resolver) -> dict[str, Constraints]
         required: list[Any] = listed if isinstance(listed, list) else []
         for key, child in properties.items():
             path = prefix + key
-            result[path] = constraints_of(child, key in required, resolve)
+            found = read(child, key in required)
+            if found is not None:
+                result[path] = found
             resolved = resolve_node(child, resolve)
             if is_object_node(resolved):
                 collect(resolved, path + ".", depth + 1)  # type: ignore[arg-type]
@@ -91,6 +97,11 @@ def field_constraints_of(node: Any, resolve: Resolver) -> dict[str, Constraints]
     if is_object_node(resolved):
         collect(resolved, "", 0)  # type: ignore[arg-type]
     return result
+
+
+def field_constraints_of(node: Any, resolve: Resolver) -> dict[str, Constraints]:
+    """An object's fields' constraints by dot path, nested objects included and lists left to their rows' handles."""
+    return _by_path(node, resolve, lambda child, required: constraints_of(child, required, resolve))
 
 
 def _choices_of(node: Any, resolve: Resolver, branch: bool = False, depth: int = 0) -> list[SchemaOption] | None:
@@ -130,25 +141,7 @@ def options_of(node: Any, resolve: Resolver) -> list[SchemaOption]:
 
 def field_options_of(node: Any, resolve: Resolver) -> dict[str, list[SchemaOption]]:
     """An object's fields' choices by dot path, only for fields that list some."""
-    result: dict[str, list[SchemaOption]] = {}
-
-    def collect(current: dict[str, Any], prefix: str, depth: int) -> None:
-        properties = current.get("properties")
-        if not isinstance(properties, dict) or depth > 64:
-            return
-        for key, child in properties.items():
-            path = prefix + key
-            choices = _choices_of(child, resolve)
-            if choices is not None:
-                result[path] = choices
-            resolved = resolve_node(child, resolve)
-            if is_object_node(resolved):
-                collect(resolved, path + ".", depth + 1)  # type: ignore[arg-type]
-
-    resolved = resolve_node(node, resolve)
-    if is_object_node(resolved):
-        collect(resolved, "", 0)  # type: ignore[arg-type]
-    return result
+    return _by_path(node, resolve, lambda child, required: _choices_of(child, resolve))
 
 
 def field_keys_of(node: Any, resolve: Resolver) -> list[str]:

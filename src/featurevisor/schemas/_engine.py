@@ -12,6 +12,7 @@ from ..conditions import get_portable_timestamp
 from ..mutations import apply_variable_operations
 from ._json import ABSENT, is_finite_number, is_integer, is_number, is_primitive, kind_of, same, stringify
 from ._messages import Lookup, Scope, Sources, choose_message
+from ._paths import is_at_or_inside
 from ._patterns import compile_pattern
 from ._types import SchemaIssue
 
@@ -27,6 +28,8 @@ class Run:
     schema: str
     sources: Sources
     translate: Callable[[SchemaIssue, Any], str | None] | None
+    match: Matcher
+    """Answers conditions in the schema's package evaluation, with the context its modules leave."""
     issues: list[SchemaIssue] = field(default_factory=list)
     trial: bool = False
     """Counting oneOf branches only notes whether a branch failed, without wording anything."""
@@ -35,12 +38,9 @@ class Run:
     """The paths of the issues of shape found so far, which hold back the issues entries that read them."""
     depth: int = 0
     """How many references the walk follows at this point, which only a value nested as deep can need."""
-    match: Matcher = field(default=lambda conditions, reader: False)
-    """Answers conditions in the schema's package evaluation, with the context its modules leave.
-    Every run is made with one, and a run without one matches nothing."""
 
     def trial_run(self) -> Run:
-        return Run(self.schema, self.sources, self.translate, trial=True, depth=self.depth, match=self.match)
+        return Run(self.schema, self.sources, self.translate, self.match, trial=True, depth=self.depth)
 
 
 @dataclass
@@ -72,20 +72,19 @@ SHAPE_CODES = frozenset({"type", "required", "enum", "const", "additionalPropert
                          "format"})
 
 
-def report(run: Run, at: Position, code: str, params: dict[str, Any], path: list[Any] | None = None,
-           lookup: Lookup | None = None, own: str | None = None) -> None:
+def report(run: Run, at: Position, code: str, params: dict[str, Any], own: str | None = None) -> None:
+    """Reports an issue at a position, which holds the issue's path and where its message is looked for."""
     run.failed = True
     if code in SHAPE_CODES:
-        run.shapes.append(list(path if path is not None else at.path))
+        run.shapes.append(list(at.path))
     if run.trial:
         return
-    path = at.path if path is None else path
-    lookup = at.lookup if lookup is None else lookup
+    lookup = at.lookup
     # The field's title, so a message can say {title} is required.
     if lookup.title is not None:
         params = {**params, "title": lookup.title}
-    message = choose_message(code, params, path, lookup, run.sources, own)
-    issue = SchemaIssue(message, tuple(path), code, params, run.schema)
+    message = choose_message(code, params, at.path, lookup, run.sources, own)
+    issue = SchemaIssue(message, tuple(at.path), code, params, run.schema)
     if run.translate is not None:
         translated = run.translate(issue, run.sources.info)
         if isinstance(translated, str):
@@ -146,13 +145,16 @@ def own_scopes(node: Any, base: int, resolve: Resolver, scopes: list[Scope], see
 
 def resolve_node(node: Any, resolve: Resolver) -> dict[str, Any] | None:
     """The node a reference resolves to, through any chain of references."""
-    seen: set[str] = set()
+    seen: set[str] | None = None
     current = node
     while isinstance(current, dict):
         schema = current.get("schema")
         if not isinstance(schema, str):
             return current
-        if schema in seen:
+        # The set of references followed is made only for a node that is one.
+        if seen is None:
+            seen = set()
+        elif schema in seen:
             return None
         seen.add(schema)
         current = resolve.node(schema)
@@ -198,23 +200,38 @@ def _compile_one_of(node: dict[str, Any], resolve: Resolver) -> Validator:
         return _compile_const_list(node, resolve)
     branch_nodes = node["oneOf"]
     branches = [compile_node(branch, resolve) for branch in branch_nodes]
+    # The nodes the branches resolved to when the kinds were last worked out, and the branch that takes each kind
+    # of value when no two branches take the same kind, otherwise None.
+    cached: tuple[list[dict[str, Any] | None], dict[str, int] | None] | None = None
+
+    def kinds_now() -> dict[str, int] | None:
+        """Read each time, since a branch's reference can resolve to another schema, and kept until it does."""
+        nonlocal cached
+        nodes = [resolve_node(branch, resolve) for branch in branch_nodes]
+        current = cached
+        if current is not None and all(a is b for a, b in zip(current[0], nodes)):
+            return current[1]
+        # Disjoint when every branch can say what it takes and no kind repeats across them.
+        select: dict[str, int] = {}
+        disjoint = True
+        for index, resolved in enumerate(nodes):
+            kinds = _branch_kinds(resolved) if resolved is not None else None
+            if kinds is None or any(kind in select for kind in kinds):
+                disjoint = False
+                break
+            select.update({kind: index for kind in kinds})
+        cached = (nodes, select if disjoint else None)
+        return cached[1]
 
     def validate(value: Any, run: Run, at: Position) -> None:
-        # The kinds each branch takes, read each time, since a branch's reference can resolve to another schema.
-        kinds = []
-        for branch in branch_nodes:
-            resolved = resolve_node(branch, resolve)
-            kinds.append(_branch_kinds(resolved) if resolved is not None else None)
-        disjoint = all(kind is not None for kind in kinds) and all(
-            not (kinds[a] & kinds[b]) for a in range(len(kinds)) for b in range(len(kinds)) if a != b)  # type: ignore[operator]
-        if disjoint:
+        select = kinds_now()
+        if select is not None:
             # The value's type selects a branch, whose own issues are the ones reported.
-            kind = kind_of(value)
-            for index, kind_set in enumerate(kinds):
-                if kind in kind_set:  # type: ignore[operator]
-                    branches[index](value, run, at)
-                    return
-            report(run, at, "oneOf", {"matches": 0})
+            selected = select.get(kind_of(value))
+            if selected is None:
+                report(run, at, "oneOf", {"matches": 0})
+            else:
+                branches[selected](value, run, at)
             return
         matches = 0
         for branch in branches:
@@ -321,8 +338,8 @@ def _compile_object(node: dict[str, Any], resolve: Resolver) -> Validator:
                 # A missing key's issue is at the key, worded by the messages for that field, with its title.
                 mpath = [*at.lookup.mpath, key]
                 scopes = own_scopes(properties.get(key), len(mpath), resolve, list(at.lookup.scopes))
-                report(run, at, "required", {"key": key}, [*at.path, key],
-                       Lookup(mpath, scopes, title_of(properties.get(key), resolve)))
+                report(run, Position([*at.path, key], Lookup(mpath, scopes, title_of(properties.get(key), resolve))),
+                       "required", {"key": key})
         for key, child in value.items():
             if key in compiled:
                 compiled[key](child, run, Position([*at.path, key], Lookup([*at.lookup.mpath, key], at.lookup.scopes)))
@@ -332,11 +349,12 @@ def _compile_object(node: dict[str, Any], resolve: Resolver) -> Validator:
                 compiled_additional(child, run, Position([*at.path, key], Lookup([*at.lookup.mpath, "*"], at.lookup.scopes)))
             elif properties is not None or closed:
                 # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
-                report(run, at, "additionalProperties", {"key": key}, [*at.path, key], Lookup(at.lookup.mpath, at.lookup.scopes))
+                report(run, Position([*at.path, key], Lookup(at.lookup.mpath, at.lookup.scopes)),
+                       "additionalProperties", {"key": key})
             elif not is_primitive(child):
                 # Without properties or additionalProperties, an object is flat.
-                report(run, at, "type", {"type": "primitive", "received": kind_of(child)}, [*at.path, key],
-                       Lookup(at.lookup.mpath, at.lookup.scopes))
+                report(run, Position([*at.path, key], Lookup(at.lookup.mpath, at.lookup.scopes)),
+                       "type", {"type": "primitive", "received": kind_of(child)})
 
     return validate
 
@@ -495,10 +513,20 @@ def has_mutations(node: Any) -> bool:
     return isinstance(node, dict) and isinstance(node.get("mutations"), list) and bool(node["mutations"])
 
 
+def input_reader(value: Any) -> Callable[[str], Any]:
+    """The reader for input leaves, which read the value at the node whose conditions they answer."""
+    return lambda path: read_input(value, path)
+
+
+def matched_of(mutation_id: str) -> list[int]:
+    """The indexes of the mutations an id such as "0,2," names, in order."""
+    return [int(index) for index in mutation_id.split(",") if index]
+
+
 def matching_mutations(node: dict[str, Any], value: Any, match: Matcher) -> str:
     """Which of a node's mutations match the value at it, as an id such as "0,2,"."""
     # input reads the value at this node, so a mutation in address reads the address's own fields.
-    reader = lambda path: read_input(value, path)  # noqa: E731
+    reader = input_reader(value)
     return "".join(
         f"{index},"
         for index, mutation in enumerate(node["mutations"])
@@ -509,9 +537,8 @@ def matching_mutations(node: dict[str, Any], value: Any, match: Matcher) -> str:
 def mutated_rules(node: dict[str, Any], mutation_id: str) -> dict[str, Any]:
     """A node's rules with the mutations an id names applied in order, without mutations."""
     rules: Any = {key: value for key, value in node.items() if key != "mutations"}
-    for index in mutation_id.split(","):
-        if index:
-            rules = apply_variable_operations(rules, node["mutations"][int(index)].get("operations"))
+    for index in matched_of(mutation_id):
+        rules = apply_variable_operations(rules, node["mutations"][index].get("operations"))
     if not isinstance(rules, dict):
         raise ValueError("Mutations of a schema node must keep it an object")
     return rules
@@ -523,6 +550,9 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
     combination of matches compiles once and is kept for the node. An issue whose
     rule a matching mutation set or changed names the last such mutation."""
     mutations = node["mutations"]
+    # The paths of each mutation's operations, read once.
+    operation_paths = [[operation.get("path", []) for operation in mutation.get("operations", [])
+                        if isinstance(operation, dict)] for mutation in mutations]
     variants: dict[str, tuple[Validator | None, dict[str, Any], list[int], Exception | None]] = {}
     lock = threading.Lock()
 
@@ -531,7 +561,7 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
         with lock:
             variant = variants.get(mutation_id)
         if variant is None:
-            matched = [int(index) for index in mutation_id.split(",") if index]
+            matched = matched_of(mutation_id)
             try:
                 rules = mutated_rules(node, mutation_id)
                 variant = (compile_node(rules, resolve), rules, matched, None)
@@ -555,22 +585,21 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
             # A mutation inside the node applies last, so its claim stands.
             if issue.mutation is not None:
                 continue
-            rule, whole = _rule_of(rules, issue.path[len(at.path):], issue.code)
+            if issue.code == "refine":
+                # An issue entry's issue sits at its own path, so the mutation is one that changed issues.
+                sets: Callable[[Any], bool] = lambda path: "issues" in path  # noqa: E731
+            else:
+                rule, whole = _rule_of(rules, issue.path[len(at.path):], issue.code)
+                sets = lambda path, rule=rule, whole=whole: _reaches(path, rule, whole)  # type: ignore[misc]  # noqa: E731
             for index in reversed(matched):
-                mutation = mutations[index]
-                paths = [operation.get("path", []) for operation in mutation.get("operations", []) if isinstance(operation, dict)]
-                if issue.code == "refine":
-                    sets = any("issues" in path for path in paths)
-                else:
-                    sets = any(_reaches(path, rule, whole) for path in paths)
-                if sets:
-                    run.issues[position] = replace(issue, mutation=mutation.get("key"))
+                if any(sets(path) for path in operation_paths[index]):
+                    run.issues[position] = replace(issue, mutation=mutations[index].get("key"))
                     break
 
     return validate
 
 
-def inputs_of(conditions: Any, found: Callable[[Any], None]) -> None:
+def inputs_of(conditions: Any, found: Callable[[str], None]) -> None:
     """Calls back with the input paths conditions read, in input and valueFrom, through every group."""
     # Datafiles can carry conditions as JSON text, as features' are.
     if isinstance(conditions, str):
@@ -587,16 +616,13 @@ def inputs_of(conditions: Any, found: Callable[[Any], None]) -> None:
         return
     if not isinstance(conditions, dict):
         return
-    found(conditions.get("input"))
-    if isinstance(conditions.get("valueFrom"), dict):
-        found(conditions["valueFrom"].get("input"))
+    if isinstance(conditions.get("input"), str):
+        found(conditions["input"])
+    value_from = conditions.get("valueFrom")
+    if isinstance(value_from, dict) and isinstance(value_from.get("input"), str):
+        found(value_from["input"])
     for group in ("and", "or", "not"):
         inputs_of(conditions.get(group), found)
-
-
-def _at_or_inside(inner: list[Any], outer: list[str]) -> bool:
-    """Whether inner, a path relative to an object, is outer or a path inside it."""
-    return len(inner) >= len(outer) and all(str(inner[index]) == part for index, part in enumerate(outer))
 
 
 def _compile_issues(node: dict[str, Any], rules: Validator, resolve: Resolver) -> Validator:
@@ -610,7 +636,7 @@ def _compile_issues(node: dict[str, Any], rules: Validator, resolve: Resolver) -
     for entry in entries:
         own: list[list[str]] = [entry["path"].split(".") if isinstance(entry, dict) and entry.get("path") else []]
         if isinstance(entry, dict):
-            inputs_of(entry.get("conditions"), lambda path: own.append(path.split(".")) if isinstance(path, str) else None)
+            inputs_of(entry.get("conditions"), lambda path: own.append(path.split(".")))
         waits.append(own)
 
     def validate(value: Any, run: Run, at: Position) -> None:
@@ -619,22 +645,23 @@ def _compile_issues(node: dict[str, Any], rules: Validator, resolve: Resolver) -
         if not isinstance(value, dict):
             return
         found = [path[len(at.path):] for path in run.shapes[before:]]
-        reader = lambda path: read_input(value, path)  # noqa: E731
+        reader = input_reader(value)
         for index, entry in enumerate(entries):
-            if any(_at_or_inside(path, wait) for path in found for wait in waits[index]):
+            if any(is_at_or_inside(path, wait) for path in found for wait in waits[index]):
                 continue
             if not isinstance(entry, dict) or not run.match(entry.get("conditions"), reader):
                 continue
-            parts = entry["path"].split(".") if entry.get("path") else []
+            # The entry's own path, read once with the fields it waits for.
+            parts = waits[index][0]
             scopes = list(at.lookup.scopes)
             field_node: Any = node
-            for index, part in enumerate(parts):
+            for depth, part in enumerate(parts):
                 properties = (resolve_node(field_node, resolve) or {}).get("properties")
                 field_node = properties.get(part) if isinstance(properties, dict) else None
-                own_scopes(field_node, len(at.lookup.mpath) + index + 1, resolve, scopes)
+                own_scopes(field_node, len(at.lookup.mpath) + depth + 1, resolve, scopes)
             title = title_of(field_node, resolve) if parts else at.lookup.title
-            report(run, at, "refine", {"refine": entry.get("key")}, [*at.path, *parts],
-                   Lookup([*at.lookup.mpath, *parts], scopes, title, entry.get("message")))
+            report(run, Position([*at.path, *parts], Lookup([*at.lookup.mpath, *parts], scopes, title, entry.get("message"))),
+                   "refine", {"refine": entry.get("key")})
 
     return validate
 
