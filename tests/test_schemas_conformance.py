@@ -106,10 +106,10 @@ class BuiltDatafileTests(unittest.TestCase):
                 wanted = self.expected["members"][name]
                 self.assertEqual(handle.path, wanted["path"])
                 self.assertEqual([field.name for field in handle.fields], wanted["fieldKeys"])
-                self.assertEqual(handle.kind, wanted["kind"])
+                self.assertEqual(handle.render_as, wanted["renderAs"])
                 self.assertEqual(handle.reads, wanted["reads"])
                 self.assertEqual(canonical(handle.annotations), canonical(wanted["annotations"]))
-                if handle.kind == "object":
+                if handle.render_as == "object":
                     actual_constraints = {key: constraints(value) for key, value in handle.field_constraints.items()}
                     actual_options = {key: [dict(option.fields) for option in options] for key, options in handle.field_options.items()}
                 else:

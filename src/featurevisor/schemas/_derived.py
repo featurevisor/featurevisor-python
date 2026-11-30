@@ -1,4 +1,4 @@
-"""What a handle derives from its node: constraints, choices, kind, field order and annotations."""
+"""What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations."""
 
 from __future__ import annotations
 
@@ -168,7 +168,7 @@ def field_keys_of(node: Any, resolve: Resolver) -> list[str]:
     return first + sorted(key for key in keys if key not in first)
 
 
-def kind_of_field(node: Any, resolve: Resolver, depth: int = 0, chain: tuple[int, ...] = ()) -> str | None:
+def render_as_of(node: Any, resolve: Resolver, depth: int = 0, chain: tuple[int, ...] = ()) -> str | None:
     """What a node's rules make a field, or None for a oneOf of shapes. `chain` holds the nodes on the way,
     so a schema that comes back to itself, such as a list of such lists, stops."""
     resolved = resolve_node(node, resolve)
@@ -180,12 +180,12 @@ def kind_of_field(node: Any, resolve: Resolver, depth: int = 0, chain: tuple[int
     if isinstance(resolved.get("oneOf"), list):
         # A nullable field is what its other branch is.
         rules = non_null_branch(resolved, resolve)
-        return kind_of_field(rules, resolve, depth + 1, chain) if rules is not None else None
+        return render_as_of(rules, resolve, depth + 1, chain) if rules is not None else None
     kind = resolved.get("type")
     if kind == "string":
         return {"date-time": "date-time", "semver": "version"}.get(resolved.get("format"), "text")  # type: ignore[arg-type]
     if kind == "array":
-        return "multiselect" if kind_of_field(resolved.get("items"), resolve, depth + 1, chain) == "select" else "list"
+        return "multiselect" if render_as_of(resolved.get("items"), resolve, depth + 1, chain) == "select" else "list"
     if kind in ("integer", "number"):
         return "number"
     if kind == "boolean":

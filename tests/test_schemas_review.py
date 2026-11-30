@@ -43,9 +43,9 @@ class ReleaseReviewTests(unittest.TestCase):
         f, _ = make({"tree": {"type": "array", "items": {"schema": "tree"}},
                      "holder": {"type": "object", "properties": {"rows": {"schema": "tree"}}}})
         s = create_schemas(f)
-        self.assertEqual(s.get("tree").kind, "list")
-        self.assertEqual(s.get("holder").field("rows").kind, "list")
-        self.assertEqual(s.get("tree").with_input([]).kind, "list")
+        self.assertEqual(s.get("tree").render_as, "list")
+        self.assertEqual(s.get("holder").field("rows").render_as, "list")
+        self.assertEqual(s.get("tree").with_input([]).render_as, "list")
 
     def test_a_missing_field_is_not_a_missing_schema(self) -> None:
         f, diagnostics = make({"a": {"type": "object", "properties": {"x": {"type": "string"}}}})

@@ -8,7 +8,7 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
-from ._derived import (constraints_of, field_constraints_of, field_keys_of, field_options_of, kind_of_field,
+from ._derived import (constraints_of, field_constraints_of, field_keys_of, field_options_of, render_as_of,
                        options_of)
 from ._engine import Position, Run, Validator, annotations_of, report, title_of, translate_issues
 from ._json import plain, same
@@ -437,9 +437,9 @@ class SchemaHandle:
         return next((option for option in self.options if same(option.value, value)), None)
 
     @property
-    def kind(self) -> str | None:
-        """What the rules make the field, such as "text", "select" or "date-time", or None for a oneOf of shapes."""
-        return self._derive("kind", lambda node, required: kind_of_field(node, self._store), None)
+    def render_as(self) -> str | None:
+        """What the rules say the field renders as, such as "text", "select" or "date-time", or None for a oneOf of shapes."""
+        return self._derive("render_as", lambda node, required: render_as_of(node, self._store), None)
 
     # Option sources
 
