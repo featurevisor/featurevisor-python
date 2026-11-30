@@ -66,7 +66,10 @@ class Schemas:
         with self._lock:
             handle = self._handles.get(key)
             if handle is None:
-                handle = self._handles[key] = SchemaHandle(self, key)
+                handle = SchemaHandle(self, key)
+                # Only for a key the datafile has, so asking for keys it lacks keeps nothing.
+                if self._store.entry(key) is not None:
+                    self._handles[key] = handle
             return handle
 
     def validate(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> ValidationResult:

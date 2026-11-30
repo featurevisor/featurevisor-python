@@ -10,7 +10,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from ..compare_versions import is_valid_version
 from ..conditions import get_portable_timestamp
 from ..mutations import apply_variable_operations
-from ._json import ABSENT, is_finite_number, is_integer, is_number, is_primitive, kind_of, same, stringify
+from ._json import ABSENT, is_finite_number, is_integer, is_number, is_primitive, kind_of, same, stringify, to_double
 from ._messages import Lookup, Scope, Sources, choose_message
 from ._paths import is_at_or_inside
 from ._patterns import compile_pattern
@@ -60,10 +60,12 @@ class Resolver(Protocol):
     def reference_too_deep(self, schema: str) -> None: ...
     def unsupported_pattern(self, pattern: str) -> None: ...
     def mutation_failed(self, schema: str, error: Exception) -> None: ...
+    def check_failed(self, schema: str, check: str, path: str, error: BaseException) -> None: ...
 
 
-# References a walk follows inside one another. Only a schema that references itself
-# without reading deeper into the value gets this far, so the walk fails closed there.
+# The most references a validation follows inside one another, which limits how deep a value can nest
+# through them: a tree whose nodes each reference the tree's schema can be 128 levels deep. A loop of
+# references at one value, which lint rejects, reaches the limit too. Past it, the walk fails closed.
 MAX_REFERENCE_DEPTH = 128
 
 # Issues after which an object's issues could not trust the values they compare, format among them,
@@ -84,12 +86,27 @@ def report(run: Run, at: Position, code: str, params: dict[str, Any], own: str |
     if lookup.title is not None:
         params = {**params, "title": lookup.title}
     message = choose_message(code, params, at.path, lookup, run.sources, own)
-    issue = SchemaIssue(message, tuple(at.path), code, params, run.schema)
-    if run.translate is not None:
-        translated = run.translate(issue, run.sources.info)
-        if isinstance(translated, str):
-            issue = replace(issue, message=translated)
-    run.issues.append(issue)
+    run.issues.append(SchemaIssue(message, tuple(at.path), code, params, run.schema))
+
+
+def translate_issues(run: Run, start: int = 0) -> None:
+    """Hands each issue from an index on to the instance's translator, the last step of its wording,
+    once mutations have named theirs, so a translator sees `mutation` too."""
+    translate = run.translate
+    if translate is None:
+        return
+    for index in range(start, len(run.issues)):
+        issue = run.issues[index]
+        message = translate(issue, run.sources.info)
+        if isinstance(message, str):
+            run.issues[index] = replace(issue, message=message)
+
+
+def missing_field(path: Sequence[Any], mpath: Sequence[str], scopes: Sequence[Scope], field_node: Any,
+                  resolve: Resolver) -> Position:
+    """Where a missing field's issue sits: at the field, worded by the messages for that field, with its title."""
+    return Position(list(path), Lookup(list(mpath), own_scopes(field_node, len(mpath), resolve, list(scopes)),
+                                       title_of(field_node, resolve)))
 
 
 def annotations_of(node: Any, resolve: Resolver, seen: set[str] | None = None) -> dict[str, Any] | None:
@@ -284,9 +301,9 @@ def _compile_number(node: dict[str, Any]) -> Validator:
     maximum = _number_keyword(node, "maximum")
 
     def validate(value: Any, run: Run, at: Position) -> None:
-        if minimum is not None and float(value) < float(minimum):
+        if minimum is not None and to_double(value) < to_double(minimum):
             report(run, at, "minimum", {"minimum": minimum, "value": value})
-        if maximum is not None and float(value) > float(maximum):
+        if maximum is not None and to_double(value) > to_double(maximum):
             report(run, at, "maximum", {"maximum": maximum, "value": value})
 
     return validate
@@ -331,15 +348,13 @@ def _compile_object(node: dict[str, Any], resolve: Resolver) -> Validator:
     closed = has_additional and additional is not True and compiled_additional is None
 
     def validate(value: Any, run: Run, at: Position) -> None:
-        if properties is not None:
-            for key in required:
-                if key in value:
-                    continue
-                # A missing key's issue is at the key, worded by the messages for that field, with its title.
-                mpath = [*at.lookup.mpath, key]
-                scopes = own_scopes(properties.get(key), len(mpath), resolve, list(at.lookup.scopes))
-                report(run, Position([*at.path, key], Lookup(mpath, scopes, title_of(properties.get(key), resolve))),
-                       "required", {"key": key})
+        # Each key `required` lists must be there, whatever `properties` holds.
+        for key in required:
+            if key in value:
+                continue
+            # A missing key's issue is at the key, worded by the messages for that field, with its title.
+            report(run, missing_field([*at.path, key], [*at.lookup.mpath, key], at.lookup.scopes,
+                                      (properties or {}).get(key), resolve), "required", {"key": key})
         for key, child in value.items():
             if key in compiled:
                 compiled[key](child, run, Position([*at.path, key], Lookup([*at.lookup.mpath, key], at.lookup.scopes)))
@@ -357,6 +372,10 @@ def _compile_object(node: dict[str, Any], resolve: Resolver) -> Validator:
                        "type", {"type": "primitive", "received": kind_of(child)})
 
     return validate
+
+
+def _no_value(_value: Any) -> bool:
+    return False
 
 
 _TYPE_CHECKS: dict[str, Callable[[Any], bool]] = {
@@ -417,8 +436,11 @@ def _compile_rules(node: dict[str, Any], resolve: Resolver) -> Validator:
 
 def _compile_typed(node: dict[str, Any], resolve: Resolver) -> Validator:
     """A node's rules by its type: the type itself, then the keywords that type takes."""
-    kind = node.get("type") if isinstance(node.get("type"), str) else None
-    check = _TYPE_CHECKS.get(kind) if kind else None
+    kind = node.get("type")
+    check = _TYPE_CHECKS.get(kind) if isinstance(kind, str) else None
+    if "type" in node and check is None:
+        # A type it does not know, such as `null`, fails every value.
+        check = _no_value
     # With a type, only its own keywords can apply, so only they are compiled.
     string = _compile_string(node, resolve) if kind in (None, "string") else None
     number = _compile_number(node) if kind in (None, "integer", "number") else None

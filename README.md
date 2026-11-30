@@ -697,9 +697,9 @@ if not result.valid:
 - A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `type` `schema` and the schema's `key`, and context the module adds reaches every condition, as it does for flags.
 - `s.keys()` lists the schemas the datafile has, and `s.has(key)` says whether it has one.
 
-A value can be dictionaries, lists, strings, numbers, booleans and `None`, or a dataclass, a pydantic model, a tuple or another mapping or sequence, converted first.
+A value can be dictionaries, lists, strings, numbers, booleans and `None`, or a dataclass, a pydantic model, a tuple or another mapping or sequence, converted first. A `bool` is never a number, although Python makes it an `int`, and an `int` too big for a double reads as infinity, so it fails a `number` with a `type` issue, as in JavaScript.
 
-A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key.
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key and datafile revision. A field a schema in the datafile lacks reports its `schemaNotFound` issue only, with no diagnostic. A `type` the package does not know fails every value with a `type` issue.
 
 ### Read the issues
 
@@ -749,7 +749,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `subscribe(listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                               |
 | `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                |
 
-`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`. Python has no "no value" for a field handle, since `None` is JSON null and a value, so a field validated alone is always checked as given. `required` holds the keys it lists whatever `properties` holds, so an object with only `additionalProperties`, or none of either, still reports each missing key as `required`.
 
 ### Read constraints and choices
 
@@ -854,7 +854,7 @@ result = await sign_up.avalidate(value)
 - `check` gets the value at its path, and `info` with the whole `input` and the `context`. It returns `True` when the value passes, or a coroutine of it.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
-- Its issue has code `refine` and `params["refine"]` `"nameAvailable"`, with the field's title. A check that raises gives `refineError`, and validation fails closed.
+- Its issue has code `refine` and `params["refine"]` `"nameAvailable"`, with the field's title. A check that raises gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic at `error` says which check of which schema, once per schema and check and datafile revision, with the exception as `originalError` and `details` of `schemaKey`, `check` and `path`. A task that is cancelled reports nothing. In a field's handle from `at`, `info.input` is the field's value, and only checks that read no other field run there. A field of a view from the schema's root, such as `with_input(values).at("city")`, gets the whole input.
 - `avalidate` awaits every check, running them concurrently, and returns the result, whose issues say what failed. `validate` answers at once, so a check that is a coroutine function reports `refineError` there.
 
 ### Options from your application
@@ -915,7 +915,7 @@ A datafile whose schema is unchanged calls nothing. `s.close()`, or leaving a `w
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and a check or lookup that raises fails it with `refineError` and one `schema_check_error` diagnostic. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed with `refineError` and a `schema_reference_depth` diagnostic. A loop of references at one value reaches the limit too. Each of these diagnostics is reported once per datafile revision, and again for a new one. The translator `translate` runs last, once mutations have named their issues, so it sees `issue.mutation`. A `with_input` view recomputes its members when the instance's context or sticky values change.
 
 ## Close
 
@@ -1044,84 +1044,6 @@ An invalid initial datafile in an owned instance fails `set_provider_and_wait` w
 
 See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeature/) for resolution reasons, errors, metadata, tracking, lifecycle, and providers for other languages.
 
-## Schemas
-
-Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/) a datafile carries, such as a sign up form's request, with the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript. They are the `featurevisor.schemas` subpackage, installed with the SDK and needing nothing more:
-
-```python
-from featurevisor import create_featurevisor
-from featurevisor.schemas import create_schemas
-
-f = create_featurevisor({"datafile": datafile})
-s = create_schemas(f)
-
-result = s.validate("signUp", request)
-
-if not result.valid:
-    for issue in result.issues:
-        print(issue.field, issue.message)
-```
-
-A value can be dicts, lists, strings, numbers, booleans and `None`, or a dataclass, a pydantic model, a tuple or another mapping or sequence, which is converted first. A `bool` is never a number, although Python makes it an `int`. `parse` returns the value when it passes and raises a `SchemaValidationError` with the issues when it does not. `flatten()` on a result or an error groups the messages by field name, such as `displayName` or `items.0.name`, for an error response.
-
-Every call reads the current datafile, so a new datafile takes effect at the next validation. A context passed to `validate` is merged over the instance's, for rules that change by segment. Validation runs as the schema's evaluation, so a module's `beforeEvaluation` sees `type` `schema` and the schema's `key`, and context it adds reaches every condition, as it does for flags.
-
-### Handles
-
-`s.get("signUp")` returns a schema's handle, and `at(path)` a field's, such as `address.city` or `items[].name`. A handle describes what its rules imply for rendering a form:
-
-```python
-sign_up = s.get("signUp")
-
-[field.name for field in sign_up.fields]  # ["accountType", "displayName", "taxId"], in the schema's order
-sign_up.at("displayName").constraints     # required, min_length and max_length
-sign_up.at("accountType").options         # personal and business, with their titles
-sign_up.at("accountType").kind            # "select"
-```
-
-`constraints.attributes()` gives them as HTML attributes, such as `required` and `maxlength`, for a template. `with_input(values)` returns the same handle for the values a form has so far, so its members describe the rules every matching mutation sets, such as a VAT number that becomes required for a business account.
-
-### Messages
-
-Issues are worded by the form's messages, then the schema's, then the application's, then a default in English:
-
-```python
-s = create_schemas(
-    f,
-    messages={"required": "{title} is required"},
-    translate=lambda issue, info: translations.get(issue.code),
-)
-```
-
-A message can also be a function of the params and the info. A translator returning `None` keeps the chosen message.
-
-### Checks in code
-
-Refinements check what rules cannot express, and option sources check a value against choices from the application. Both run after the rules, only where the rules found nothing:
-
-```python
-from featurevisor.schemas import OptionSource, Refinement
-
-async def username_is_free(value, info):
-    return await users.is_free(value)
-
-sign_up = s.get(
-    "signUp",
-    refine=[Refinement("usernameFree", username_is_free, path="username")],
-    option_sources=[OptionSource("cities", "city", lookup=lambda value, info: cities.find(value))],
-)
-
-result = await sign_up.avalidate(request)
-```
-
-`avalidate` awaits every check, running them concurrently, and returns the result, whose issues say what failed. `validate` answers at once, so a check that is a coroutine function reports `refineError` there. A lookup that finds nothing reports `enum`, and a check that raises reports `refineError`. `await handle.search(query)` returns the source's suggestions.
-
-Handles are safe to use from many threads. `close()` on the instance, or leaving a `with create_schemas(f) as s:` block, stops its subscriptions and removes its module from the Featurevisor instance.
-
-### Patterns
-
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
-
 ## CLI usage
 
 Install the package in your Python environment:
@@ -1130,7 +1052,7 @@ Install the package in your Python environment:
 python -m pip install "featurevisor>=4.0.0,<5"
 ```
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0

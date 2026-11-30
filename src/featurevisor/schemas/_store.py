@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 from ..modules import FeaturevisorModule
-from ._engine import Resolver, Validator, compile_node, matched_of, mutated_rules
+from ._engine import MAX_REFERENCE_DEPTH, Resolver, Validator, compile_node, matched_of, mutated_rules
 from ._messages import Scope
 from ._paths import Step
 
@@ -40,8 +40,12 @@ class Store(Resolver):
         self._compiled_before: dict[int, tuple[Any, Validator]] = {}
         self._mutated: dict[tuple[int, str], tuple[Any, dict[str, Any]]] = {}
         self._mutated_before: dict[tuple[int, str], tuple[Any, dict[str, Any]]] = {}
+        # What was reported for the datafile of this revision, dropped for a new one.
         self._revision: Any = None
         self._reported: set[str] = set()
+        self._context_changes = 0
+        self._watching = False
+        self._stops: list[Callable[[], None]] = []
         api: dict[str, Any] = {}
         with _named_lock:
             takes_name = f not in _named
@@ -61,8 +65,13 @@ class Store(Resolver):
             self.close()
             raise RuntimeError("featurevisor.schemas needs a featurevisor whose modules can read datafile sections.")
         self.api = api
+        # A new datafile starts the compiled maps again, whether or not its revision changed.
+        self._stops.append(f.on("datafile_set", lambda _details: self._rotate()))
 
     def close(self) -> None:
+        for stop in self._stops:
+            stop()
+        self._stops.clear()
         if self._remove is not None:
             self._remove()
             self._remove = None
@@ -97,17 +106,29 @@ class Store(Resolver):
             return None
         return node, self.compile(node)
 
-    def _fresh(self) -> None:
-        revision = self.api["get_revision"]()
-        if revision != self._revision:
-            with self._lock:
-                self._compiled_before, self._compiled = self._compiled, {}
-                self._mutated_before, self._mutated = self._mutated, {}
-                self._revision = revision
+    def _rotate(self) -> None:
+        """Makes the current maps the previous ones, on every datafile_set, so repeated sets of one revision
+        keep the cache bounded too."""
+        with self._lock:
+            self._compiled_before, self._compiled = self._compiled, {}
+            self._mutated_before, self._mutated = self._mutated, {}
+
+    def context_version(self) -> int:
+        """A number that changes when the instance's context or sticky values do, which a view's conditions
+        read. It listens from the first call on, so an instance without a view is never watched."""
+        with self._lock:
+            watching, self._watching = self._watching, True
+        if not watching:
+            for event in ("context_set", "sticky_features_set", "sticky_variables_set"):
+                self._stops.append(self.f.on(event, lambda _details: self._context_changed()))
+        return self._context_changes
+
+    def _context_changed(self) -> None:
+        with self._lock:
+            self._context_changes += 1
 
     def compile(self, node: dict[str, Any]) -> Validator:
         """A node's validator, compiled once for this instance, however many handles and views reach it."""
-        self._fresh()
         with self._lock:
             cached = self._compiled.get(id(node)) or self._compiled_before.get(id(node))
             if cached is not None and cached[0] is node:
@@ -120,7 +141,6 @@ class Store(Resolver):
 
     def mutated_rules(self, node: dict[str, Any], mutation_id: str) -> dict[str, Any]:
         """A node's rules with the mutations an id names applied, the same object for the same id."""
-        self._fresh()
         key = (id(node), mutation_id)
         with self._lock:
             cached = self._mutated.get(key) or self._mutated_before.get(key)
@@ -142,14 +162,19 @@ class Store(Resolver):
         )
 
     def _once(self, key: str) -> bool:
+        """Whether a diagnostic is new for the datafile of this revision, which forgets the earlier ones."""
+        revision = self.api["get_revision"]()
         with self._lock:
+            if revision != self._revision:
+                self._revision = revision
+                self._reported.clear()
             if key in self._reported:
                 return False
             self._reported.add(key)
             return True
 
     def unsupported_pattern(self, pattern: str) -> None:
-        if self._once("pattern " + pattern):
+        if self._once(json.dumps(["pattern", pattern])):
             self.api["report_diagnostic"]({
                 "level": "error", "code": "schema_pattern_unsupported",
                 "message": f"Pattern {json.dumps(pattern)} does not compile in Python, so it fails every value.",
@@ -157,7 +182,7 @@ class Store(Resolver):
             })
 
     def mutation_failed(self, schema: str, error: Exception) -> None:
-        if self._once("mutation " + schema):
+        if self._once(json.dumps(["mutation", schema])):
             self.api["report_diagnostic"]({
                 "level": "error", "code": "schema_mutation_error",
                 "message": f"A mutation of schema {json.dumps(schema)} cannot be applied, so the rules it changes fail every value.",
@@ -165,22 +190,38 @@ class Store(Resolver):
             })
 
     def reference_too_deep(self, schema: str) -> None:
-        if self._once("depth " + schema):
+        if self._once(json.dumps(["depth", schema])):
             self.api["report_diagnostic"]({
                 "level": "error", "code": "schema_reference_depth",
-                "message": f"Schema {json.dumps(schema)} follows references more than 128 deep, so it fails the value. "
-                           "A schema that references itself must read deeper into the value each time.",
+                "message": f"Schema {_quote(schema)} fails the value closed, since the value is nested more than "
+                           f"{MAX_REFERENCE_DEPTH} references deep.",
                 "details": {"schemaKey": schema},
             })
 
+    def check_failed(self, schema: str, check: str, path: str, error: BaseException) -> None:
+        """A check in code or an option source's lookup that threw or rejected, once per schema and check."""
+        if self._once(json.dumps(["check", schema, check])):
+            self.api["report_diagnostic"]({
+                "level": "error", "code": "schema_check_error",
+                "message": f"Check {_quote(check)} of schema {_quote(schema)} threw or rejected, "
+                           "so the value it checks fails closed.",
+                "details": {"schemaKey": schema, "check": check, "path": path},
+                "originalError": error,
+            })
+
     def report_missing(self, key: str) -> None:
-        """Reports schema_not_found once per key."""
-        if self._once("missing " + key):
+        """Reports schema_not_found once per key and datafile revision."""
+        if self._once(json.dumps(["missing", key])):
             self.api["report_diagnostic"]({
                 "level": "warn", "code": "schema_not_found",
                 "message": f'Schema "{key}" is not in the datafile. Check that a target delivers it.',
                 "details": {"schemaKey": key},
             })
+
+
+def _quote(text: str) -> str:
+    """Text in double quotes as JavaScript's JSON.stringify writes it."""
+    return json.dumps(text, ensure_ascii=False)
 
 
 # The node of an array without items, which holds strings, shared so that caches by node hit for its items.
@@ -245,10 +286,11 @@ def locate(resolve: Resolver, root: Any, steps: Sequence[Step], mpath: Sequence[
         required = False
         if step.kind == "key":
             properties = resolved.get("properties")
+            # A key `required` lists is required whatever `properties` holds.
+            required = isinstance(resolved.get("required"), list) and step.key in resolved["required"]
             if isinstance(properties, dict) and step.key in properties:
                 node = properties[step.key]
                 mpath.append(step.key)
-                required = isinstance(resolved.get("required"), list) and step.key in resolved["required"]
             elif isinstance(resolved.get("additionalProperties"), dict):
                 node = resolved["additionalProperties"]
                 mpath.append("*")

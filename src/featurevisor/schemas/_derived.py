@@ -77,11 +77,15 @@ def _by_path(node: Any, resolve: Resolver, read: Callable[[Any, bool], T | None]
     """What read says of each field of an object by dot path, nested objects included and lists left to their
     rows' handles, for the fields it says something of."""
     result: dict[str, T] = {}
+    # The objects on the way to this one, so a schema that comes back to itself stops,
+    # while one used by two fields, such as an address, is walked for each.
+    chain: list[int] = []
 
     def collect(current: dict[str, Any], prefix: str, depth: int) -> None:
         properties = current.get("properties")
-        if not isinstance(properties, dict) or depth > 64:
+        if not isinstance(properties, dict) or depth > 64 or id(current) in chain:
             return
+        chain.append(id(current))
         listed = current.get("required")
         required: list[Any] = listed if isinstance(listed, list) else []
         for key, child in properties.items():
@@ -92,6 +96,7 @@ def _by_path(node: Any, resolve: Resolver, read: Callable[[Any, bool], T | None]
             resolved = resolve_node(child, resolve)
             if is_object_node(resolved):
                 collect(resolved, path + ".", depth + 1)  # type: ignore[arg-type]
+        chain.pop()
 
     resolved = resolve_node(node, resolve)
     if is_object_node(resolved):
@@ -104,11 +109,14 @@ def field_constraints_of(node: Any, resolve: Resolver) -> dict[str, Constraints]
     return _by_path(node, resolve, lambda child, required: constraints_of(child, required, resolve))
 
 
-def _choices_of(node: Any, resolve: Resolver, branch: bool = False, depth: int = 0) -> list[SchemaOption] | None:
-    """A node's choices in the order its rules list them, each as its value with what the schema says about it."""
+def _choices_of(node: Any, resolve: Resolver, branch: bool = False, depth: int = 0,
+                chain: tuple[int, ...] = ()) -> list[SchemaOption] | None:
+    """A node's choices in the order its rules list them, each as its value with what the schema says about it.
+    `chain` holds the nodes on the way, so a loop stops while two branches naming one schema both count."""
     resolved = resolve_node(node, resolve)
-    if resolved is None or depth > 64:
+    if resolved is None or depth > 64 or id(resolved) in chain:
         return None
+    chain = (*chain, id(resolved))
     if isinstance(resolved.get("enum"), list):
         return [make_option(value, option_entry(resolved, value)) for value in resolved["enum"]]
     if "const" in resolved:
@@ -118,7 +126,7 @@ def _choices_of(node: Any, resolve: Resolver, branch: bool = False, depth: int =
         listed = is_const_list(resolved, resolve)
         choices: list[SchemaOption] = []
         for each in resolved["oneOf"]:
-            found = _choices_of(each, resolve, listed, depth + 1)
+            found = _choices_of(each, resolve, listed, depth + 1, chain)
             if found is None:
                 return None
             for option in found:
@@ -126,7 +134,7 @@ def _choices_of(node: Any, resolve: Resolver, branch: bool = False, depth: int =
                     choices.append(option)
         return choices
     if resolved.get("type") == "array" and "items" in resolved:
-        return _choices_of(resolved["items"], resolve, False, depth + 1)
+        return _choices_of(resolved["items"], resolve, False, depth + 1, chain)
     return None
 
 
@@ -160,22 +168,24 @@ def field_keys_of(node: Any, resolve: Resolver) -> list[str]:
     return first + sorted(key for key in keys if key not in first)
 
 
-def kind_of_field(node: Any, resolve: Resolver, depth: int = 0) -> str | None:
-    """What a node's rules make a field, or None for a oneOf of shapes."""
+def kind_of_field(node: Any, resolve: Resolver, depth: int = 0, chain: tuple[int, ...] = ()) -> str | None:
+    """What a node's rules make a field, or None for a oneOf of shapes. `chain` holds the nodes on the way,
+    so a schema that comes back to itself, such as a list of such lists, stops."""
     resolved = resolve_node(node, resolve)
-    if resolved is None or depth > 64:
+    if resolved is None or depth > 64 or id(resolved) in chain:
         return None
+    chain = (*chain, id(resolved))
     if isinstance(resolved.get("enum"), list) or "const" in resolved or is_const_list(resolved, resolve):
         return "boolean" if _is_boolean_choice(_values_of(resolved, resolve)) else "select"
     if isinstance(resolved.get("oneOf"), list):
         # A nullable field is what its other branch is.
         rules = non_null_branch(resolved, resolve)
-        return kind_of_field(rules, resolve, depth + 1) if rules is not None else None
+        return kind_of_field(rules, resolve, depth + 1, chain) if rules is not None else None
     kind = resolved.get("type")
     if kind == "string":
         return {"date-time": "date-time", "semver": "version"}.get(resolved.get("format"), "text")  # type: ignore[arg-type]
     if kind == "array":
-        return "multiselect" if kind_of_field(resolved.get("items"), resolve, depth + 1) == "select" else "list"
+        return "multiselect" if kind_of_field(resolved.get("items"), resolve, depth + 1, chain) == "select" else "list"
     if kind in ("integer", "number"):
         return "number"
     if kind == "boolean":

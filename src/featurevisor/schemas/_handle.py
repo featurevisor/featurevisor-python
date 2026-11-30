@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from ._derived import (constraints_of, field_constraints_of, field_keys_of, field_options_of, kind_of_field,
                        options_of)
-from ._engine import Position, Run, Validator, annotations_of, report, title_of
+from ._engine import Position, Run, Validator, annotations_of, report, title_of, translate_issues
 from ._json import plain, same
 from ._messages import Lookup, Sources, form_messages
 from ._paths import ITEMS, Step, format_steps, is_at_or_inside, matches_steps, parse_path, reads_as_key, steps_of
@@ -35,6 +35,7 @@ class _Check:
     key: str
     message: str | None
     kind: str
+    path: str
     steps: Sequence[Step]
     reads: Sequence[Sequence[Step]]
     run: Callable[[Any, CheckInfo], Any]
@@ -96,7 +97,7 @@ class SchemaHandle:
         self._lock = threading.Lock()
         self._handles: dict[str, SchemaHandle] = {}
         self._located: tuple[Any, Any, Lookup] | None = None
-        self._memo: tuple[Any, str, dict[str, Any]] | None = None
+        self._memo: tuple[Any, str, int | None, dict[str, Any]] | None = None
 
     @property
     def _store(self):
@@ -133,7 +134,8 @@ class SchemaHandle:
                         if hasattr(answer, "close"):
                             answer.close()
                         raise RuntimeError("A check that answers later cannot be waited for here")
-                except Exception:  # noqa: BLE001
+                except Exception as broken:  # noqa: BLE001
+                    self._store.check_failed(self.key, check.key, check.path, broken)
                     issues += self._report_check(run, located, "refineError", check, path)
                     continue
                 if not self._passes(check, answer):
@@ -166,6 +168,8 @@ class SchemaHandle:
             if isinstance(outcome, asyncio.CancelledError):
                 raise outcome
             if isinstance(outcome, BaseException):
+                if isinstance(outcome, Exception):
+                    self._store.check_failed(self.key, check.key, check.path, outcome)
                 issues += self._report_check(run, located, "refineError", check, path)
             elif not self._passes(check, outcome):
                 issues += self._report_check(run, located, "refine" if check.kind == "refine" else "enum", check, path)
@@ -236,13 +240,18 @@ class SchemaHandle:
     def _apply_rules(self, value: Any, run: Run) -> tuple[Validator, Any, Lookup] | None:
         located = self._locate(value, run)
         if located is None:
-            self._store.report_missing(self.key)
+            # A field the schema lacks is not a schema the datafile lacks.
+            if self._store.entry(self.key) is None:
+                self._store.report_missing(self.key)
             params: dict[str, Any] = {"schema": self.key}
             if self._steps:
                 params["field"] = self.path
             report(run, Position([], Lookup([])), "schemaNotFound", params)
+            translate_issues(run)
             return None
         located[0](value, run, Position([], located[2]))
+        # Last, once mutations have named their issues.
+        translate_issues(run)
         return located
 
     def _in_root_view(self) -> bool:
@@ -256,14 +265,14 @@ class SchemaHandle:
             owner_steps = parse_path(path)
             parsed_reads = [parse_path(read) for read in reads]
             if not self._steps:
-                checks.append(_Check(key, message, kind, owner_steps, parsed_reads, run))
+                checks.append(_Check(key, message, kind, path, owner_steps, parsed_reads, run))
                 return
             # A field's handle carries the checks at or inside it. One that reads other
             # fields needs the whole input, which only a view from the schema's root holds.
             if (parsed_reads and not self._in_root_view()) or len(owner_steps) < len(self._steps):
                 return
             if all(_reaches(owner_steps[index], own) for index, own in enumerate(self._steps)):
-                checks.append(_Check(key, message, kind, owner_steps[len(self._steps):], parsed_reads, run))
+                checks.append(_Check(key, message, kind, path, owner_steps[len(self._steps):], parsed_reads, run))
 
         for source in self._options.get("option_sources") or ():
             if source.lookup is not None:
@@ -311,6 +320,7 @@ class SchemaHandle:
         params = {"refine": check.key} if check.kind == "refine" else {"optionSource": check.key}
         reporting = Run(run.schema, run.sources, run.translate, run.match)
         report(reporting, Position(path, found), code, params, None if code == "refineError" else check.message)
+        translate_issues(reporting)
         return reporting.issues
 
     # Fields
@@ -367,16 +377,18 @@ class SchemaHandle:
             return otherwise
         version = store.version(self.key)
         revision = store.api["get_revision"]()
+        # A view's is kept until the context or sticky values change too, since its mutations' conditions read them.
+        context = store.context_version() if self._view is not None else None
         with self._lock:
             memo = self._memo
-            if memo is not None and memo[0] == version and memo[1] == revision and kind in memo[2]:
-                return memo[2][kind]
+            if memo is not None and memo[:3] == (version, revision, context) and kind in memo[3]:
+                return memo[3][kind]
         described = self._describe(self._view)
         made = make(described[0] if described else None, described[1] if described else False)
         with self._lock:
-            if self._memo is None or self._memo[0] != version or self._memo[1] != revision:
-                self._memo = (version, revision, {})
-            self._memo[2][kind] = made
+            if self._memo is None or self._memo[:3] != (version, revision, context):
+                self._memo = (version, revision, context, {})
+            self._memo[3][kind] = made
         return made
 
     @property
