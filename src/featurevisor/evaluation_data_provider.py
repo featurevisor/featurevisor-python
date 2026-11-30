@@ -27,6 +27,12 @@ class _EntitySlot:
         self.value: Any = None
 
 
+# The datafile's own keys, and the tester's helper key. Every other top level key is a section or carried as it is.
+DATAFILE_KEYS = frozenset({
+    "schemaVersion", "revision", "featurevisorVersion", "segments", "features", "variables", "_segment_test_keys",
+})
+
+
 class _InstanceEvaluationDataProvider:
     def __init__(self, *, datafile: DatafileContent, diagnostics: _EvaluationDiagnostics) -> None:
         helpers: Any = datafile.get("_segment_test_keys", {})
@@ -38,6 +44,8 @@ class _InstanceEvaluationDataProvider:
         self.segments = datafile.get("segments", {})
         self.features = datafile.get("features", {})
         self.variables = datafile.get("variables", {})
+        # Every other top level key, such as a "schemas" section, kept as the datafile has it.
+        self.sections = {key: value for key, value in datafile.items() if key not in DATAFILE_KEYS}
         self.regex_cache: dict[str, re.Pattern[str]] = {}
         self.expression_cache: dict[str, Any] = {}
         self.prepared_expression_cache: dict[str, Any] = {}
@@ -108,7 +116,14 @@ class _InstanceEvaluationDataProvider:
             "features": self.features,
             "variables": self.variables,
         }
-        return {key: value for key, value in datafile.items() if value is not None}
+        result: dict[str, Any] = {key: value for key, value in datafile.items() if value is not None}
+        result.update(self.sections)
+        return result
+
+    def get_section(self, name: str) -> dict[str, Any] | None:
+        """A section by name, such as "schemas": a top level key besides the SDK's own whose value is an object."""
+        section = self.sections.get(name)
+        return section if isinstance(section, dict) else None
 
     def get_segment(self, segment_key: str) -> Segment | None:
         return self._entity("segment", segment_key, self.segments)
@@ -185,7 +200,7 @@ class _InstanceEvaluationDataProvider:
                 flags |= re.MULTILINE
             if "s" in regex_flags:
                 flags |= re.DOTALL
-            self.regex_cache[key] = re.compile(normalize_portable_regex(regex_string), flags)
+            self.regex_cache[key] = re.compile(normalize_portable_regex(regex_string, regex_flags), flags)
         return self.regex_cache[key]
 
     def all_conditions_are_matched(self, conditions: Any, context: Context) -> bool:

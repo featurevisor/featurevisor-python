@@ -9,9 +9,17 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from featurevisor import create_featurevisor
+from featurevisor import create_featurevisor as create_instance
 from featurevisor.dependencies import extract_entity_dependencies
 from featurevisor._json import strict_json_loads
+
+
+def create_featurevisor(options):
+    """The dependency index these tests inspect exists for datafile_set details,
+    which a listener reads, so every instance here has one."""
+    sdk = create_instance(options)
+    sdk.on("datafile_set", lambda details: None)
+    return sdk
 
 
 def datafile(revision="initial", **values):

@@ -260,6 +260,108 @@ def _assert_scenario(sdk, assertion: dict[str, Any], datafile: dict[str, Any], d
             child.close()
 
 
+def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict[str, Any] | None) -> dict[str, Any]:
+    """A schema spec's assertion: validates its value with featurevisor.schemas against the
+    datafile its environment and Target build, under its context, as the JavaScript CLI
+    does, so a test proves what applications see."""
+    from .schemas import create_schemas
+
+    started = time.perf_counter()
+    errors: list[dict[str, Any]] = []
+
+    def fail(message: str, expected: Any, actual: Any) -> None:
+        errors.append({"type": "schema", "message": message, "expected": expected, "actual": actual})
+
+    environment, target = assertion.get("environment"), assertion.get("target")
+    if datafile is None:
+        if not environment:
+            message = (f'datafile not found for target "{target}"' if target else
+                       "No datafile without an environment. When the project configures environments, add environment to the assertion.")
+        else:
+            message = f'datafile not found for environment "{environment}"' + (f' and target "{target}"' if target else "")
+        fail(message, "datafile", None)
+    elif schema not in (datafile.get("schemas") or {}):
+        fail(f'Target "{target}" does not deliver schema "{schema}". Tag the schema for it, or list it in its includeSchemas.', schema, None)
+    else:
+        sdk = create_featurevisor({"datafile": datafile, "context": assertion.get("context", {}), "logLevel": "fatal"})
+        schemas = create_schemas(sdk)
+        try:
+            issues = [_describe_issue(issue) for issue in schemas.validate(schema, assertion.get("value")).issues]
+        finally:
+            schemas.close()
+            sdk.close()
+        valid = not issues
+        expected_valid = assertion.get("expectedToBeValid")
+        if isinstance(expected_valid, bool) and expected_valid != valid:
+            if valid:
+                message = "Expected the value to be invalid, and it is valid."
+            else:
+                count = "an issue" if len(issues) == 1 else f"{len(issues)} issues"
+                lines = "\n".join(f"       {_compact_json(issue)}" for issue in issues)
+                message = f"Expected the value to be valid, and it has {count}:\n{lines}"
+            fail(message, expected_valid, valid)
+        if isinstance(assertion.get("expectedIssues"), list):
+            # Each expected issue pairs with one issue found, and every issue found must be expected.
+            left = list(issues)
+            missing = []
+            for expected in assertion["expectedIssues"]:
+                index = next((at for at, actual in enumerate(left) if _matches_issue(expected, actual)), None)
+                if index is None:
+                    missing.append(expected)
+                else:
+                    left.pop(index)
+            if missing or left:
+                differences = [f"       missing: {_compact_json(issue)}" for issue in missing]
+                differences += [f"       unexpected: {_compact_json(issue)}" for issue in left]
+                fail("The issues differ from expectedIssues:\n" + "\n".join(differences), assertion["expectedIssues"], issues)
+    return {
+        "description": assertion.get("description", ""),
+        "duration": int((time.perf_counter() - started) * 1000),
+        "passed": not errors,
+        "errors": errors,
+    }
+
+
+def _describe_issue(issue: Any) -> dict[str, Any]:
+    """An issue as a test result shows it, without the schema key every issue repeats."""
+    described: dict[str, Any] = {"path": list(issue.path), "code": issue.code}
+    if issue.mutation is not None:
+        described["mutation"] = issue.mutation
+    described["message"] = issue.message
+    described["params"] = dict(issue.params)
+    return described
+
+
+def _matches_issue(expected: Any, actual: dict[str, Any]) -> bool:
+    """Whether an issue has every field an expected issue gives, params by JSON equality."""
+    if not isinstance(expected, dict):
+        return False
+    if "path" in expected and _compact_json(expected["path"]) != _compact_json(actual["path"]):
+        return False
+    for field in ("code", "mutation", "message"):
+        if field in expected and expected[field] != actual.get(field):
+            return False
+    params = actual.get("params") or {}
+    for name, value in (expected.get("params") or {}).items():
+        if name not in params or _compact_json(value) != _compact_json(params[name]):
+            return False
+    return True
+
+
+def _compact_json(value: Any) -> str:
+    """JSON as JavaScript's JSON.stringify writes it, whole numbers without a fraction."""
+    def plain(item: Any) -> Any:
+        if isinstance(item, float) and item.is_integer():
+            return int(item)
+        if isinstance(item, dict):
+            return {key: plain(entry) for key, entry in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [plain(entry) for entry in item]
+        return item
+
+    return json.dumps(plain(value), separators=(",", ":"), ensure_ascii=False)
+
+
 def _missing_datafile_assertion(assertion: dict[str, Any]) -> dict[str, Any]:
     environment = assertion.get("environment") or "none"
     target = f' and target "{assertion["target"]}"' if assertion.get("target") else ""
@@ -443,6 +545,8 @@ def _case_result(
                     for leaf in details["evaluated"]
                 ]
             item["details"] = details
+        elif item.get("type") == "schema":
+            item["path"] = ["assertions", case_metadata.get("assertionIndex", 0)]
         elif item.get("type") in {"flag", "variation", "variable", "evaluation", "segment"}:
             raw_details = item.get("details")
             details = raw_details if isinstance(raw_details, dict) else {}
@@ -698,13 +802,29 @@ def _run_test_project_set(project: FeaturevisorProject, *, key_pattern: str | No
     passed = True
     for test in tests:
         executed_assertions = list(test.get("assertions") or [])
-        discriminators = [key for key in ("feature", "variable", "segment", "scenario") if key in test]
+        discriminators = [key for key in ("feature", "variable", "segment", "scenario", "schema") if key in test]
         if len(discriminators) != 1:
             executed_assertions = [{"description": "malformed test spec"}]
             result = {
                 "type": "test", "key": test.get("key", "malformed"), "notFound": False, "passed": False, "duration": 0,
-                "assertions": [{"description": "malformed test spec", "duration": 0, "passed": False, "errors": [{"type": "check", "message": "test spec requires exactly one of feature, variable, segment or scenario"}]}],
+                "assertions": [{"description": "malformed test spec", "duration": 0, "passed": False, "errors": [{"type": "check", "message": "test spec requires exactly one of feature, variable, segment, scenario or schema"}]}],
             }
+        elif test.get("schema"):
+            assertions = [
+                assertion for assertion in test["assertions"]
+                if not selected_targets or not assertion.get("target") or assertion.get("target") in selected_targets
+            ]
+            if not assertions:
+                continue
+            executed_assertions = assertions
+            schema_start = time.perf_counter()
+            result = {"type": "schema", "key": test["schema"], "notFound": False, "passed": True, "duration": 0, "assertions": []}
+            for assertion in assertions:
+                assertion_result = _run_schema_assertion(test["schema"], assertion, _get_datafile_for_assertion(assertion, datafile_cache))
+                if not assertion_result["passed"]:
+                    result["passed"] = False
+                result["assertions"].append(assertion_result)
+            result["duration"] = int((time.perf_counter() - schema_start) * 1000)
         elif "scenario" in test and not test.get("assertions"):
             executed_assertions = [{"description": "malformed scenario spec"}]
             result = {

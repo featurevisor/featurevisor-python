@@ -9,14 +9,16 @@ from ._evaluation_session import DependencySnapshot, EvaluationSession, Requirem
 from .evaluation_data_provider import _InstanceEvaluationDataProvider
 from .emitter import Emitter
 from .evaluate import evaluate_with_modules
-from .events import get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
+from .events import get_changed_context_keys, get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
 from .conditions import MISSING, value_is_matched, _strict_equal
+from .evaluation_data_provider import DATAFILE_KEYS
+from .events import get_changed_sections
 from .normalize import normalize_datafile, InvalidConditions, ConditionsParseFailure
 from .diagnostics import DEFAULT_LOG_LEVEL, LOG_LEVELS, _EvaluationDiagnostics, should_report, write_diagnostic_to_console
 from .mutations import _array_index, apply_variable_operations
-from .modules import FeaturevisorModule, ModulesManager
+from .modules import FeaturevisorModule, ModulesManager, PackageEvaluationScope
 from .types import DatafileContent, LogLevel
 
 empty_datafile: DatafileContent = {"schemaVersion": "2", "revision": "unknown", "segments": {}, "features": {}, "variables": {}}
@@ -33,6 +35,9 @@ class Featurevisor:
         self.sticky_variables = options.get("stickyVariables")
         self.closed = False
         self._state_version = 0
+        # A package's conditions as Core writes them, JSON text, parsed once per
+        # text for the current datafile.
+        self._package_conditions: dict[str, Any] = {}
         self._datafile_lock = Lock()
         self.module_diagnostic_subscriptions: list[dict[str, Any]] = []
         self.evaluation_diagnostics = _EvaluationDiagnostics(
@@ -95,13 +100,22 @@ class Featurevisor:
                     incoming = {"feature": parsed.get("features", {}), "segment": parsed.get("segments", {}),
                                 "variable": parsed.get("variables") or {}}
                     new_datafile.retain_entities(previous_datafile, incoming)
-                details = get_params_for_datafile_set_event(previous_datafile, new_datafile, replace, parsed)
+                # Only a datafile_set listener or an info diagnostic receiver reads the
+                # details, so only then are they and the dependency closure worked out.
+                # Without them the new provider keeps no index, and the next update that
+                # is read builds it again from the datafile it has.
+                details: dict[str, Any] | None = None
+                if self.emitter.listeners.get("datafile_set") or self._diagnostic_is_observed("info"):
+                    details = get_params_for_datafile_set_event(previous_datafile, new_datafile, replace, parsed)
+                    details["sections"] = get_changed_sections(previous_datafile, new_datafile)
                 self.datafile = new_datafile
+                self._package_conditions.clear()
                 self._state_version += 1
             for diagnostic in errors:
                 self.report_diagnostic(diagnostic)
-            self.report_diagnostic({"level": "info", "code": "datafile_set", "message": "Datafile set", "details": details})
-            self.emitter.trigger("datafile_set", details)
+            if details is not None:
+                self.report_diagnostic({"level": "info", "code": "datafile_set", "message": "Datafile set", "details": details})
+                self.emitter.trigger("datafile_set", details)
             return True
         except Exception as exc:
             self.report_diagnostic({"level": "error", "code": "invalid_datafile", "message": "Could not parse datafile", "originalError": exc})
@@ -180,14 +194,20 @@ class Featurevisor:
     def set_context(self, context: dict[str, Any], replace: bool = False) -> None:
         if self.closed:
             return
+        previous = self.context
         self.context = dict(context) if replace else {**self.context, **context}
         self._state_version += 1
-        self.emitter.trigger("context_set", {"context": self.context, "replaced": replace})
+        details: dict[str, Any] = {"context": self.context, "replaced": replace}
+        # Only a listener or a debug diagnostic receiver reads the changed keys,
+        # so only then are they worked out.
+        if self.emitter.listeners.get("context_set") or self._diagnostic_is_observed("debug"):
+            details["keys"] = get_changed_context_keys(previous, self.context, None if replace else context)
+        self.emitter.trigger("context_set", details)
         self.report_diagnostic({
             "level": "debug",
             "code": "context_set",
             "message": "Context replaced" if replace else "Context updated",
-            "details": {"context": self.context, "replaced": replace},
+            "details": details,
         })
 
     def get_context(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -373,7 +393,7 @@ class Featurevisor:
         session = dependencies["_evaluationSession"]
         nested = {key: value for key, value in dependencies.items()
                   if key not in {"type", "featureKey", "variableKey", "defaultVariableValue",
-                                 "defaultVariationValue", "dependencyOf", "dependencyPurpose"}}
+                                 "defaultVariationValue", "dependencyOf", "dependencyPurpose", "key"}}
         if reference.get("feature") is None and type_ == "variable":
             result = self._evaluate_global_variable(reference["variable"], dependencies["context"], {
                 "__featurevisor_session": session, "__dependency_of": session.parent(),
@@ -518,7 +538,7 @@ class Featurevisor:
             return cached
         input_options = evaluation_options
         try:
-            had_modules = bool(self.modules_manager.modules)
+            had_modules = self.modules_manager.has_before_evaluation
             if had_modules:
                 evaluation_options = self.modules_manager.run_before_evaluation_modules(
                     {key: value for key, value in evaluation_options.items() if not key.startswith("__featurevisor_")},
@@ -610,7 +630,7 @@ class Featurevisor:
 
             if "variableValue" not in evaluation and "defaultVariableValue" in evaluation_options:
                 evaluation["variableValue"] = evaluation_options["defaultVariableValue"]
-            if self.modules_manager.modules:
+            if self.modules_manager.has_after_evaluation:
                 public_options = (evaluation_options if had_modules else {
                     key: value for key, value in evaluation_options.items()
                     if not key.startswith("__featurevisor_")
@@ -711,7 +731,162 @@ class Featurevisor:
             "on_diagnostic": on_diagnostic,
             "reportDiagnostic": lambda diagnostic: self.report_diagnostic(diagnostic, module),
             "report_diagnostic": lambda diagnostic: self.report_diagnostic(diagnostic, module),
+            "getEntry": self._get_entry,
+            "get_entry": self._get_entry,
+            "getEntryKeys": self._get_entry_keys,
+            "get_entry_keys": self._get_entry_keys,
+            "matchConditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
+            "match_conditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
+            "evaluate": lambda request, callback: self._evaluate_package(request, callback, module),
         }
+
+    def _get_entry(self, section: str, key: str) -> Any:
+        """An entry of a datafile section, such as ("schemas", "signUp"), as stored, so treat it as read only, or None."""
+        entries = self.datafile.get_section(section)
+        return entries.get(key) if entries is not None else None
+
+    def _get_entry_keys(self, section: str) -> list[str]:
+        entries = self.datafile.get_section(section)
+        return list(entries.keys()) if entries is not None else []
+
+    def _match_package_conditions(self, conditions, context, options, module: FeaturevisorModule) -> bool:
+        """A package's conditions, answered in one dependency session of their own,
+        whose feature and variable leaves read as dependencies of the package's entry."""
+        options = options or {}
+        type_ = options.get("type") or module.name or "package"
+        key = options.get("key")
+        readers = options.get("readers") or {}
+        dependencies = self._get_evaluation_dependencies(context or {})
+        session = dependencies["_evaluationSession"]
+        parent = {"type": type_, **({"key": key} if key is not None else {})}
+        try:
+            with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=parent):
+                return self._package_conditions_are_matched(conditions, dependencies, readers)
+        except Exception as error:
+            self.report_diagnostic({
+                "level": "error", "code": "evaluation_error", "message": "matchConditions failed",
+                "originalError": error, "details": {"type": type_, **({"key": key} if key is not None else {})},
+            }, module)
+            return False
+
+    def _evaluate_package(self, request, callback, module: FeaturevisorModule):
+        """A package's own entry, evaluated as a getter evaluates a feature: the
+        request's context is merged over the instance's, and every module's
+        beforeEvaluation runs in registration order with options whose "type" is
+        the request's, such as "schema", and whose "key" is its key. The callback
+        reads with the context that results, and every condition it matches
+        answers in this one dependency session, with the entry as the requester
+        of feature and variable leaves. A module that raises reports
+        evaluation_error, and the evaluation goes on with the options before the
+        modules. The callback's result is returned as it is."""
+        type_ = request.get("type")
+        key = request.get("key")
+        identity = {"type": type_, **({"key": key} if key is not None else {})}
+        details = dict(identity)
+        dependencies = self._get_evaluation_dependencies(request.get("context") or {})
+        session = dependencies["_evaluationSession"]
+        # One session for every condition the package answers in this evaluation.
+        with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity):
+            session.retain(dependencies)
+            evaluated = {**dependencies, "type": type_, "key": key}
+            if self.modules_manager.has_before_evaluation:
+                private = {name: value for name, value in evaluated.items()
+                           if name == "_evaluationSession" or name.startswith("__featurevisor_")}
+                public = {name: value for name, value in evaluated.items() if name not in private}
+                try:
+                    evaluated = {**self.modules_manager.run_before_evaluation_modules(public, session.retain), **private}
+                    session.retain(evaluated)
+                except Exception as error:
+                    self.report_diagnostic({
+                        "level": "error", "code": "evaluation_error", "message": "beforeEvaluation failed",
+                        "originalError": error, "details": details,
+                    }, module)
+            refresh_evaluation_state(evaluated)
+
+            def match(conditions, readers=None) -> bool:
+                try:
+                    return self._package_conditions_are_matched(conditions, evaluated, readers or {})
+                except Exception as error:
+                    self.report_diagnostic({
+                        "level": "error", "code": "evaluation_error", "message": "matchConditions failed",
+                        "originalError": error, "details": details,
+                    }, module)
+                    return False
+
+            return callback(PackageEvaluationScope(evaluated["context"], match))
+
+    def _package_conditions_are_matched(self, conditions, dependencies, readers) -> bool:
+        """A package's conditions, such as a schema mutation's: groups, JSON text and
+        leaves only the package knows, such as "input", are answered here, and every
+        other leaf by the instance's engine, in the same session."""
+        if isinstance(conditions, str):
+            if conditions == "*":
+                return True
+            text = conditions.lstrip()
+            # Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
+            if text[:1] in ("{", "[", '"'):
+                parsed = self._package_conditions.get(conditions, MISSING)
+                if parsed is MISSING:
+                    try:
+                        parsed = strict_json_loads(text)
+                    except ValueError as error:
+                        # Reported on every call, as JavaScript does, and never kept.
+                        self.report_diagnostic({
+                            "level": "error", "code": "conditions_parse_error",
+                            "message": "Error parsing conditions", "originalError": error,
+                            "details": {"conditions": conditions},
+                        })
+                        return False
+                    # Text a package makes up at run time cannot grow the cache without bound.
+                    if len(self._package_conditions) >= 1000:
+                        self._package_conditions.clear()
+                    self._package_conditions[conditions] = parsed
+                return self._package_conditions_are_matched(parsed, dependencies, readers)
+            return self._conditions_are_matched(conditions, dependencies)
+        if isinstance(conditions, list):
+            return bool(conditions) and all(self._package_conditions_are_matched(item, dependencies, readers) for item in conditions)
+        if not isinstance(conditions, dict):
+            return False
+        if "attribute" in conditions or "variable" in conditions or "feature" in conditions:
+            return self._conditions_are_matched(conditions, dependencies)
+        # A leaf only a package knows, such as "input", is read through the package's reader.
+        kind = next((name for name in conditions if name in readers), None)
+        if kind is not None:
+            return self._reader_leaf_is_matched(conditions, kind, readers, dependencies)
+        for operator in ("and", "or", "not"):
+            if operator in conditions:
+                items = conditions[operator]
+                if not isinstance(items, list) or not items:
+                    return False
+                if operator == "or":
+                    return any(self._package_conditions_are_matched(item, dependencies, readers) for item in items)
+                result = all(self._package_conditions_are_matched(item, dependencies, readers) for item in items)
+                return not result if operator == "not" else result
+        return False
+
+    def _reader_leaf_is_matched(self, leaf, kind, readers, dependencies) -> bool:
+        operator = leaf.get("operator")
+        if not isinstance(operator, str):
+            return False
+        # "value" is always a value. "valueFrom" reads the other side, such as another input.
+        value = leaf.get("value", MISSING)
+        if "valueFrom" in leaf:
+            source = leaf["valueFrom"]
+            other = next((name for name in source if name in readers), None) if isinstance(source, dict) else None
+            # A source no reader answers matches nothing, and a pattern read from a value is one nobody reviewed, so it never runs.
+            if other is None or operator.endswith("atches"):
+                return False
+            value = readers[other](source[other])
+        actual = readers[kind](leaf[kind])
+        if value is MISSING:
+            # Without a value to compare, JavaScript compares with undefined, which only an absent read equals.
+            if operator == "equals":
+                return actual is MISSING
+            if operator == "notEquals":
+                return actual is not MISSING
+            value = None
+        condition = {"operator": operator, "value": value, "regexFlags": leaf.get("regexFlags", "")}
+        return value_is_matched(actual, condition, dependencies["datafile"].get_regex)
 
     def clear_module_diagnostic_subscriptions(self, module: FeaturevisorModule) -> None:
         self.module_diagnostic_subscriptions = [
@@ -773,7 +948,7 @@ class Featurevisor:
         return should_report(subscriber_level, diagnostic_level)
 
     def _merge_datafiles(self, previous: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-        return {
+        merged = {
             "schemaVersion": incoming.get("schemaVersion"),
             "revision": incoming.get("revision"),
             "featurevisorVersion": incoming.get("featurevisorVersion"),
@@ -781,6 +956,17 @@ class Featurevisor:
             "features": {**(previous.get("features") or {}), **(incoming.get("features") or {})},
             "variables": {**(previous.get("variables") or {}), **(incoming.get("variables") or {})},
         }
+        # Sections merge by entry, as segments do. A top level value that is not an object is replaced whole.
+        for source in (previous, incoming):
+            for key, value in source.items():
+                if key in DATAFILE_KEYS:
+                    continue
+                current = merged.get(key)
+                if source is incoming and isinstance(value, dict) and isinstance(current, dict):
+                    merged[key] = {**current, **value}
+                else:
+                    merged[key] = value
+        return merged
 
     setLogLevel = set_log_level
     setDatafile = set_datafile

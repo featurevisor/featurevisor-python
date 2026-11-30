@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from .emitter import Emitter
-from .events import get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
+from .events import get_changed_context_keys, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
 
 if TYPE_CHECKING:
     from .instance import Featurevisor
@@ -44,9 +44,14 @@ class FeaturevisorChildInstance:
         self.emitter.clear_all()
 
     def set_context(self, context: dict[str, Any], replace: bool = False) -> None:
+        previous = self.context
         self.context = dict(context) if replace else {**self.context, **context}
         self._state_version += 1
-        self.emitter.trigger("context_set", {"context": self.context, "replaced": replace})
+        details: dict[str, Any] = {"context": self.context, "replaced": replace}
+        # Only a listener reads the changed keys, so only then are they worked out.
+        if self.emitter.listeners.get("context_set"):
+            details["keys"] = get_changed_context_keys(previous, self.context, None if replace else context)
+        self.emitter.trigger("context_set", details)
 
     def get_context(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.parent.get_context({**self.context, **(context or {})})

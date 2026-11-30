@@ -45,7 +45,7 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
             modules_manager = options["modulesManager"]
             module_options = None
             current_options = options
-            if modules_manager.modules:
+            if modules_manager.has_before_evaluation:
                 private = {key: value for key, value in options.items()
                            if key == "_evaluationSession" or key.startswith("__featurevisor_")}
                 module_options = {key: value for key, value in options.items() if key not in private}
@@ -71,8 +71,8 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
             ):
                 evaluation["variableValue"] = current_options["defaultVariableValue"]
             # Evaluation callbacks may install a module after the initial
-            # empty-list check. Its after hook must still see public options.
-            if modules_manager.modules:
+            # check. Its after hook must still see public options.
+            if modules_manager.has_after_evaluation:
                 if module_options is None:
                     module_options = {key: value for key, value in options.items()
                                       if key != "_evaluationSession" and not key.startswith("__featurevisor_")}
@@ -243,13 +243,15 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
             return evaluation
 
         bucket_key = get_bucket_key(featureKey=feature_key, bucketBy=feature["bucketBy"], context=context, diagnostics=diagnostics)
-        bucket_key = modules_manager.run_bucket_key_modules(
-            {"featureKey": feature_key, "context": context, "bucketBy": feature["bucketBy"], "bucketKey": bucket_key}
-        )
+        if modules_manager.has_bucket_key:
+            bucket_key = modules_manager.run_bucket_key_modules(
+                {"featureKey": feature_key, "context": context, "bucketBy": feature["bucketBy"], "bucketKey": bucket_key}
+            )
         bucket_value = get_bucketed_number(bucket_key)
-        bucket_value = modules_manager.run_bucket_value_modules(
-            {"featureKey": feature_key, "bucketKey": bucket_key, "context": context, "bucketValue": bucket_value}
-        )
+        if modules_manager.has_bucket_value:
+            bucket_value = modules_manager.run_bucket_value_modules(
+                {"featureKey": feature_key, "bucketKey": bucket_key, "context": context, "bucketValue": bucket_value}
+            )
 
         matched_traffic = datafile.get_matched_traffic(feature["traffic"], context, options)
         matched_allocation = datafile.get_matched_allocation(matched_traffic, bucket_value) if type_ != "flag" and matched_traffic else None

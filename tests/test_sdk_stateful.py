@@ -18,6 +18,10 @@ class SDKStatefulConformanceTests(unittest.TestCase):
         normalized = []
         for event in events:
             copy = {**event, "details": dict(event["details"])}
+            # The historical stateful cases predate "segments" and "sections" in
+            # datafile_set, which sdk-events.json and sdk-sections.json pin instead.
+            copy["details"].pop("sections", None)
+            copy["details"].pop("segments", None)
             for key in ("features", "variables"):
                 if key in copy["details"]:
                     copy["details"][key] = sorted(copy["details"][key])

@@ -1,59 +1,68 @@
 # Featurevisor Python SDK <!-- omit in toc -->
 
-Use the Featurevisor Python SDK to evaluate flags, variations and variables in Python applications.
-
-The package name is `featurevisor`, and it targets Python 3.10+.
+The Featurevisor Python SDK evaluates flags, variations and variables in Python applications, from a datafile it holds in memory. The package is `featurevisor`, for Python 3.10 and later.
 
 ## Table of contents <!-- omit in toc -->
 
-- [Installation](#installation)
-- [Initialization](#initialization)
-  - [Public API](#public-api)
-  - [Evaluation types](#evaluation-types)
+- [Install](#install)
+- [Create an instance](#create-an-instance)
+  - [Concurrency](#concurrency)
 - [Context](#context)
-  - [Setting initial context](#setting-initial-context)
-  - [Setting after initialization](#setting-after-initialization)
-  - [Replacing existing context](#replacing-existing-context)
-  - [Manually passing context](#manually-passing-context)
-- [Check if enabled](#check-if-enabled)
-- [Getting variation](#getting-variation)
-- [Getting variables](#getting-variables)
-  - [Getting feature variables](#getting-feature-variables)
-  - [Getting global variables](#getting-global-variables)
-  - [Conditions and composition](#conditions-and-composition)
-  - [Type specific methods](#type-specific-methods)
-- [Getting evaluations](#getting-evaluations)
-- [Sticky](#sticky)
-  - [Initialize with sticky](#initialize-with-sticky)
-  - [Set sticky afterwards](#set-sticky-afterwards)
-- [Setting datafile](#setting-datafile)
-  - [Merging by default](#merging-by-default)
-  - [Replacing](#replacing)
-  - [Loading datafiles on demand](#loading-datafiles-on-demand)
-  - [Updating datafile](#updating-datafile)
-  - [Interval-based update](#interval-based-update)
-- [Diagnostics](#diagnostics)
-  - [Levels](#levels)
-  - [Handler](#handler)
+- [Check a flag](#check-a-flag)
+- [Get a variation](#get-a-variation)
+- [Get a variable](#get-a-variable)
+  - [Typed methods](#typed-methods)
+  - [Composed variables](#composed-variables)
+- [Default values](#default-values)
+- [Evaluate everything at once](#evaluate-everything-at-once)
+  - [Hand results from server to client](#hand-results-from-server-to-client)
+- [Sticky values](#sticky-values)
+- [Update the datafile](#update-the-datafile)
+  - [Merge or replace](#merge-or-replace)
+  - [Refresh on an interval](#refresh-on-an-interval)
+- [Child instances](#child-instances)
 - [Events](#events)
   - [`datafile_set`](#datafile_set)
   - [`context_set`](#context_set)
-  - [`sticky_features_set` and `sticky_variables_set`](#sticky_features_set-and-sticky_variables_set)
+  - [`sticky_features_set`](#sticky_features_set)
+  - [`sticky_variables_set`](#sticky_variables_set)
   - [`error`](#error)
+- [Diagnostics](#diagnostics)
+  - [Evaluation errors](#evaluation-errors)
 - [Evaluation details](#evaluation-details)
+  - [Evaluation reasons](#evaluation-reasons)
 - [Modules](#modules)
-  - [Defining a module](#defining-a-module)
-  - [Registering modules](#registering-modules)
-- [Child instance](#child-instance)
+  - [Dependency evaluations](#dependency-evaluations)
+  - [Register a module](#register-a-module)
+  - [Read the datafile from a module](#read-the-datafile-from-a-module)
+- [Schemas](#schemas)
+  - [Create a schemas instance](#create-a-schemas-instance)
+  - [Validate a value](#validate-a-value)
+  - [Read the issues](#read-the-issues)
+  - [Get a handle](#get-a-handle)
+  - [Read constraints and choices](#read-constraints-and-choices)
+  - [Read annotations](#read-annotations)
+  - [Follow the values typed so far](#follow-the-values-typed-so-far)
+  - [Choose the messages](#choose-the-messages)
+  - [Check in code](#check-in-code)
+  - [Options from your application](#options-from-your-application)
+  - [Validate on the server](#validate-on-the-server)
+  - [Listen for changes](#listen-for-changes)
+  - [Patterns](#patterns)
 - [Close](#close)
 - [OpenFeature](#openfeature)
-  - [Installation](#installation-1)
+  - [Installation](#installation)
   - [Provider setup](#provider-setup)
   - [Flag key mapping](#flag-key-mapping)
   - [Context mapping](#context-mapping)
   - [Resolution details](#resolution-details)
   - [Tracking](#tracking)
   - [Using an existing Featurevisor instance](#using-an-existing-featurevisor-instance)
+- [Schemas](#schemas)
+  - [Handles](#handles)
+  - [Messages](#messages)
+  - [Checks in code](#checks-in-code)
+  - [Patterns](#patterns)
 - [CLI usage](#cli-usage)
   - [Test](#test)
   - [Benchmark](#benchmark)
@@ -65,17 +74,17 @@ The package name is `featurevisor`, and it targets Python 3.10+.
 
 <!-- FEATUREVISOR_DOCS_BEGIN -->
 
-## Installation
-
-Upgrading an existing application? Follow the [Python migration guide](https://featurevisor.com/docs/migrations/v4/python/).
+## Install
 
 ```bash
 pip install "featurevisor>=4.0.0,<5"
 ```
 
-## Initialization
+The SDK supports Python 3.10 and later. Upgrading an existing application? Follow the [Python migration guide](https://featurevisor.com/docs/migrations/v4/python/).
 
-Initialize the SDK with Featurevisor datafile content:
+## Create an instance
+
+Fetch a [datafile](https://featurevisor.com/docs/building-datafiles/) and create an instance with it:
 
 ```python
 from urllib.request import urlopen
@@ -83,7 +92,7 @@ import json
 
 from featurevisor import create_featurevisor
 
-datafile_url = "https://cdn.yoursite.com/featurevisor-all.json"
+datafile_url = "https://cdn.example.com/featurevisor-all.json"
 
 with urlopen(datafile_url) as response:
     datafile_content = json.load(response)
@@ -92,311 +101,272 @@ f = create_featurevisor({
     "datafile": datafile_content,
 })
 try:
-    print(f.is_enabled("checkout", {"userId": "123"}))
+    print(f.is_enabled("checkout", {"userId": "user-4"}))
 finally:
     f.close()
 ```
 
-This example closes the instance after evaluation. In a long running application, keep it alive for subsequent evaluations and close it during shutdown. HTTP failures and invalid JSON propagate to the caller before initialization.
+This example closes the instance at once. In a long running application, keep it for every evaluation and close it at shutdown. `datafile` takes parsed content or a JSON string. Every option is optional, so an instance can start without a datafile and [receive one later](#update-the-datafile):
 
-### Public API
+| Option                              | Sets                             |
+| ----------------------------------- | -------------------------------- |
+| `datafile`                          | The datafile to evaluate         |
+| `context`                           | The [instance context](#context) |
+| `stickyFeatures`, `stickyVariables` | [Sticky values](#sticky-values)  |
+| `logLevel`, `onDiagnostic`          | [Diagnostics](#diagnostics)      |
+| `modules`                           | [Modules](#modules)              |
 
-The main runtime API is `create_featurevisor()`:
+Create one instance and reuse it. On a server that handles many users, give each request a [child instance](#child-instances).
 
-```python
-from featurevisor import Featurevisor, create_featurevisor
+### Concurrency
 
-f: Featurevisor = create_featurevisor({
-    "datafile": datafile_content,
-})
-```
+Evaluations are safe from many threads once an instance is set up. Apply changes, such as `set_datafile`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `add_module`, `remove_module` and `close`, from one thread at a time, never during evaluations. Module, event and diagnostic callbacks synchronize any state of their own.
 
-Most applications only need `create_featurevisor` and the `Featurevisor` instance type. Public extension and observability APIs include `FeaturevisorModule`, diagnostics, events, and the datafile dictionaries accepted by the factory.
-
-Concurrent evaluations are safe after an instance is configured. Do not mutate or close the same instance concurrently with evaluations. Serialize calls to `set_datafile`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `add_module`, `remove_module`, and `close`. Module, event, and diagnostic callbacks must synchronize mutable state that they capture.
-
-### Evaluation types
-
-Featurevisor evaluates four kinds of values:
-
-- [**Flag**](#check-if-enabled) (`bool`): whether the feature is enabled or not
-- [**Variation**](#getting-variation) (`str`): the variation of the feature (if any)
-- [**Feature variable**](#getting-feature-variables): a configuration value owned by a feature
-- [**Global variable**](#getting-global-variables): a configuration value evaluated independently of a feature
+Every method also has a camelCase name, such as `isEnabled` and `getVariable`.
 
 ## Context
 
-Context is a plain dictionary of attribute values used during evaluation:
+Context is a plain dictionary of [attribute](https://featurevisor.com/docs/attributes/) values. The instance keeps a context of its own, and each evaluation can add to it.
 
-Conditions compare these attributes using the [operators](https://featurevisor.com/docs/operators/), including `empty` and `notEmpty`.
-
-Date comparisons accept portable timestamp strings and aware `datetime` values with a usable UTC offset. Plain `date` and naive `datetime` values are not accepted. Offsets must stay within 14 hours and the UTC year within 0001 to 9999. Fractions are truncated to milliseconds after conversion to UTC.
-
-```python
-context = {
-    "userId": "123",
-    "country": "nl",
-}
-```
-
-### Setting initial context
-
-Set context when you create the instance:
+Set it when creating the instance:
 
 ```python
 f = create_featurevisor({
+    "datafile": datafile_content,
     "context": {
-        "deviceId": "123",
         "country": "nl",
     },
 })
 ```
 
-### Setting after initialization
-
-Merge more context later:
+Add to it later with `set_context`, or replace it by passing `True` as the second argument:
 
 ```python
 f.set_context({
-    "userId": "234",
+    "userId": "user-4",
 })
-```
 
-### Replacing existing context
-
-Or replace the existing context:
-
-```python
 f.set_context(
     {
-        "deviceId": "123",
-        "userId": "234",
+        "userId": "user-2",
         "country": "nl",
-        "browser": "chrome",
     },
     True,
 )
 ```
 
-### Manually passing context
-
-Pass additional context to one evaluation:
+Context passed to an evaluation is merged over the instance context for that call only:
 
 ```python
-is_enabled = f.is_enabled("checkout", {"country": "nl"})
-variation = f.get_variation("checkout", {"country": "nl"})
-feature_variable = f.get_variable("checkout", "bgColor", {"country": "nl"})
-global_variable = f.get_variable("supportEmail", {"country": "nl"})
+context = {
+    "userId": "user-4",
+    "country": "nl",
+}
+
+f.is_enabled("checkout", context)
 ```
 
-## Check if enabled
+`get_context()` returns the instance context, and `get_context({"country": "de"})` shows it merged with extra values without storing them.
+
+Dates compare as portable timestamp strings or aware `datetime` values with a UTC offset. A plain `date` or a naive `datetime` is not accepted. Offsets stay within 14 hours, years within 0001 and 9999 in UTC, and fractions are truncated to milliseconds.
+
+## Check a flag
+
+`is_enabled` reads a [flag](https://featurevisor.com/docs/flags/). Dutch users have the new `checkout`:
 
 ```python
-if f.is_enabled("checkout"):
-    pass
+context = {
+    "userId": "user-4",
+    "country": "nl",
+}
+
+if f.is_enabled("checkout", context):
+    ...  # show the new checkout
 ```
 
-## Getting variation
+## Get a variation
+
+`get_variation` returns the [variation](https://featurevisor.com/docs/variations/) of a feature, or `None` if the feature is disabled or has none:
 
 ```python
-variation = f.get_variation("checkout")
+variation = f.get_variation("pricing", context)
 
 if variation == "treatment":
-    pass
+    ...  # show the new pricing
 ```
 
-## Getting variables
+For `user-4` it returns `"control"`, and for `user-2` it returns `"treatment"`.
 
-### Getting feature variables
+## Get a variable
+
+`get_variable` reads a [feature variable](https://featurevisor.com/docs/variables/#feature-variables) with a feature key and a variable key. For `user-4`, the `netherlands` rule sets the buy button's label to `"Nu kopen"`:
 
 ```python
-bg_color = f.get_variable("checkout", "bgColor")
+label = f.get_variable("buyButton", "label", context)
 ```
 
-### Getting global variables
-
-Global variables use the same methods without a feature key:
+With a context as its second argument, it reads a [global variable](https://featurevisor.com/docs/variables/#global-variables) instead. `supportEmail` returns `"support-nl@example.com"` for `user-4`:
 
 ```python
-support_email = f.get_variable("supportEmail", {"country": "nl"})
-evaluation = f.evaluate_variable("supportEmail", {"country": "nl"})
+email = f.get_variable("supportEmail", context)
 ```
 
-Conditions, composition and overrides are applied for you. See [Variables](https://featurevisor.com/docs/variables/#global-variables) and [Conditions](https://featurevisor.com/docs/conditions/) for authoring guidance.
+A string second argument means a feature variable, and a dictionary means context for a global variable. The typed methods below follow the same rule.
 
-To see which overrides changed a value, inspect `variableOverridePaths` in the detailed evaluation:
+Treat returned dictionaries and lists as read only. The SDK can share them with its datafile rather than copy them on every evaluation, so copy a value before changing it, and never change a datafile after passing it to the instance.
+
+### Typed methods
+
+Each typed method returns `None` when the value has a different type, and never converts it. `get_variable_integer` returns `None` for the string `"1"`, and `get_variable_boolean` returns `None` for `"true"`. A `bool` is never a number, although Python makes it an `int`.
+
+`get_variable_number` reads a variable of [type `number`](https://featurevisor.com/docs/variables/#number) as a float, and also `double` in datafiles built before v4.
+
+| Method                 | Returns                      |
+| ---------------------- | ---------------------------- |
+| `get_variable_boolean` | `bool`                       |
+| `get_variable_string`  | `str`                        |
+| `get_variable_integer` | `int`                        |
+| `get_variable_number`  | `float`, whole or fractional |
+| `get_variable_array`   | `list`                       |
+| `get_variable_object`  | `dict`                       |
+| `get_variable_json`    | Any JSON value               |
 
 ```python
-evaluation = f.evaluate_variable("runtimePolicy", {"country": "nl"})
-value = evaluation.get("variableValue")
-matched_paths = evaluation.get("variableOverridePaths")
+settings = f.get_variable_object("checkoutSettings", context)
+# {"currency": "EUR", "paymentMethods": ["card"]}
 ```
 
-Modules should return the same result for the same input during one evaluation. Pass values that change through context.
+### Composed variables
 
-### Conditions and composition
+Read a [composed global variable](https://featurevisor.com/docs/variables/#compose-values) like any other global variable. For a string `compose` alias, choose the getter for the source's type, such as `get_variable_string` for an alias of `supportEmail`. It returns what the source's own getter returns, including decoded JSON and `None`, with no wrapper or copy.
 
-Schema version `"4"` uses one condition language for segments, root gates, force entries, traffic and variable overrides. Leaves compare attributes, reference a segment by its literal key, check a feature's enabled state and optional variation, or compare an ordinary variable getter result. A variable condition can specify its feature owner and a compiled path such as `["items", 0, "enabled"]`.
+A composition is evaluated in this order:
 
-Arrays imply AND. Groups use `and`, `or` and `not`. NOT negates the AND of its direct children. Empty expressions are false. Conditions preserve order and short circuiting. Missing paths remain distinct from explicit null.
+1. A sticky value for the whole variable, which skips everything after it.
+2. Root `conditions`. When they miss, no source is read and no override runs. The result is `disabledValue` when supplied, otherwise `None`, with reason `conditions_unmet`.
+3. The sources, with their own sticky values, the context and modules taking part as usual.
+4. The [overrides](https://featurevisor.com/docs/variables/#override-composed-values), which run as they do for any global variable.
 
-Feature evaluation checks sticky state, force entries, the root gate, then traffic and variable overrides. A failed feature or global variable root gate reports `conditions_unmet` and records the normalized expression in `evaluation.conditions`. Variation and feature variable disabled reasons are unchanged.
+Compositions have no `defaultValue` or `useDefaultWhenDisabled`. With no override match, the reason is `variable_composed`, and a match reports `variable_override_rule`, with `variableOverridePaths` listing every override that changed the value. Only the outer dictionary of a composition is fresh, so treat what it holds as read only.
 
-A global variable can compose ordinary getter results:
+Cycles, and chains of more than 256 dependencies, fail the whole evaluation. Python's recursion limit can stop a deep chain sooner: with the default limit of 1000, about 120 feature handoffs fit, depending on your own stack. Lint warns about chains deeper than 32, which fit comfortably.
+
+## Default values
+
+Pass `defaultVariationValue` or `defaultVariableValue` in the options for when an evaluation produces no value, such as a feature missing from the datafile:
 
 ```python
-datafile_content = {
-    "schemaVersion": "4",
-    "revision": "example",
-    "segments": {},
-    "features": {},
-    "variables": {
-        "policy": {"type": "object", "defaultValue": {"limit": 50}},
-        "screen": {"type": "object", "compose": [
-            {"key": "policy", "variable": "policy"},
-        ]},
-        "policyAlias": {"type": "object", "compose": "policy"},
-    },
-}
-f = create_featurevisor({"datafile": datafile_content})
-try:
-    screen = f.get_variable("screen")
-    policy = f.get_variable("policyAlias")
-finally:
-    f.close()
+label = f.get_variable(
+    "buyButton",
+    "label",
+    context,
+    {"defaultVariableValue": "Buy"},
+)
 ```
 
-The compiled list creates a fresh outer dictionary with literal property names. Entries may read global variables, feature variables, enabled flags or variations. A string `compose` is an alias of one literal global variable key and returns its value directly. False, zero, empty strings, arrays and null remain ordinary source values. JSON is decoded exactly once, including alias chains.
+A default counts as given whenever the key is present, so `""`, `0`, `False` and `None` are all valid defaults.
 
-Compositions have no `defaultValue` or `useDefaultWhenDisabled`. They may have root conditions and `disabledValue`. An unmet gate skips every source and override, returning the disabled value or null. Whole sticky state bypasses source reads. Otherwise all sources are read before the existing override program runs. Detailed evaluations report `variable_composed`, or `variable_override_rule` when an override matches.
+## Evaluate everything at once
 
-Sources use effective context, modules and child sticky state without inheriting an outer explicit default. SDK mutations copy changed paths and never change source, sibling or sticky values. Treat supplied datafiles and returned dictionaries and lists as read only. Copy them before application mutations. Cycles and more than 256 dependency handoffs fail the entire evaluation, with no partial composition returned. Python's interpreter recursion limit can stop a very deep chain sooner. With the default recursion limit of 1000, a chain of about 120 feature handoffs fits. This depends on the host and the caller's own stack. Lint warns about chains deeper than 32, which fit comfortably. The logical bound counts active dependency frames rather than every entity name or terminal attribute predicate. The SDK preserves the host application's recursion setting. Exhaustion returns an error evaluation, and later independent evaluations remain usable.
-
-Schema version `"2"` selectors are normalized eagerly before merging, without changing caller objects or their informational version metadata. Schema version `"4"` entities normalize lazily on their first read. Partial updates invalidate only incoming entities. Replacement clears all normalized entity caches. Concurrent evaluations and background datafile refreshes are supported. Diagnostic handlers may evaluate the same entity again.
-
-Malformed stringified selector JSON fails that entire selector, even through NOT or a segment alias, while other entities remain usable. An error diagnostic with code `conditions_parse_error` is reported once per selector per incoming entity load, eagerly for schema version `"2"` and on first read for schema version `"4"`. Its details contain exactly `conditions`, `entityType` and `entityKey`. Accepted data is stored before eager callbacks, and lazy results are cached before callbacks, so diagnostic handlers can safely reenter evaluation.
-
-### Type specific methods
-
-Typed convenience methods are also available:
+`get_feature_evaluations` evaluates every loaded feature, or only the keys you pass:
 
 ```python
-f.get_variable_boolean(feature_key, variable_key, context={})
-f.get_variable_string(feature_key, variable_key, context={})
-f.get_variable_integer(feature_key, variable_key, context={})
-f.get_variable_number(feature_key, variable_key, context={})
-f.get_variable_array(feature_key, variable_key, context={})
-f.get_variable_object(feature_key, variable_key, context={})
-f.get_variable_json(feature_key, variable_key, context={})
+f.get_feature_evaluations(context, [
+    "checkout",
+    "pricing",
+    "buyButton",
+])
+# {
+#     "checkout": {"enabled": True},
+#     "pricing": {"enabled": True, "variation": "control"},
+#     "buyButton": {
+#         "enabled": True,
+#         "variation": "treatment",
+#         "variables": {"label": "Nu kopen", "colour": "#2563eb"},
+#     },
+# }
 ```
 
-The same helpers evaluate global variables when the feature key is omitted:
+`get_variable_evaluations` does the same for global variables:
 
 ```python
-f.get_variable_string("supportEmail", context={})
-f.get_variable_object("checkoutSettings", context={})
+f.get_variable_evaluations(context, [
+    "supportEmail",
+    "checkoutSettings",
+])
 ```
 
-Type specific methods do not coerce values. `get_variable_integer()` returns `None` for the string `"1"`, and boolean getters return `None` for non-boolean values.
+To see what is loaded without evaluating anything:
 
-`get_variable_number()` reads a variable of type `number` as a float, whether it holds `3` or `4.5`. Datafiles built before v4 call that type `double`, and it reads the same way. The v3 name `get_variable_double()` was removed in v4. Each method also has a camelCase name, such as `getVariableNumber()`.
+- `get_feature_keys()` lists every feature in the datafile, enabled or not.
+- `get_variable_keys()` lists global variables, and `get_variable_keys("buyButton")` lists that feature's variables.
+- `has_variations("pricing")` is `True` when a feature has variations, and `False` for an unknown feature.
 
-## Getting evaluations
+### Hand results from server to client
 
-```python
-features = f.get_feature_evaluations()
-variables = f.get_variable_evaluations()
-```
+Both results have the shape [sticky values](#sticky-values) take. A server can evaluate once per request and pass the results to the browser, so the first render matches what the server saw. The JavaScript SDK's [sticky values](https://featurevisor.com/docs/sdks/javascript/#hand-results-from-server-to-client) read them there.
 
-## Sticky
+## Sticky values
 
-### Initialize with sticky
-
-Pin feature evaluations with sticky values:
-
-Sticky values belong to an SDK or child instance. Evaluation options do not accept sticky overrides. Pass `stickyFeatures` or `stickyVariables` when a child needs its own state.
-
-Treat supplied sticky maps and their nested values as read only after handoff. Use the instance or child sticky setters to change them. Mutating a supplied map in place is not supported.
+Sticky values take precedence over the datafile. Use them to keep a user's result fixed, to answer before a datafile has loaded, or in unit tests:
 
 ```python
 f = create_featurevisor({
     "stickyFeatures": {
-        "checkout": {
+        "checkout": {"enabled": True},
+        "pricing": {
             "enabled": True,
             "variation": "treatment",
-            "variables": {
-                "myVariableKey": "myVariableValue",
-            },
         },
     },
     "stickyVariables": {
-        "supportEmail": "sticky@example.com",
+        "supportEmail": "support@example.com",
     },
 })
 ```
 
-### Set sticky afterwards
-
-Or update them later:
+A sticky feature can also set `variables`. Change sticky values later with `set_sticky_features` and `set_sticky_variables`. Both merge by default, and replace the whole map with `replace=True`:
 
 ```python
-f.set_sticky_features({
-    "checkout": {
-        "enabled": False,
-    }
-})
-
-f.set_sticky_variables({"supportEmail": "new@example.com"})
+f.set_sticky_features(
+    {
+        "checkout": {"enabled": False},
+    },
+    replace=True,
+)
 ```
 
-## Setting datafile
+Treat sticky maps as read only once given to an instance, and change them only through these methods.
 
-You may initialize the SDK without passing `datafile`, and set it later on. The SDK accepts either parsed JSON content or a JSON string:
+## Update the datafile
+
+`set_datafile` gives the instance a newer datafile, parsed or as a JSON string:
 
 ```python
 f.set_datafile(datafile_content)
-f.set_datafile(json.dumps(datafile_content))
 ```
 
-`set_datafile` returns `True` when the datafile is accepted, including unchanged content. It returns `False` when the datafile is rejected or the instance is closed. Rejected datafiles leave the last accepted datafile in place. Diagnostics and events keep their existing behaviour. The `setDatafile` alias returns the same boolean.
+It returns `True` when the datafile is accepted, even if nothing changed, and `False` when it is rejected or the instance is closed. A rejected datafile leaves the previous one in place and is reported through [diagnostics](#diagnostics).
 
-### Merging by default
+### Merge or replace
 
-By default, `set_datafile(datafile)` merges incoming content into the SDK's current datafile:
+By default, the new datafile is merged into the current one:
 
-- top-level metadata such as `schemaVersion`, `revision`, and `featurevisorVersion` comes from the incoming datafile
-- `segments` are merged, with incoming entries overriding existing ones
-- `features` are merged, with incoming entries overriding existing ones
-- global `variables` are merged, with incoming entries overriding existing ones
+- Its features, segments and global variables replace those with the same keys.
+- Definitions it does not contain are kept.
+- Its `revision` and `schemaVersion` are taken.
 
-Call `set_datafile` with different datafiles to merge their features, segments, and global variables. Use this to [load datafiles on demand](#loading-datafiles-on-demand).
-
-### Replacing
-
-To fully replace the stored datafile, pass `replace=True`:
+Pass `replace=True` to replace the current datafile entirely. Do this when refreshing a complete datafile, so definitions removed from it do not linger:
 
 ```python
 f.set_datafile(datafile_content, replace=True)
 ```
 
-### Loading datafiles on demand
+Merging is what lets one instance hold datafiles for several [targets](https://featurevisor.com/docs/targets/), loaded as each part of the application needs them. See [Loading datafiles on demand](https://featurevisor.com/docs/use-cases/on-demand-datafiles/).
 
-Merge datafiles for different [targets](https://featurevisor.com/docs/targets/) into the same instance. Here, the two datafile values have already been loaded and validated by your application from the same published release:
+### Refresh on an interval
 
-```python
-f.set_datafile(products_datafile)
-f.set_datafile(checkout_datafile)
-```
-
-Use immutable release URLs, check HTTP responses and keep shared dependencies consistent. See [Loading datafiles on demand](https://featurevisor.com/docs/use-cases/on-demand-datafiles/) for the complete loading and refresh flow.
-
-### Updating datafile
-
-Each accepted datafile update emits a [`datafile_set`](#datafile-set) event. Subscribe to react to updates.
-
-### Interval-based update
-
-Replace the complete datafile on each refresh so definitions removed upstream are removed from the SDK too. Use merging only when loading partial datafiles intentionally. Schedule the next attempt even if fetching or decoding fails.
+Fetch the datafile again every few minutes, scheduling the next attempt even when one fails:
 
 ```python
 import json
@@ -404,205 +374,552 @@ import logging
 import threading
 from urllib.request import urlopen
 
-def update_datafile():
+def refresh_datafile():
     try:
         with urlopen(datafile_url, timeout=30) as response:
             f.set_datafile(json.load(response), replace=True)
     except Exception:
-        logging.exception("Failed to update datafile")
+        logging.exception("Could not refresh datafile")
     finally:
-        threading.Timer(5 * 60, update_datafile).start()
+        threading.Timer(5 * 60, refresh_datafile).start()
 
-update_datafile()
+refresh_datafile()
 ```
 
-## Diagnostics
+A failed fetch keeps the previous datafile. `set_datafile` does not raise for an invalid datafile, it reports it through diagnostics. Cancel the timer when you stop, since `close()` does not cancel your timers or requests. Each accepted update emits [`datafile_set`](#datafile-set).
 
-By default, Featurevisor reports diagnostics to the console for `info` level and above with a `[Featurevisor]` prefix.
+## Child instances
 
-### Levels
-
-Available diagnostic levels are `fatal`, `error`, `warn`, `info`, and `debug`.
-
-Set the level during initialization or update it afterwards:
+A server handles many users at once, so give each request a child with its own context:
 
 ```python
-f = create_featurevisor({"logLevel": "debug"})
-f.set_log_level("info")
-```
-
-### Handler
-
-Use `onDiagnostic` to send structured diagnostics to your observability system:
-
-```python
-f = create_featurevisor({
-    "logLevel": "info",
-    "onDiagnostic": lambda diagnostic: print(
-        diagnostic["level"],
-        diagnostic["code"],
-        diagnostic["message"],
-    ),
+child = f.spawn({
+    "userId": "user-4",
+    "country": "nl",
 })
+
+child.is_enabled("checkout")
 ```
 
-Every diagnostic has `level`, `code`, `message`, and an object-shaped `details` dictionary. Optional `module`, `moduleName`, and `originalError` fields describe provenance. Evaluation metadata belongs in `details`.
-
-Diagnostic handlers are isolated from SDK behaviour. An exception in a handler does not stop other handlers or evaluations.
+- The child copies the parent's context keys when it is spawned, and its own values win. Keys the parent adds later still reach it.
+- Sticky values are not inherited. Pass `{"stickyFeatures": ...}` as the second argument when the child needs some.
+- A child has the parent's evaluation methods, plus `get_context`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `on` and `close`.
+- `close()` removes the child's listeners, including the ones it registered on its parent.
 
 ## Events
 
-Subscribe to SDK events to respond to context, sticky state and datafile changes.
+`on` subscribes to an event and returns a function that unsubscribes.
 
 ### `datafile_set`
 
+Emitted for every accepted datafile:
+
 ```python
-def handle_datafile_set(event):
+def on_datafile_set(event):
     revision = event["revision"]
     previous_revision = event["previousRevision"]
     revision_changed = event["revisionChanged"]
-    features = event["features"]
     replaced = event["replaced"]
+    features = event["features"]
+    variables = event["variables"]
+    segments = event["segments"]
+    # evaluate the listed features and variables again
 
-unsubscribe = f.on("datafile_set", handle_datafile_set)
+unsubscribe = f.on("datafile_set", on_datafile_set)
 unsubscribe()
 ```
 
-The `features` list will contain keys of features that have either been added, updated, or removed compared to the previous datafile content.
+`replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. Evaluate those again and you have everything that changed.
+
+`segments` lists the segments whose definitions were added, changed or, on a replace, removed. If a new datafile has the `netherlands` segment take Belgium too, `segments` is `["netherlands"]`, and `features` and `variables` include `checkout` and `supportEmail`, whose conditions read it. The first datafile lists every feature, global variable and segment. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
 
 ### `context_set`
 
+Emitted by `set_context`:
+
 ```python
-unsubscribe = f.on("context_set", lambda event: print(event["context"]))
-unsubscribe()
+def on_context_set(event):
+    context = event["context"]  # the new instance context
+    keys = event["keys"]  # the top level keys whose values changed
+
+f.on("context_set", on_context_set)
 ```
 
-### `sticky_features_set` and `sticky_variables_set`
+`keys` compares values, so a key set again to the value it already holds is not listed. Starting from the instance context `{"userId": "user-4", "country": "nl"}`:
 
 ```python
-unsubscribe = f.on("sticky_features_set", lambda event: print(event["features"]))
-unsubscribe()
+f.set_context({
+    "country": "de",
+})
+# keys: ["country"]
 
-unsubscribe = f.on("sticky_variables_set", lambda event: print(event["variables"]))
-unsubscribe()
+f.set_context({
+    "country": "de",
+    "plan": "paid",
+})
+# keys: ["plan"]
+
+f.set_context({
+    "userId": "user-4",
+    "country": "de",
+}, True)
+# keys: ["plan"]
+```
+
+A replace also lists the keys it removed, as `plan` above. Dicts and lists compare item by item, and numbers by value, so `30` and `30.0` are the same while `True` and `1` are not, but a dict or list given again as the same object counts as changed, since it may have been changed in place.
+
+### `sticky_features_set`
+
+Emitted by `set_sticky_features`, with `features`, every feature that had a sticky value before the call or has one after it, and `replaced`:
+
+```python
+f.on("sticky_features_set", lambda event: print(event["features"]))
+```
+
+### `sticky_variables_set`
+
+Emitted by `set_sticky_variables`, with `variables` and `replaced`:
+
+```python
+f.on("sticky_variables_set", lambda event: print(event["variables"]))
 ```
 
 ### `error`
 
+Emitted for every diagnostic at `error`:
+
 ```python
-unsubscribe = f.on("error", lambda event: print(event["diagnostic"]["message"]))
-unsubscribe()
+f.on("error", lambda event: print(event["diagnostic"]["message"]))
 ```
 
-The `error` event is emitted for diagnostics reported with `level` set to `error`.
+## Diagnostics
+
+The SDK reports what happens during evaluation as diagnostics, at one of five levels: `fatal`, `error`, `warn`, `info` and `debug`. By default, those at `info` and above go to the console with a `[Featurevisor]` prefix.
+
+`debug` shows how each value was evaluated, which helps when a result surprises you. Set the level when creating the instance, or later:
+
+```python
+f = create_featurevisor({
+    "logLevel": "debug",
+})
+
+f.set_log_level("warn")
+```
+
+To send diagnostics somewhere other than the console, pass a handler:
+
+```python
+def on_diagnostic(diagnostic):
+    level, code, message = diagnostic["level"], diagnostic["code"], diagnostic["message"]
+    # send to your observability system
+
+f = create_featurevisor({
+    "onDiagnostic": on_diagnostic,
+})
+```
+
+Every diagnostic has `level`, `code`, `message` and a `details` dictionary. Values about an evaluation, such as `featureKey`, `variableKey`, `reason` and `evaluation`, are in `details`. `module`, `moduleName` and `originalError` say where an error came from, when known. A handler that raises stops neither other handlers nor evaluations.
+
+### Evaluation errors
+
+`conditions_parse_error` is an `error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `set_datafile` for v3 datafiles. Its `details` contain `conditions` with the raw string, `entityType` and `entityKey`.
+
+The whole malformed selector evaluates to `False`, even under `not`, while other entities keep working and `set_datafile` returns `True` for an otherwise valid datafile. A malformed root gate is unmet and reports `conditions_unmet`. Handlers may evaluate the same entity again, since results are cached before they run.
+
+Dependency cycles fail the whole evaluation with reason `error`. SDK evaluation errors return the ordinary false or `None` result, and other entities keep working.
 
 ## Evaluation details
 
-Inspect how variations and variables are evaluated against a context:
+The `evaluate` methods return how a value was reached, not only the value:
 
 ```python
-# flag
-evaluation = f.evaluate_flag(feature_key, context={})
-
-# variation
-evaluation = f.evaluate_variation(feature_key, context={})
-
-# variable
-evaluation = f.evaluate_variable(feature_key, variable_key, context={})
+f.evaluate_flag("checkout", context)
+f.evaluate_variation("pricing", context)
+f.evaluate_variable("buyButton", "label", context)
+f.evaluate_variable("supportEmail", context)
 ```
 
-The returned object will always contain the following properties:
+For `user-4`, `evaluate_flag` returns:
 
-- `type`: flag, variation or variable
-- `reason`: why the value was evaluated
+```python
+{
+    "type": "flag",
+    "featureKey": "checkout",
+    "reason": "rule",
+    "bucketKey": "user-4.checkout",
+    "bucketValue": 89312,
+    "ruleKey": "netherlands",
+    "enabled": True,
+}
+```
 
-Feature evaluations also contain `featureKey`. Global variable evaluations contain `variableKey`.
+Every evaluation has a `type` and a `reason`. Others appear when they apply:
 
-And optionally these properties depending on whether you are evaluating a feature variation or a variable:
+- `featureKey`, absent for global variables, so check for it before using it
+- `bucketKey` and `bucketValue`, from 0 to 100,000, and the `ruleKey` that matched
+- `enabled`, `variation` and `variationValue`
+- `variableKey`, `variableValue`, `variableSchema` and `variable`, the global variable's definition
+- `variableOverrideKey` and `variableOverrideIndex` when a keyed override matched, and `variableOverridePath` for a nested one
+- `variableOverridePaths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
+- `conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
+- `error` when evaluation failed
 
-- `bucketValue`: the bucket value between 0 and 100,000
-- `ruleKey`: the rule key
-- `error`: the error object
-- `enabled`: if feature itself is enabled or not
-- `variation`: the variation object
-- `variationValue`: the variation value
-- `variableKey`: the variable key
-- `variableValue`: the variable value
-- `variableSchema`: the variable schema
-- `variableOverrideIndex`: index of matched variable override when applicable
-- `variableOverrideKey`: key of the matched variable override when available
-- `variableOverridePath`: nested authoring path of the matched global variable override
-- `variableOverridePaths`: all matched paths from an accumulating global variable override
-- `conditions`: the normalized root expression when its gate prevents evaluation
-- `variable`: the global variable definition when available
+### Evaluation reasons
+
+[Test specs](https://featurevisor.com/docs/testing/) can assert them.
+
+| Reason                        | Meaning                                                                          |
+| ----------------------------- | -------------------------------------------------------------------------------- |
+| `feature_not_found`           | The feature is not in the datafile                                               |
+| `disabled`                    | The feature is disabled                                                          |
+| `no_variations`               | A variation was requested from a feature without variations                      |
+| `variation_disabled`          | A disabled feature returned its `disabledVariationValue`                         |
+| `variable_not_found`          | The feature variable or global variable is not in the datafile                   |
+| `variable_default`            | The variable returned its default value                                          |
+| `variable_composed`           | A global variable read its composition sources with no override match            |
+| `variable_disabled`           | A disabled feature returned the variable's disabled value                        |
+| `variable_override_variation` | A feature variable override matched inside a variation                           |
+| `variable_override_rule`      | A feature variable override or global variable override matched                  |
+| `conditions_unmet`            | Root conditions did not match. See `conditions`                                  |
+| `no_match`                    | No rule, allocation or variation matched, or the bucket fell outside the rollout |
+| `forced`                      | A `force` entry supplied the result                                              |
+| `sticky`                      | A sticky value supplied the result                                               |
+| `rule`                        | A matching rule supplied the result                                              |
+| `allocated`                   | Bucketing allocated the result                                                   |
+| `error`                       | Evaluation failed. See `error`                                                   |
 
 ## Modules
 
-The before evaluation and after evaluation phases each use the module membership at the start of that phase. Where an evaluation uses bucketing, the bucket key and bucket value phases each use their own starting membership. Adding or removing a module during a phase does not change the iteration already in progress. The next phase uses the membership then installed. A module added before the after phase can receive after callbacks for evaluations already in progress, even if it did not receive their before callbacks. A module removed before the after phase receives no after callback.
-
-Modules can intercept evaluation and participate in SDK lifecycle:
-
-- `setup`
-- `bucketKey`
-- `bucketValue`
-- `beforeEvaluation`
-- `afterEvaluation`
-- `close`
-
-### Defining a module
+A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Every part is optional:
 
 ```python
-my_module = {
-    "name": "my-module",
-    "setup": lambda api: api["onDiagnostic"](lambda diagnostic: print(diagnostic)),
-    "beforeEvaluation": lambda options: {**options, "context": {**options["context"], "country": "nl"}},
-    "bucketKey": lambda options: options["bucketKey"],
-    "bucketValue": lambda options: options["bucketValue"],
+def setup(api):
+    api["onDiagnostic"](lambda diagnostic: ..., {"logLevel": "warn"})
+    api["reportDiagnostic"]({
+        "level": "info",
+        "code": "module_ready",
+        "message": f"Ready for revision {api['getRevision']()}",
+    })
+
+audit_module = {
+    "name": "audit",
+    "setup": setup,
+    # type, featureKey, variableKey and context
+    "beforeEvaluation": lambda options: {
+        **options,
+        "context": {**options["context"], "plan": "paid"},
+    },
     "afterEvaluation": lambda evaluation, options: evaluation,
+    "bucketKey": lambda options: options["bucketKey"],
+    # between 0 and 100,000
+    "bucketValue": lambda options: options["bucketValue"],
     "close": lambda: None,
 }
 ```
 
-`beforeEvaluation` and `afterEvaluation` run for feature and global variable evaluations. Required feature and variable checks use the same module pipeline, while an accumulating override publishes only its final result to `afterEvaluation`.
+`beforeEvaluation` and `afterEvaluation` run for flags, variations and both kinds of variable, every module in registration order, and must return the options and the evaluation, changed or not. A variable evaluation without a `featureKey` is a global one. Snake case keys, such as `before_evaluation`, work too.
 
-For an internal prerequisite read, both callbacks receive `options["dependencyOf"]` identifying the immediate requester, for example `{"type": "variable", "variableKey": "checkoutPolicy"}`. Feature variable requesters also include `featureKey`. Ordinary application calls have no `dependencyOf` entry. Callbacks can inspect this metadata without adding it to application options.
+`beforeEvaluation` also runs when a [schema](#schemas) validates, with `type` `schema` and the schema's `key` instead of a `featureKey`, so context it adds reaches the schema's conditions too. `afterEvaluation` does not run then, since a validation's result is not an evaluation. Check `type` before reading the keys.
 
-The module API passed to `setup` exposes `getRevision`, `onDiagnostic`, and `reportDiagnostic`.
+The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
-If `setup` raises an exception, the module is not registered. Featurevisor removes subscriptions created during setup, reports `module_setup_error`, and calls `close` when present.
+If `setup` raises, the module is not registered. The SDK removes the diagnostic subscriptions it made, reports `module_setup_error`, and calls its `close` if it has one.
 
-Internal reads carry `dependencyOf` identifying the immediate requester and `dependencyPurpose` set to `condition` or `composition`. Direct application calls carry neither. Conditions use owned comparison snapshots. Composition follows ordinary getter ownership. Memoization separates these purposes and is scoped to one public call. Tracking modules should normally skip condition reads, but composition reads consume real values. Private request state is never exposed to callbacks.
+### Dependency evaluations
 
-### Registering modules
+[Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options include `dependencyOf`, naming the requesting evaluation by `type`, `featureKey` and `variableKey`. `dependencyPurpose` is `"condition"` for an eligibility check and `"composition"` for a consumed member value. Direct calls have neither.
 
-Modules can be registered at initialization or afterwards:
+When tracking consumed evaluations, skip eligibility checks, not every read with `dependencyOf`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+
+### Register a module
+
+Pass modules when creating the instance, or add them later:
 
 ```python
-
 f = create_featurevisor({
-    "modules": [my_module],
+    "modules": [audit_module],
 })
 
-remove_module = f.add_module(my_module)
-remove_module()
+remove = f.add_module(tracking_module)
 
-f.remove_module("my-module")
+# later
+remove()
+f.remove_module("audit")
 ```
 
-## Child instance
+### Read the datafile from a module
 
-A child snapshots the parent keys that exist when it is spawned. Child values win for those keys. Parent keys introduced later are still inherited. Calling `close()` removes both child-owned listeners and subscriptions delegated to the parent.
+A package, such as [schemas](#schemas), reads the datafile through the API `setup` receives:
+
+- `get_entry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`. Treat it as read only. `get_entry_keys(section)` lists a section's keys.
+- `match_conditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `options["readers"]` answer leaves only the package knows, such as `input`, returning `featurevisor.conditions.MISSING` for no value.
+- `evaluate({"type": ..., "key": ..., "context": ...}, callback)` evaluates the package's own entry as a getter evaluates a flag. Every module's `beforeEvaluation` runs first, with `type` and `key` naming the entry, and the conditions the callback answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The callback's result is returned.
+
+Feature and variable leaves reach modules as dependencies, with `dependencyOf` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have, and the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
+
+Schemas are experimental, so their API may change in a minor release, as in JavaScript.
+
+### Create a schemas instance
+
+They are the `featurevisor.schemas` subpackage, installed with the SDK. Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
 
 ```python
-child = f.spawn({"country": "de"})
-child.is_enabled("checkout")
-child.evaluate_flag("checkout")
-child.evaluate_variation("checkout")
-child.evaluate_variable("checkout", "bgColor")
-child.evaluate_variable("supportEmail")
+from featurevisor.schemas import create_schemas
+
+s = create_schemas(f)
 ```
 
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Compiled schemas are kept until a datafile changes them, and handles are safe to use from many threads.
+
+### Validate a value
+
+```python
+value = {
+    "email": "user-1@example.com",
+    "displayName": "A",
+    "country": "nl",
+}
+
+result = s.validate("signUp", value)
+
+if not result.valid:
+    ...  # show result.issues beside the form's fields
+```
+
+- `s.validate(key, value)` returns a `ValidationResult` with the value itself and its `issues`. It never coerces, fills defaults or strips keys.
+- `s.is_valid(key, value)` returns a boolean.
+- `s.parse(key, value)` returns the value, or raises a `SchemaValidationError`, for a server or a script that wants a value or a stop.
+- All three take a context as a third argument, merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
+- A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `type` `schema` and the schema's `key`, and context the module adds reaches every condition, as it does for flags.
+- `s.keys()` lists the schemas the datafile has, and `s.has(key)` says whether it has one.
+
+A value can be dictionaries, lists, strings, numbers, booleans and `None`, or a dataclass, a pydantic model, a tuple or another mapping or sequence, converted first. A `bool` is never a number, although Python makes it an `int`, and an `int` too big for a double reads as infinity, so it fails a `number` with a `type` issue, as in JavaScript.
+
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key and datafile revision. A field a schema in the datafile lacks reports its `schemaNotFound` issue only, with no diagnostic. A `type` the package does not know fails every value with a `type` issue.
+
+### Read the issues
+
+Every issue has a `message`, a `path` of object keys and list indices, the `code` of the rule that failed, its `params`, and the `schema` validated. `issue.field` gives its path as a form names a field, such as `items.0.name`.
+
+Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `mutation`.
+
+| Code                               | Raised when                                                           |
+| ---------------------------------- | --------------------------------------------------------------------- |
+| `type`                             | The value has another type                                            |
+| `const`, `enum`                    | The value is not one allowed                                          |
+| `minimum`, `maximum`               | A number is out of range                                              |
+| `minLength`, `maxLength`           | A string is too short or too long                                     |
+| `pattern`, `format`                | A string has the wrong shape                                          |
+| `minItems`, `maxItems`             | A list has too few or too many items                                  |
+| `uniqueItems`                      | A list repeats an item                                                |
+| `required`, `additionalProperties` | A key is missing, or there is one it does not allow                   |
+| `oneOf`                            | No branch matches, or more than one does                              |
+| `refine`                           | An `issues` entry matches, or a [check in code](#check-in-code) fails |
+| `refineError`                      | A check in code raises, or the schema itself cannot be applied        |
+| `schemaNotFound`                   | The datafile has no such schema or field                              |
+
+`result.flatten()` groups the messages by field, in the shape of Zod's `flattenError`, and so does `flatten()` on a `SchemaValidationError`, for an error response.
+
+### Get a handle
+
+A handle is one schema as an object your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. `s.get(key)` gives one:
+
+```python
+sign_up = s.get("signUp")
+```
+
+A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
+
+| Member                                      | What it is                                                                                                         |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `validate`, `is_valid`, `parse`             | As on `s`, without the key                                                                                         |
+| `avalidate`                                 | Validation awaiting your [checks in code](#check-in-code)                                                          |
+| `field(path)`                               | The handle of one field, such as `field("displayName")`                                                            |
+| `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name`                                   |
+| `constraints`, `field_constraints`          | HTML validation attributes, `field_constraints` by field path on an object, [below](#read-constraints-and-choices) |
+| `options`, `field_options`, `option(value)` | Its choices, `field_options` by field path on an object, and one choice by value                                   |
+| `render_as`                                 | What its rules say the field renders as, such as `"select"`                                                        |
+| `annotations`                               | Its [annotations](#read-annotations)                                                                               |
+| `with_input(input)`                         | The same handle with an [input](#follow-the-values-typed-so-far)                                                   |
+| `reads`                                     | The fields its rules' conditions read                                                                              |
+| `subscribe(listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                               |
+| `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                |
+
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`. Python has no "no value" for a field handle, since `None` is JSON null and a value, so a field validated alone is always checked as given. `required` holds the keys it lists whatever `properties` holds, so an object with only `additionalProperties`, or none of either, still reports each missing key as `required`.
+
+### Read constraints and choices
+
+`constraints` are named after HTML attributes:
+
+```python
+sign_up.field("displayName").constraints
+# Constraints(required=True, min_length=2, max_length=40)
+
+sign_up.field("displayName").constraints.attributes()
+# {"required": True, "minlength": 2, "maxlength": 40}, for a template
+```
+
+- `required`, when the key is required, so an input left empty fails
+- `min_length` and `max_length`, from the same rules on a string
+- `min` and `max`, from `minimum` and `maximum` on a number
+- `step` of 1, for an `integer`
+- `multiple`, for a list, such as a multiple select
+
+`options` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `option(value)` finds one, for showing a value saved earlier:
+
+```python
+country = sign_up.field("country")
+
+country.options             # nl, de and be, each a SchemaOption
+country.option("nl").title  # "Netherlands"
+country.option("fr")        # None
+```
+
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `render_as` answers the switch every generic form writes, from the field's rules alone: `"text"`, `"date-time"`, `"version"`, `"number"`, `"boolean"`, `"select"`, `"multiselect"`, `"object"` or `"list"`. Your own annotation, such as `input: select`, still wins over it.
+
+### Read annotations
+
+A handle's `annotations` are its node's own, and `fields` gives an object's fields in its `order`:
+
+```python
+sign_up.annotations["title"]  # "Create your account"
+
+[field.path for field in sign_up.fields]
+# ["displayName", "email", "country"]
+```
+
+`default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations, `{}`. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
+
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `with_input(input)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```python
+values = {
+    "accountType": "business",
+    "country": "nl",
+}
+
+sign_up.field("taxId").constraints.required                    # False
+sign_up.with_input(values).field("taxId").constraints.required  # True
+```
+
+Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+
+### Choose the messages
+
+`messages` on `create_schemas` words every schema's issues, per code, as a template or a function of the params:
+
+```python
+s = create_schemas(
+    f,
+    messages={
+        "required": "This field is required",
+        "maxLength": lambda params, info: f"{params['length']} of {params['maxLength']} characters",
+    },
+)
+```
+
+`messages` on `s.get` words one form, by field and code, such as `{"displayName": {"maxLength": "Names fit {maxLength} characters"}}`. For each issue, the first of these that words it wins:
+
+1. A check in code's own message, then the form's.
+2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
+3. The application's, from `messages` on `create_schemas`.
+4. The default, in English.
+
+`translate` on `create_schemas` gets each issue, with the message chosen, and returns what the issue says, or `None` to keep it. With translations, `messages` holds keys, such as `errors.required`, and `translate` turns each into text.
+
+### Check in code
+
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `refine`, each a `Refinement` with a `key` and a `check`, and the `path` it checks, a `message` and `reads` as it needs them:
+
+```python
+from featurevisor.schemas import Refinement
+
+async def name_available(display_name, info):
+    return await names.available(display_name)
+
+sign_up = s.get("signUp", refine=[
+    Refinement("nameAvailable", name_available, path="displayName",
+               message="That display name is taken"),
+])
+
+result = await sign_up.avalidate(value)
+```
+
+- `check` gets the value at its path, and `info` with the whole `input` and the `context`. It returns `True` when the value passes, or a coroutine of it.
+- It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
+- Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
+- Its issue has code `refine` and `params["refine"]` `"nameAvailable"`, with the field's title. A check that raises gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic at `error` says which check of which schema, once per schema and check and datafile revision, with the exception as `originalError` and `details` of `schemaKey`, `check` and `path`. A task that is cancelled reports nothing. In a field's handle from `field`, `info.input` is the field's value, and only checks that read no other field run there. A field of a view from the schema's root, such as `with_input(values).field("city")`, gets the whole input.
+- `avalidate` awaits every check, running them concurrently, and returns the result, whose issues say what failed. `validate` answers at once, so a check that is a coroutine function reports `refineError` there.
+
+### Options from your application
+
+Some lists only your application can answer for, such as cities for a `city` field. Give a handle an `OptionSource` in `option_sources`, with a `key`, a `path`, and a `search`, a `lookup` or both:
+
+```python
+from featurevisor.schemas import OptionSource
+
+cities = OptionSource(
+    "cities",
+    "city",
+    reads=["country"],
+    search=lambda query, info: city_index.search(info.input["country"], query),
+    lookup=lambda city, info: city_index.find(info.input["country"], city),
+    message="Choose a city from the list",
+)
+
+sign_up = s.get("signUp", option_sources=[cities])
+city = sign_up.with_input({"country": "nl"}).field("city")
+
+await city.search("am")
+# [SchemaOption(value="Amsterdam"), SchemaOption(value="Amersfoort")]
+```
+
+- `search` returns choices shaped like `options`, or values alone, now or as a coroutine. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `can_search` says whether a field has one.
+- `lookup` returns the choice for a value, `True` when it carries nothing more, or `None` when there is none. A handle's `await lookup(value)` returns the schema's own choice first, then the source's.
+- Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by `message`.
+
+### Validate on the server
+
+`parse` answers a request with a value or a `SchemaValidationError`, whose `flatten()` gives the issues by field:
+
+```python
+from featurevisor.schemas import SchemaValidationError
+
+@app.post("/sign-up")
+def sign_up_endpoint(body: dict):
+    try:
+        value = s.parse("signUp", body)
+    except SchemaValidationError as error:
+        raise HTTPException(status_code=400, detail=error.flatten())
+
+    return create_account(value)
+```
+
+A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree.
+
+### Listen for changes
+
+`subscribe` calls back when a new datafile changes the schema, through a schema it references too, and returns a function that stops it:
+
+```python
+stop = s.get("signUp").field("country").subscribe(lambda: render_choices())
+```
+
+A datafile whose schema is unchanged calls nothing. `s.close()`, or leaving a `with create_schemas(f) as s:` block, stops every listener the instance started and removes its module from the Featurevisor instance.
+
+### Patterns
+
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and a check or lookup that raises fails it with `refineError` and one `schema_check_error` diagnostic. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed with `refineError` and a `schema_reference_depth` diagnostic. A loop of references at one value reaches the limit too. Each of these diagnostics is reported once per datafile revision, and again for a new one. The translator `translate` runs last, once mutations have named their issues, so it sees `issue.mutation`. A `with_input` view recomputes its members when the instance's context or sticky values change.
+
 ## Close
+
+`close()` removes event listeners and closes modules, on the instance and on a child:
 
 ```python
 f.close()
@@ -634,7 +951,7 @@ client = api.get_client()
 enabled = client.get_boolean_value(
     "checkout",
     False,
-    EvaluationContext(targeting_key="user-123", attributes={"country": "nl"}),
+    EvaluationContext(targeting_key="user-4", attributes={"country": "nl"}),
 )
 ```
 
@@ -642,12 +959,12 @@ Call `api.shutdown()` during application shutdown. This closes a Featurevisor in
 
 ### Flag key mapping
 
-| OpenFeature key | Featurevisor evaluation |
-| --- | --- |
-| `checkout` | Boolean flag for `checkout` |
-| `checkout:variation` | Variation value for `checkout` |
-| `checkout:title` | Variable `title` for `checkout` |
-| `variable:supportEmail` | Global variable `supportEmail` |
+| OpenFeature key         | Featurevisor evaluation          |
+| ----------------------- | -------------------------------- |
+| `checkout`              | Boolean flag for `checkout`      |
+| `checkout:variation`    | Variation value for `checkout`   |
+| `buyButton:label`       | Variable `label` for `buyButton` |
+| `variable:supportEmail` | Global variable `supportEmail`   |
 
 Boolean variables use the boolean resolver. Integer and double variables use their matching numeric resolvers. Arrays, objects, and JSON variables use the object resolver.
 
@@ -662,7 +979,7 @@ provider = FeaturevisorOpenFeatureProvider(
 )
 ```
 
-This makes `checkout/$variation` the variation key, `checkout/title` a feature variable key, and `$variable/supportEmail` a global variable key. The global prefix defaults to `variable` and cannot contain the separator.
+This makes `checkout/$variation` the variation key, `buyButton/label` a feature variable key, and `$variable/supportEmail` a global variable key. The global prefix defaults to `variable` and cannot contain the separator.
 
 ### Context mapping
 
@@ -683,16 +1000,16 @@ OpenFeature context attributes are copied without mutating the incoming context.
 
 The provider maps Featurevisor evaluation results to OpenFeature details:
 
-| Featurevisor result | OpenFeature result |
-| --- | --- |
-| Forced, sticky, rule match or composed variable | `TARGETING_MATCH` |
-| Traffic allocation | `SPLIT` |
-| Unmet root conditions, disabled variation or disabled variable | `DISABLED` |
-| No match or variable default | `DEFAULT` |
-| Missing feature, variable, or variations | `ERROR` with `FLAG_NOT_FOUND` |
-| Wrong resolver type | `ERROR` with `TYPE_MISMATCH` |
-| Invalid datafile | `ERROR` with `PARSE_ERROR` |
-| Evaluation failure | `ERROR` with `GENERAL` |
+| Featurevisor result                                            | OpenFeature result            |
+| -------------------------------------------------------------- | ----------------------------- |
+| Forced, sticky, rule match or composed variable                | `TARGETING_MATCH`             |
+| Traffic allocation                                             | `SPLIT`                       |
+| Unmet root conditions, disabled variation or disabled variable | `DISABLED`                    |
+| No match or variable default                                   | `DEFAULT`                     |
+| Missing feature, variable, or variations                       | `ERROR` with `FLAG_NOT_FOUND` |
+| Wrong resolver type                                            | `ERROR` with `TYPE_MISMATCH`  |
+| Invalid datafile                                               | `ERROR` with `PARSE_ERROR`    |
+| Evaluation failure                                             | `ERROR` with `GENERAL`        |
 
 Errors return the default value supplied to OpenFeature. A malformed datafile uses the stable message `Could not parse datafile`. A later successful `set_datafile` call clears the parse error.
 
@@ -735,7 +1052,7 @@ Install the package in your Python environment:
 python -m pip install "featurevisor>=4.0.0,<5"
 ```
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0
@@ -760,7 +1077,7 @@ See [Testing](https://featurevisor.com/docs/testing/) for authoring specs and [C
 Useful test options:
 
 - `--key-pattern=<pattern>` and `--assertion-pattern=<pattern>` filter tests.
-- `--entity-type=scenario` selects scenarios. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
+- `--entity-type=scenario` selects scenarios, and `--entity-type=schema` schema specs, which validate their values with `featurevisor.schemas` as the JavaScript CLI does. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
 - `--case=<id>` reruns one expanded case. Copy the opaque ID or rerun command from a failure report.
 - `--json --pretty` produces an indented JSON report.
 - `--coverage` reports observed rule and override selections. `--uncovered` lists features and global variables without associated specs.
@@ -800,12 +1117,14 @@ Repeat `--populate-uuid=<key>` to generate UUID values for multiple context attr
 <!-- FEATUREVISOR_DOCS_END -->
 
 <a id="getting-evaluation-snapshots"></a>
+<a id="getting-evaluations"></a>
 
-The aggregate evaluation reference has moved to [Getting evaluations](#getting-evaluations).
+The aggregate evaluation reference has moved to [Evaluate everything at once](#evaluate-everything-at-once).
 
 <a id="sticky-features-and-variables"></a>
+<a id="sticky"></a>
 
-The sticky state reference has moved to [Sticky](#sticky).
+The sticky state reference has moved to [Sticky values](#sticky-values).
 
 ## Development
 
@@ -824,7 +1143,7 @@ make check
 
 `make check` runs the base SDK tests, OpenFeature provider tests, and static type checking. Run them separately with `make test`, `make test-openfeature`, and `make typecheck`.
 
-Run `PYTHONPATH=src python3 -m unittest discover -s tests -p test_readme_initialization.py -v` to execute the actual initialization snippet with simulated HTTP responses. The check covers evaluation, cleanup and failures without network access, and also runs in the ordinary SDK suite and CI.
+Run `PYTHONPATH=src python3 -m unittest discover -s tests -p test_readme_initialization.py -v` to run the README's "Create an instance" snippet with simulated HTTP responses. The check covers evaluation, cleanup and failures without network access, and also runs in the ordinary SDK suite and CI.
 
 Run the example project integration directly:
 
@@ -842,7 +1161,7 @@ make test-example-1
 
 ## Releasing
 
-The next breaking release is `4.0.0`, including the optional OpenFeature extra. Before tagging, run `make check`, build both distributions with `python -m build`, and validate them with `python -m twine check dist/*`. Verify a base wheel installation without OpenFeature and a separate installation with the extra. The publish workflow rejects a tag that does not match `pyproject.toml`.
+The next release is `4.1.0`, including the optional OpenFeature extra and the schemas subpackage. Before tagging, run `make check`, build both distributions with `python -m build`, and validate them with `python -m twine check dist/*`. Verify a base wheel installation without OpenFeature and a separate installation with the extra. The publish workflow rejects a tag that does not match `pyproject.toml`.
 
 - Update version in pyproject.toml
 - Push commit to main branch
