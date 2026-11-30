@@ -44,13 +44,13 @@ class ReleaseReviewTests(unittest.TestCase):
                      "holder": {"type": "object", "properties": {"rows": {"schema": "tree"}}}})
         s = create_schemas(f)
         self.assertEqual(s.get("tree").kind, "list")
-        self.assertEqual(s.get("holder").at("rows").kind, "list")
+        self.assertEqual(s.get("holder").field("rows").kind, "list")
         self.assertEqual(s.get("tree").with_input([]).kind, "list")
 
     def test_a_missing_field_is_not_a_missing_schema(self) -> None:
         f, diagnostics = make({"a": {"type": "object", "properties": {"x": {"type": "string"}}}})
         s = create_schemas(f)
-        result = s.get("a").at("nope").validate("v")
+        result = s.get("a").field("nope").validate("v")
         self.assertEqual([i.code for i in result.issues], ["schemaNotFound"])
         self.assertEqual(result.issues[0].params, {"schema": "a", "field": "nope"})
         self.assertEqual([d["code"] for d in diagnostics], [])
@@ -97,7 +97,7 @@ class ReleaseReviewTests(unittest.TestCase):
         for key in ("a", "b"):
             issue = s.validate(key, {}).issues[0]
             self.assertEqual((issue.code, issue.path, issue.params), ("required", ("k",), {"key": "k"}), key)
-        self.assertTrue(s.get("a").at("k").constraints.required)
+        self.assertTrue(s.get("a").field("k").constraints.required)
 
     def test_the_nesting_limit_message(self) -> None:
         f, diagnostics = make({"node": {"type": "object", "properties": {"next": {"schema": "node"}}}})
@@ -186,11 +186,11 @@ class ReleaseReviewTests(unittest.TestCase):
                                  "operations": [{"op": "set", "path": ["properties", "tax", "minLength"], "value": 9}]}]}
         f, _ = make({"s": schema}, context={"country": "de"})
         view = create_schemas(f).get("s").with_input({})
-        self.assertEqual(view.at("tax").constraints.min_length, 1)
+        self.assertEqual(view.field("tax").constraints.min_length, 1)
         f.set_context({"country": "nl"})
-        self.assertEqual(view.at("tax").constraints.min_length, 9)
+        self.assertEqual(view.field("tax").constraints.min_length, 9)
         f.set_context({"country": "de"})
-        self.assertEqual(view.at("tax").constraints.min_length, 1)
+        self.assertEqual(view.field("tax").constraints.min_length, 1)
 
     def test_huge_integers_read_as_infinity(self) -> None:
         f, _ = make({"n": {"type": "number"}, "i": {"type": "integer"}, "any": {"maximum": 5}})

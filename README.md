@@ -738,7 +738,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `validate`, `is_valid`, `parse`             | As on `s`, without the key                                                                                         |
 | `avalidate`                                 | Validation awaiting your [checks in code](#check-in-code)                                                          |
-| `at(path)`                                  | The handle of one field, such as `at("displayName")`                                                               |
+| `field(path)`                               | The handle of one field, such as `field("displayName")`                                                            |
 | `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name`                                   |
 | `constraints`, `field_constraints`          | HTML validation attributes, `field_constraints` by field path on an object, [below](#read-constraints-and-choices) |
 | `options`, `field_options`, `option(value)` | Its choices, `field_options` by field path on an object, and one choice by value                                   |
@@ -749,17 +749,17 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `subscribe(listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                               |
 | `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                |
 
-`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`. Python has no "no value" for a field handle, since `None` is JSON null and a value, so a field validated alone is always checked as given. `required` holds the keys it lists whatever `properties` holds, so an object with only `additionalProperties`, or none of either, still reports each missing key as `required`.
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`. Python has no "no value" for a field handle, since `None` is JSON null and a value, so a field validated alone is always checked as given. `required` holds the keys it lists whatever `properties` holds, so an object with only `additionalProperties`, or none of either, still reports each missing key as `required`.
 
 ### Read constraints and choices
 
 `constraints` are named after HTML attributes:
 
 ```python
-sign_up.at("displayName").constraints
+sign_up.field("displayName").constraints
 # Constraints(required=True, min_length=2, max_length=40)
 
-sign_up.at("displayName").constraints.attributes()
+sign_up.field("displayName").constraints.attributes()
 # {"required": True, "minlength": 2, "maxlength": 40}, for a template
 ```
 
@@ -772,7 +772,7 @@ sign_up.at("displayName").constraints.attributes()
 `options` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `option(value)` finds one, for showing a value saved earlier:
 
 ```python
-country = sign_up.at("country")
+country = sign_up.field("country")
 
 country.options             # nl, de and be, each a SchemaOption
 country.option("nl").title  # "Netherlands"
@@ -804,8 +804,8 @@ values = {
     "country": "nl",
 }
 
-sign_up.at("taxId").constraints.required                    # False
-sign_up.with_input(values).at("taxId").constraints.required  # True
+sign_up.field("taxId").constraints.required                    # False
+sign_up.with_input(values).field("taxId").constraints.required  # True
 ```
 
 Every member follows the input, at every depth. `reads` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
@@ -854,7 +854,7 @@ result = await sign_up.avalidate(value)
 - `check` gets the value at its path, and `info` with the whole `input` and the `context`. It returns `True` when the value passes, or a coroutine of it.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
-- Its issue has code `refine` and `params["refine"]` `"nameAvailable"`, with the field's title. A check that raises gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic at `error` says which check of which schema, once per schema and check and datafile revision, with the exception as `originalError` and `details` of `schemaKey`, `check` and `path`. A task that is cancelled reports nothing. In a field's handle from `at`, `info.input` is the field's value, and only checks that read no other field run there. A field of a view from the schema's root, such as `with_input(values).at("city")`, gets the whole input.
+- Its issue has code `refine` and `params["refine"]` `"nameAvailable"`, with the field's title. A check that raises gives `refineError`, validation fails closed, and one `schema_check_error` diagnostic at `error` says which check of which schema, once per schema and check and datafile revision, with the exception as `originalError` and `details` of `schemaKey`, `check` and `path`. A task that is cancelled reports nothing. In a field's handle from `field`, `info.input` is the field's value, and only checks that read no other field run there. A field of a view from the schema's root, such as `with_input(values).field("city")`, gets the whole input.
 - `avalidate` awaits every check, running them concurrently, and returns the result, whose issues say what failed. `validate` answers at once, so a check that is a coroutine function reports `refineError` there.
 
 ### Options from your application
@@ -874,7 +874,7 @@ cities = OptionSource(
 )
 
 sign_up = s.get("signUp", option_sources=[cities])
-city = sign_up.with_input({"country": "nl"}).at("city")
+city = sign_up.with_input({"country": "nl"}).field("city")
 
 await city.search("am")
 # [SchemaOption(value="Amsterdam"), SchemaOption(value="Amersfoort")]
@@ -908,7 +908,7 @@ A rule changed in your project reaches the browser and the server at their next 
 `subscribe` calls back when a new datafile changes the schema, through a schema it references too, and returns a function that stops it:
 
 ```python
-stop = s.get("signUp").at("country").subscribe(lambda: render_choices())
+stop = s.get("signUp").field("country").subscribe(lambda: render_choices())
 ```
 
 A datafile whose schema is unchanged calls nothing. `s.close()`, or leaving a `with create_schemas(f) as s:` block, stops every listener the instance started and removes its module from the Featurevisor instance.

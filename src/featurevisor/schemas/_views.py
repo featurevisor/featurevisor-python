@@ -78,7 +78,7 @@ def place(values: Any, steps: Sequence[Step], value: Any) -> Any:
 
 def reads_of(node: Any, resolve: Resolver) -> list[str]:
     """The fields, relative to a node, that the conditions of its mutations and issues
-    read, at any depth and through references, as at takes paths: accountType,
+    read, at any depth and through references, as field takes paths: accountType,
     address.country or items[].room."""
     reads: list[str] = []
 

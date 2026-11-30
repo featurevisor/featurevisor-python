@@ -40,7 +40,7 @@ def _step(text: str, key: str | None = None) -> Step:
 
 
 def reads_as_key(key: str) -> bool:
-    """Whether parse_path reads a key as itself, so at(key) and an object's own field are the same handle."""
+    """Whether parse_path reads a key as itself, so field(key) and an object's own field are the same handle."""
     return key != "" and not any(character in key for character in ".[]") and _step(key).kind == "key"
 
 

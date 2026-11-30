@@ -325,15 +325,15 @@ class SchemaHandle:
 
     # Fields
 
-    def at(self, path: str) -> SchemaHandle:
+    def field(self, path: str) -> SchemaHandle:
         """The handle for a field at a path, such as "address.city", "items[].name" or "labels.*"."""
         return self._handle(path, lambda: parse_path(path))
 
     def _child(self, key: str) -> SchemaHandle:
-        """The handle for one of an object's fields by its key, the same handle at gives
+        """The handle for one of an object's fields by its key, the same handle field gives
         when the key reads as itself, and its own for a key such as "a.b", "*" or "2024"."""
         if reads_as_key(key):
-            return self.at(key)
+            return self.field(key)
         return self._handle("\x00" + key, lambda: [Step("key", key=key)])
 
     def _handle(self, handle_id: str, more: Callable[[], list[Step]]) -> SchemaHandle:
