@@ -1175,6 +1175,15 @@ The next release is `4.2.0`, in which conditions the SDK does not know fail clos
 - Tag the release with the version number `vX.X.X`
 - This will trigger a new release to PyPI
 
+### Release notes for 4.2.0
+
+Changes in 4.2.0 that an application may notice:
+
+- Conditions written for a newer release than the SDK, such as an operator, a key or a `valueFrom` source it does not know, fail closed and report `condition_unsupported`, in definitions and in a package's conditions alike.
+- A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
+- A variable comparison through a path holding a part that is neither text nor an index, such as a negative number, a fraction, a number past 2^53, `NaN`, infinity, `True`, `None` or an object, failed the evaluation with reason `error`. It now reads nothing, so the comparison does not match and `not` around it matches. A path given as text rather than compiled, and a part naming `__proto__`, `prototype` or `constructor`, still fail the evaluation.
+- Any other comparison lint refuses, which Core never writes, does not match and never fails the evaluation.
+
 ## License
 
 MIT © [Fahad Heylaal](https://fahad19.com)
