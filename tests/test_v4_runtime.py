@@ -143,17 +143,17 @@ class SDKV4RuntimeTests(unittest.TestCase):
         self.assertEqual(sdk.get_variable("mutated"), ["zero", "changed"])
         self.assertEqual(sdk.get_variable("gate"), "matched")
 
-        for part in (-1, 1.5, 9_007_199_254_740_992, 9_007_199_254_740_992.0, True, math.nan, math.inf):
-            with self.subTest(requirement_path=part):
-                invalid = {**datafile, "variables": {**datafile["variables"]}}
-                invalid["variables"]["gate"] = {
-                    **datafile["variables"]["gate"],
-                    "conditions": [{
-                        "variable": "source", "path": [part], "operator": "equals", "value": "one",
-                    }],
-                }
-                invalid_sdk = create_featurevisor({"datafile": invalid, "logLevel": "fatal"})
-                self.assertEqual(invalid_sdk.evaluate_variable("gate")["reason"], "error")
+        # A part that is neither text nor an index reads nothing: the comparison does not
+        # match, never failing the evaluation, and not around it matches.
+        for part in (-1, 1.5, 9_007_199_254_740_992, 9_007_199_254_740_992.0, True, None, {}, math.nan, math.inf):
+            leaf = {"variable": "source", "path": [part], "operator": "equals", "value": "one"}
+            for conditions, expected in (([leaf], "miss"), ([{"not": [leaf]}], "matched")):
+                with self.subTest(requirement_path=part, conditions=conditions):
+                    invalid = {**datafile, "variables": {**datafile["variables"]}}
+                    invalid["variables"]["gate"] = {**datafile["variables"]["gate"], "conditions": conditions}
+                    invalid_sdk = create_featurevisor({"datafile": invalid, "logLevel": "fatal"})
+                    self.assertNotEqual(invalid_sdk.evaluate_variable("gate")["reason"], "error")
+                    self.assertEqual(invalid_sdk.get_variable("gate"), expected)
 
     def test_json_boundaries_reject_non_finite_numbers_without_rejecting_native_values(self) -> None:
         diagnostics = []

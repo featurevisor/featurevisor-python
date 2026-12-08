@@ -16,12 +16,12 @@ class ConditionsValueFromConformanceTests(unittest.TestCase):
     through valueFrom, and conditions this SDK does not know failing closed."""
 
     def test_fixture_version(self) -> None:
-        self.assertEqual(FIXTURE["version"], 2)
-        self.assertEqual(len(FIXTURE["cases"]), 88)
+        self.assertEqual(FIXTURE["version"], 3)
+        self.assertEqual(len(FIXTURE["cases"]), 112)
         self.assertEqual(len({case["name"] for case in FIXTURE["cases"]}), len(FIXTURE["cases"]))
         self.assertEqual(
             {case["group"] for case in FIXTURE["cases"]},
-            {"unsupported", "attribute", "variable", "feature", "known", "update"},
+            {"unsupported", "attribute", "variable", "feature", "known", "update", "malformed"},
         )
 
     def test_every_case(self) -> None:
@@ -35,9 +35,14 @@ class ConditionsValueFromConformanceTests(unittest.TestCase):
         diagnostics: list[dict] = []
         others: list[dict] = []
 
+        # Warnings a case tolerates may come any number of times, or never.
+        tolerated = set(case.get("tolerated", []))
+
         def collect(diagnostic: dict) -> None:
             if diagnostic["code"] == "condition_unsupported":
                 diagnostics.append(diagnostic)
+            elif diagnostic["level"] == "warn" and diagnostic["code"] in tolerated:
+                pass
             # No other warning or error, except an error where the evaluation is one.
             elif not (diagnostic["level"] == "error" and step["expected"].get("reason") == "error"):
                 others.append(diagnostic)

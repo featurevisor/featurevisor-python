@@ -44,8 +44,6 @@ def _value_at_path(value: Any, path: Any) -> Any:
         if isinstance(part, str) and part in {"__proto__", "prototype", "constructor"}:
             raise RequirementInputError("Unsafe variable requirement path")
         index = _array_index(part)
-        if isinstance(part, (int, float)) and not isinstance(part, bool) and index is None:
-            raise RequirementInputError("Invalid variable requirement path")
         if index is not None:
             value = value[index] if isinstance(value, list) and index < len(value) else MISSING
         elif isinstance(part, str):
@@ -63,7 +61,10 @@ def _value_at_path(value: Any, path: Any) -> Any:
             else:
                 value = MISSING
         else:
-            raise RequirementInputError("Invalid variable requirement path")
+            # A part that is neither text nor an index, such as a negative number or a
+            # fraction, reads nothing, as a path that finds nothing does in JavaScript too,
+            # so the comparison never fails the evaluation.
+            value = MISSING
     return value
 
 
