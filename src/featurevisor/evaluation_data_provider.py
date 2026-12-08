@@ -12,6 +12,7 @@ from .conditions import (
     normalize_portable_regex,
     prepare_conditions,
     prepared_condition_is_matched,
+    reads_attribute,
 )
 from .diagnostics import _EvaluationDiagnostics
 from .dependencies import DatafileDependencyIndex
@@ -148,10 +149,13 @@ class _InstanceEvaluationDataProvider:
             return None
         operator = "and"
         if isinstance(conditions, dict):
+            if "attribute" in conditions:
+                # A comparison whose other side reads a variable or a feature needs the dependency session.
+                if "valueFrom" in conditions and not reads_attribute(conditions["valueFrom"]):
+                    return None
+                return prepare_conditions(conditions)
             if "variable" in conditions or "feature" in conditions:
                 return None
-            if "attribute" in conditions:
-                return prepare_conditions(conditions)
             operator = next((name for name in ("and", "or", "not") if name in conditions), "and")
             conditions = conditions.get(operator, [])
         if not isinstance(conditions, list):

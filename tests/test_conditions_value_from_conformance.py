@@ -9,7 +9,6 @@ from featurevisor import create_featurevisor
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = json.loads((ROOT / "conformance" / "conditions-value-from.json").read_text())
-GROUPS = {"unsupported", "known"}
 
 
 class ConditionsValueFromConformanceTests(unittest.TestCase):
@@ -23,8 +22,6 @@ class ConditionsValueFromConformanceTests(unittest.TestCase):
 
     def test_every_case(self) -> None:
         for case in FIXTURE["cases"]:
-            if case["group"] not in GROUPS:
-                continue
             with self.subTest(case=case["name"]):
                 diagnostics: list[dict] = []
                 datafile = copy.deepcopy(case["datafile"])

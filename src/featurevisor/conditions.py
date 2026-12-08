@@ -74,6 +74,22 @@ class _PreparedCondition:
     operator: Any
     value: Any
     regex_flags: Any
+    # What valueFrom reads: _LITERAL without one, _ATTRIBUTE for an attribute, read
+    # through from_attribute and from_path, and _ELSEWHERE for anything only the
+    # instance reads, such as a variable.
+    reads: int = 0
+    from_attribute: str | None = None
+    from_path: tuple[str, ...] | None = None
+
+
+_LITERAL = 0
+_ATTRIBUTE = 1
+_ELSEWHERE = 2
+
+
+def reads_attribute(source: Any) -> bool:
+    """Whether a valueFrom reads an attribute, which needs only the context."""
+    return isinstance(source, dict) and isinstance(source.get("attribute"), str)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,19 +106,32 @@ def prepare_conditions(conditions: Any) -> Any:
         return conditions
     if "attribute" in conditions:
         attribute = conditions.get("attribute")
+        reads, from_attribute = _LITERAL, None
+        if "valueFrom" in conditions:
+            source = conditions["valueFrom"]
+            reads = _ATTRIBUTE if reads_attribute(source) else _ELSEWHERE
+            from_attribute = source["attribute"] if reads == _ATTRIBUTE else None
         return _PreparedCondition(
             source=conditions,
             attribute=attribute if isinstance(attribute, str) else None,
-            path=tuple(attribute.split(".")) if isinstance(attribute, str) and "." in attribute else None,
+            path=_split(attribute),
             operator=conditions.get("operator"),
             value=conditions.get("value"),
             regex_flags=conditions.get("regexFlags", ""),
+            reads=reads,
+            from_attribute=from_attribute,
+            from_path=_split(from_attribute),
         )
     for operator in ("and", "or", "not"):
         items = conditions.get(operator)
         if isinstance(items, list):
             return _PreparedConditionGroup(operator, tuple(prepare_conditions(item) for item in items))
     return conditions
+
+
+def _split(attribute: Any) -> tuple[str, ...] | None:
+    """A dotted attribute's parts, or None for a name without dots, which is read directly."""
+    return tuple(attribute.split(".")) if isinstance(attribute, str) and "." in attribute else None
 
 
 def _binary64(number: int | float) -> float:
@@ -175,7 +204,28 @@ def condition_is_matched(condition: dict[str, Any], context: Context, get_regex:
     attribute = condition.get("attribute")
     if not isinstance(attribute, str):
         return False
-    return value_is_matched(get_value_from_context(context, attribute), condition, get_regex)
+    value = get_value_from_context(context, attribute)
+    if "valueFrom" not in condition:
+        return value_is_matched(value, condition, get_regex)
+    # Two attributes compared. Only an attribute is read from the context alone.
+    source = condition["valueFrom"]
+    if not reads_attribute(source):
+        return False
+    return reads_are_matched(value, get_value_from_context(context, source["attribute"]), condition.get("operator"))
+
+
+def _read_context(context: Context, attribute: str, path: tuple[str, ...] | None) -> Any:
+    """An attribute from the context, one walk telling missing from null."""
+    if path is None:
+        return context.get(attribute, MISSING)
+    value: Any = context
+    for part in path:
+        if not isinstance(value, dict):
+            return MISSING
+        value = value.get(part, MISSING)
+        if value is MISSING:
+            return MISSING
+    return value
 
 
 def prepared_condition_is_matched(
@@ -185,25 +235,46 @@ def prepared_condition_is_matched(
 ) -> bool:
     if condition.attribute is None:
         return False
-    context_value: Any
-    if condition.path is None:
-        context_value = context.get(condition.attribute, MISSING)
-    else:
-        context_value = context
-        for part in condition.path:
-            if not isinstance(context_value, dict):
-                context_value = MISSING
-                break
-            context_value = context_value.get(part, MISSING)
-            if context_value is MISSING:
-                break
-    return _value_is_matched(
+    context_value = _read_context(context, condition.attribute, condition.path)
+    if condition.reads == _LITERAL:
+        return _value_is_matched(
+            context_value,
+            condition.operator,
+            condition.value,
+            condition.regex_flags,
+            get_regex,
+        )
+    # Two attributes compared. Anything else on the other side is read by the instance.
+    if condition.from_attribute is None:
+        return False
+    return reads_are_matched(
         context_value,
+        _read_context(context, condition.from_attribute, condition.from_path),
         condition.operator,
-        condition.value,
-        condition.regex_flags,
-        get_regex,
     )
+
+
+# Operators that match when only the other side of a comparison is missing.
+_NEGATIVES = frozenset(("notEquals", "notIn", "notIncludes", "notIncludesAny", "notContains", "semverNotEquals"))
+# Patterns, which never read their pattern, and operators that take no value, which never compare with a read.
+_NO_READ = frozenset(("matches", "notMatches", "exists", "notExists", "isNull", "notNull", "empty", "notEmpty"))
+
+
+def _no_pattern(pattern: str, flags: str) -> re.Pattern[str]:
+    raise ValueError("a pattern is never read")
+
+
+def reads_are_matched(value: Any, other: Any, operator: Any) -> bool:
+    """Compares two reads, the left side and what valueFrom reads. A missing side
+    follows one safe rule: no operator matches a missing left side, and with only
+    the other side missing, each negative operator matches as the complement of its
+    positive one. Patterns are never read, and operators that take no value never
+    compare with a read."""
+    if value is MISSING or not isinstance(operator, str) or operator in _NO_READ:
+        return False
+    if other is MISSING:
+        return operator in _NEGATIVES
+    return _value_is_matched(value, operator, other, "", _no_pattern)
 
 
 def value_is_matched(

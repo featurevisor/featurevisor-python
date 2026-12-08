@@ -12,7 +12,10 @@ from .evaluate import evaluate_with_modules
 from .events import get_changed_context_keys, get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
-from .conditions import MISSING, value_is_matched, value_or_nothing_is_matched, _strict_equal
+from .conditions import (
+    MISSING, get_value_from_context, reads_are_matched, reads_attribute, value_is_matched,
+    value_or_nothing_is_matched, _strict_equal,
+)
 from .evaluation_data_provider import DATAFILE_KEYS
 from .events import get_changed_sections
 from .normalize import normalize_datafile, InvalidConditions, ConditionsParseFailure
@@ -28,6 +31,37 @@ empty_datafile: DatafileContent = {"schemaVersion": "2", "revision": "unknown", 
 # time. Past it, new text is checked on each call. Reports are kept apart, so no
 # construct is reported twice, and nothing is cleared until the datafile changes.
 _PACKAGE_CHECKS_LIMIT = 4096
+
+
+def _value_at_path(value: Any, path: Any) -> Any:
+    """A compiled path into a variable's value, MISSING where it reads nothing."""
+    if not isinstance(path, list):
+        raise RequirementInputError("Variable requirement path must be compiled")
+    for part in path:
+        if isinstance(part, str) and part in {"__proto__", "prototype", "constructor"}:
+            raise RequirementInputError("Unsafe variable requirement path")
+        index = _array_index(part)
+        if isinstance(part, (int, float)) and not isinstance(part, bool) and index is None:
+            raise RequirementInputError("Invalid variable requirement path")
+        if index is not None:
+            value = value[index] if isinstance(value, list) and index < len(value) else MISSING
+        elif isinstance(part, str):
+            if isinstance(value, dict):
+                value = value[part] if part in value else MISSING
+            elif isinstance(value, list) and part == "length":
+                value = len(value)
+            elif (
+                isinstance(value, list)
+                and part.isdigit()
+                and str(int(part)) == part
+                and int(part) < len(value)
+            ):
+                value = value[int(part)]
+            else:
+                value = MISSING
+        else:
+            raise RequirementInputError("Invalid variable requirement path")
+    return value
 
 
 def _reader_names(readers: dict[str, Any]) -> str:
@@ -387,7 +421,16 @@ class Featurevisor:
             finally:
                 session.segments.remove(conditions)
         if isinstance(conditions, dict):
+            # Attributes first: after the unknown check nothing else sits beside one.
+            if "attribute" in conditions:
+                # Two attributes compared need only the context. Anything else on the
+                # other side is read through the dependency session.
+                if "valueFrom" in conditions and not reads_attribute(conditions["valueFrom"]):
+                    return self._comparison_is_matched(conditions, dependencies)
+                return dependencies["datafile"].all_conditions_are_matched(conditions, dependencies["context"])
             if "variable" in conditions:
+                if "valueFrom" in conditions:
+                    return self._comparison_is_matched(conditions, dependencies)
                 return self._variable_condition_is_matched(conditions, dependencies)
             if "feature" in conditions:
                 flag = self._evaluate_dependency(conditions, dependencies, "flag")
@@ -398,8 +441,6 @@ class Featurevisor:
                     actual = variation.get("variationValue", (variation.get("variation") or {}).get("value"))
                     return _strict_equal(actual, conditions["variation"])
                 return True
-            if "attribute" in conditions:
-                return dependencies["datafile"].all_conditions_are_matched(conditions, dependencies["context"])
             for operator in ("and", "or", "not"):
                 if isinstance(conditions.get(operator), list):
                     items = conditions[operator]
@@ -449,12 +490,15 @@ class Featurevisor:
         return result
 
     def _evaluate_required_variable(self, required: dict[str, Any], dependencies: dict[str, Any], purpose="condition"):
+        """A variable a comparison or a composition reads, MISSING when it has no value,
+        such as a disabled feature's without a disabledValue. The dependency memo keeps
+        that answer too, so a second read evaluates nothing."""
         evaluation = self._evaluate_dependency(required, dependencies, "variable", purpose)
         if isinstance(evaluation.get("error"), RequirementInputError):
             raise evaluation["error"]
         if isinstance(evaluation, DependencySnapshot) and hasattr(evaluation, "getter_value"):
             return evaluation.getter_value
-        value = evaluation.get("variableValue")
+        value = evaluation.get("variableValue", MISSING)
         variable_type = (evaluation.get("variableSchema") or {}).get("type") or (evaluation.get("variable") or {}).get("type")
         if variable_type == "json" and isinstance(value, str) and "compose" not in (evaluation.get("variable") or {}):
             try:
@@ -472,38 +516,49 @@ class Featurevisor:
         return value
 
     def _variable_condition_is_matched(self, required, dependencies: dict[str, Any]) -> bool:
+        """A variable compared with a literal value."""
         value = self._evaluate_required_variable(required, dependencies)
         if "path" in required:
-            if not isinstance(required["path"], list):
-                raise RequirementInputError("Variable requirement path must be compiled")
-            for part in required["path"]:
-                if isinstance(part, str) and part in {"__proto__", "prototype", "constructor"}:
-                    raise RequirementInputError("Unsafe variable requirement path")
-                index = _array_index(part)
-                if isinstance(part, (int, float)) and not isinstance(part, bool) and index is None:
-                    raise RequirementInputError("Invalid variable requirement path")
-                if index is not None:
-                    value = value[index] if isinstance(value, list) and index < len(value) else MISSING
-                elif isinstance(part, str):
-                    if isinstance(value, dict):
-                        value = value[part] if part in value else MISSING
-                    elif isinstance(value, list) and part == "length":
-                        value = len(value)
-                    elif (
-                        isinstance(value, list)
-                        and part.isdigit()
-                        and str(int(part)) == part
-                        and int(part) < len(value)
-                    ):
-                        value = value[int(part)]
-                    else:
-                        value = MISSING
-                else:
-                    raise RequirementInputError("Invalid variable requirement path")
+            value = _value_at_path(value, required["path"])
+        # A variable with no value has always compared as null with a literal, read whole,
+        # with no path or an empty one.
+        if value is MISSING and not required.get("path"):
+            value = None
         try:
             return value_is_matched(value, required, self.datafile.get_regex)
         except Exception as exc:
             raise RequirementInputError(str(exc)) from exc
+
+    def _comparison_is_matched(self, leaf, dependencies: dict[str, Any]) -> bool:
+        """An attribute, a variable or a feature's variable compared with what its
+        valueFrom reads, with the safe rule for a missing side. Nothing on the other
+        side is read when the left side is missing, since nothing can match."""
+        value = self._read(leaf, dependencies)
+        if value is MISSING:
+            return False
+        other = self._read(leaf["valueFrom"], dependencies)
+        try:
+            return reads_are_matched(value, other, leaf.get("operator"))
+        except Exception as exc:
+            raise RequirementInputError(str(exc)) from exc
+
+    def _read(self, source, dependencies: dict[str, Any]) -> Any:
+        """What one side of a comparison reads: an attribute from the context, a key a
+        package's reader answers, or a global or feature's variable through the
+        dependency session, with its compiled path. A variable with no value reads as
+        MISSING, as does a path that finds nothing."""
+        attribute = source.get("attribute")
+        if isinstance(attribute, str):
+            return get_value_from_context(dependencies["context"], attribute)
+        readers = dependencies.get("readers")
+        if readers:
+            for name in readers:
+                if name in source:
+                    return readers[name](source[name])
+        if not isinstance(source.get("variable"), str):
+            return MISSING
+        value = self._evaluate_required_variable(source, dependencies)
+        return _value_at_path(value, source["path"]) if "path" in source else value
 
     def _evaluate_global_variable(self, variable_key: str, context: dict[str, Any], options: dict[str, Any]):
         session: EvaluationSession = options.get("__featurevisor_session") or EvaluationSession()
@@ -696,7 +751,9 @@ class Featurevisor:
 
     def _compose_variable(self, compose, dependencies):
         if isinstance(compose, str) and compose:
-            return self._evaluate_required_variable({"variable": compose}, dependencies, "composition")
+            value = self._evaluate_required_variable({"variable": compose}, dependencies, "composition")
+            # Compositions hold null for a variable with no value.
+            return None if value is MISSING else value
         if not isinstance(compose, list) or not compose:
             raise RequirementInputError("Invalid composition")
         value = {}
@@ -706,6 +763,8 @@ class Featurevisor:
                 raise RequirementInputError("Invalid composition property")
             if "variable" in reference:
                 member = self._evaluate_required_variable(reference, dependencies, "composition")
+                if member is MISSING:
+                    member = None
             elif "feature" in reference:
                 type_ = "variation" if reference.get("variation") is True else "flag"
                 result = self._evaluate_dependency(reference, dependencies, type_, "composition")
@@ -935,7 +994,9 @@ class Featurevisor:
                     other = name
                     break
         if other is None:
-            return False
+            # An attribute, a variable or a feature's variable is read as any comparison
+            # reads them, with the safe rule for a missing side.
+            return reads_are_matched(actual, MISSING if actual is MISSING else self._read(source, dependencies), operator)
         # Two of a package's reads keep the answers they have had since 4.14. A pattern
         # read from a value is one nobody reviewed, so it never runs.
         if operator.endswith("atches"):

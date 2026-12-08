@@ -58,9 +58,13 @@ class ModuleConditionsTests(unittest.TestCase):
         # "value" is always a value, even an object naming a reader.
         value["confirm"] = "a"
         self.assertFalse(match({"input": "confirm", "operator": "equals", "value": {"input": "password"}}, {}, readers))
-        # A pattern read from a value never runs, nor a source no reader answers.
+        # A pattern read from a value never runs.
         self.assertFalse(match({"input": "confirm", "operator": "matches", "valueFrom": {"input": "password"}}, {}, readers))
+        # An attribute on the other side is read from the context, as any comparison reads it.
         self.assertFalse(match({"input": "confirm", "operator": "equals", "valueFrom": {"attribute": "country"}}, {}, readers))
+        self.assertTrue(match({"input": "confirm", "operator": "equals", "valueFrom": {"attribute": "country"}}, {"country": "a"}, readers))
+        # A source neither the SDK nor a reader knows does not match.
+        self.assertFalse(match({"not": [{"input": "confirm", "operator": "equals", "valueFrom": {"session": "id"}}]}, {}, readers))
         # Without a reader for its kind, a leaf does not match.
         self.assertFalse(match({"input": "accountType", "operator": "equals", "value": "business"}, {}))
         # Absent differs from null.
