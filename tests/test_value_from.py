@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from featurevisor import create_featurevisor
-from featurevisor.conditions import MISSING, condition_is_matched, reads_are_matched
+from featurevisor.conditions import MISSING, condition_is_matched, _reads_are_matched
 
 
 def rule(conditions, key="subject"):
@@ -131,9 +131,9 @@ class ValueFromTests(unittest.TestCase):
         self.assertTrue(condition_is_matched(leaf, {"a": 1, "b": {"c": 1}}, lambda *_: None))
         self.assertFalse(condition_is_matched(leaf, {"b": {"c": 1}}, lambda *_: None))
         self.assertFalse(condition_is_matched({**leaf, "valueFrom": {"variable": "v"}}, {"a": 1}, lambda *_: None))
-        self.assertTrue(reads_are_matched(1, MISSING, "notEquals"))
-        self.assertFalse(reads_are_matched(MISSING, 1, "notEquals"))
-        self.assertFalse(reads_are_matched(1, 1, 5))
+        self.assertTrue(_reads_are_matched(1, MISSING, "notEquals"))
+        self.assertFalse(_reads_are_matched(MISSING, 1, "notEquals"))
+        self.assertFalse(_reads_are_matched(1, 1, 5))
 
 
 class PackageValueFromTests(unittest.TestCase):

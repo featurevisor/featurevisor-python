@@ -83,7 +83,7 @@ class _PreparedCondition:
 _ELSEWHERE = object()
 
 
-def reads_attribute(source: Any) -> bool:
+def _reads_attribute(source: Any) -> bool:
     """Whether a valueFrom reads an attribute, which needs only the context."""
     return isinstance(source, dict) and isinstance(source.get("attribute"), str)
 
@@ -113,7 +113,7 @@ def prepare_conditions(conditions: Any) -> Any:
         if "valueFrom" not in conditions:
             return prepared
         source = conditions["valueFrom"]
-        if not reads_attribute(source):
+        if not _reads_attribute(source):
             return replace(prepared, other=_ELSEWHERE)
         other = source["attribute"]
         return replace(prepared, other=(other, tuple(other.split(".")) if "." in other else None))
@@ -199,9 +199,9 @@ def condition_is_matched(condition: dict[str, Any], context: Context, get_regex:
         return value_is_matched(value, condition, get_regex)
     # Two attributes compared. Only an attribute is read from the context alone.
     source = condition["valueFrom"]
-    if not reads_attribute(source):
+    if not _reads_attribute(source):
         return False
-    return reads_are_matched(value, get_value_from_context(context, source["attribute"]), condition.get("operator"))
+    return _reads_are_matched(value, get_value_from_context(context, source["attribute"]), condition.get("operator"))
 
 
 def _read_context(context: Context, attribute: str, path: tuple[str, ...] | None) -> Any:
@@ -250,7 +250,7 @@ def prepared_condition_is_matched(
     # Two attributes compared. Anything else on the other side is read by the instance.
     if other is _ELSEWHERE:
         return False
-    return reads_are_matched(context_value, _read_context(context, other[0], other[1]), condition.operator)
+    return _reads_are_matched(context_value, _read_context(context, other[0], other[1]), condition.operator)
 
 
 # Operators that match when only the other side of a comparison is missing.
@@ -263,7 +263,7 @@ def _no_pattern(pattern: str, flags: str) -> re.Pattern[str]:
     raise ValueError("a pattern is never read")
 
 
-def reads_are_matched(value: Any, other: Any, operator: Any) -> bool:
+def _reads_are_matched(value: Any, other: Any, operator: Any) -> bool:
     """Compares two reads, the left side and what valueFrom reads. A missing side
     follows one safe rule: no operator matches a missing left side, and with only
     the other side missing, each negative operator matches as the complement of its
@@ -290,7 +290,7 @@ def value_is_matched(
     )
 
 
-def value_or_nothing_is_matched(
+def _value_or_nothing_is_matched(
     actual: Any,
     operator: Any,
     value: Any,

@@ -13,8 +13,8 @@ from .events import get_changed_context_keys, get_params_for_datafile_set_event,
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
 from .conditions import (
-    MISSING, get_value_from_context, reads_are_matched, reads_attribute, value_is_matched,
-    value_or_nothing_is_matched, _strict_equal,
+    MISSING, get_value_from_context, _reads_are_matched, _reads_attribute, value_is_matched,
+    _value_or_nothing_is_matched, _strict_equal,
 )
 from .evaluation_data_provider import DATAFILE_KEYS
 from .events import get_changed_sections
@@ -22,7 +22,7 @@ from .normalize import normalize_datafile, InvalidConditions, ConditionsParseFai
 from .diagnostics import DEFAULT_LOG_LEVEL, LOG_LEVELS, _EvaluationDiagnostics, should_report, write_diagnostic_to_console
 from .mutations import _array_index, apply_variable_operations
 from .modules import FeaturevisorModule, ModulesManager, PackageEvaluationScope
-from .supported import find_unsupported_condition, unsupported_diagnostic
+from ._supported import find_unsupported_condition, unsupported_diagnostic
 from .types import DatafileContent, LogLevel
 
 empty_datafile: DatafileContent = {"schemaVersion": "2", "revision": "unknown", "segments": {}, "features": {}, "variables": {}}
@@ -427,7 +427,7 @@ class Featurevisor:
             if "attribute" in conditions:
                 # Two attributes compared need only the context. Anything else on the
                 # other side is read through the dependency session.
-                if "valueFrom" in conditions and not reads_attribute(conditions["valueFrom"]):
+                if "valueFrom" in conditions and not _reads_attribute(conditions["valueFrom"]):
                     return self._comparison_is_matched(conditions, dependencies)
                 # A package's comparisons are prepared in a bounded cache of their own.
                 if "readers" in dependencies:
@@ -543,7 +543,7 @@ class Featurevisor:
             return False
         other = self._read(leaf["valueFrom"], dependencies)
         try:
-            return reads_are_matched(value, other, leaf.get("operator"))
+            return _reads_are_matched(value, other, leaf.get("operator"))
         except Exception as exc:
             raise RequirementInputError(str(exc)) from exc
 
@@ -982,7 +982,7 @@ class Featurevisor:
         actual = readers[kind](leaf[kind])
         # "value" is always a value. Without one, JavaScript compares with undefined, which only an absent read equals.
         if "valueFrom" not in leaf:
-            return value_or_nothing_is_matched(actual, operator, leaf.get("value", MISSING), leaf.get("regexFlags", ""), get_regex)
+            return _value_or_nothing_is_matched(actual, operator, leaf.get("value", MISSING), leaf.get("regexFlags", ""), get_regex)
         # "valueFrom" reads the other side, such as another input.
         source = leaf["valueFrom"]
         other = None
@@ -994,12 +994,12 @@ class Featurevisor:
         if other is None:
             # An attribute, a variable or a feature's variable is read as any comparison
             # reads them, with the safe rule for a missing side.
-            return reads_are_matched(actual, MISSING if actual is MISSING else self._read(source, dependencies), operator)
+            return _reads_are_matched(actual, MISSING if actual is MISSING else self._read(source, dependencies), operator)
         # Two of a package's reads keep the answers they have had since 4.14. A pattern
         # read from a value is one nobody reviewed, so it never runs.
         if operator.endswith("atches"):
             return False
-        return value_or_nothing_is_matched(actual, operator, readers[other](source[other]), "", get_regex)
+        return _value_or_nothing_is_matched(actual, operator, readers[other](source[other]), "", get_regex)
 
     def clear_module_diagnostic_subscriptions(self, module: FeaturevisorModule) -> None:
         self.module_diagnostic_subscriptions = [

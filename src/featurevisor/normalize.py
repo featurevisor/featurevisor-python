@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from ._json import strict_json_loads
-from .supported import find_unsupported_condition, unsupported_diagnostic
+from ._supported import find_unsupported_condition, unsupported_diagnostic
 
 
 class InvalidConditions(dict):

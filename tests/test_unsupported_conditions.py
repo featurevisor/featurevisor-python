@@ -5,7 +5,7 @@ import unittest
 
 from featurevisor import create_featurevisor
 from featurevisor.conditions import MISSING
-from featurevisor.supported import find_unsupported_condition
+from featurevisor._supported import find_unsupported_condition
 
 UNKNOWN_OPERATOR = {"attribute": "country", "operator": "equalsIgnoringCase", "value": "NL"}
 DUTCH = {"attribute": "country", "operator": "equals", "value": "nl"}
