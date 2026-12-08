@@ -285,6 +285,35 @@ class PackageConditionsTests(unittest.TestCase):
         self.assertTrue(match({"input": "missing", "operator": "equals"}, {}, readers))
         self.assertFalse(match({"input": "nothing", "operator": "equals"}, {}, readers))
 
+    def test_one_scope_matched_from_threads_with_different_readers(self) -> None:
+        import threading
+        import time
+
+        _, api, _ = self.setup_api()
+        # Each leaf reads through the call's own readers, which sleep so other threads run between them.
+        conditions = [
+            {"input": "first", "operator": "equals", "valueFrom": {"input": "expected"}},
+            {"attribute": "country", "operator": "notEquals", "valueFrom": {"input": "second"}},
+            {"input": "second", "operator": "equals", "valueFrom": {"input": "expected"}},
+        ]
+        wrong: list[int] = []
+
+        def callback(scope):
+            def run(index: int) -> None:
+                readers = {"input": lambda path, index=index: time.sleep(0.0001) or index}
+                for _ in range(25):
+                    if not scope.match_conditions(conditions, readers):
+                        wrong.append(index)
+
+            threads = [threading.Thread(target=run, args=(index,)) for index in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        api["evaluate"]({"type": "schema", "key": "s"}, callback)
+        self.assertEqual(wrong, [])
+
     def test_readers_stay_with_the_package(self) -> None:
         seen = []
         datafile = {"schemaVersion": "4", "revision": "1", "segments": {}, "features": {

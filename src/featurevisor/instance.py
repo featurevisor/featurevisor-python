@@ -938,13 +938,11 @@ class Featurevisor:
                 text = conditions
         if isinstance(parsed, (dict, list)) and self._package_conditions_unsupported(parsed, text, readers, type_, key, dependencies):
             return False
-        previous = dependencies.get("readers")
-        dependencies["readers"] = readers
-        try:
-            # A segment failing closed anywhere in the block fails the whole block, even under not.
-            return self._conditions_are_matched(parsed, dependencies)
-        finally:
-            dependencies["readers"] = previous
+        # A copy for this call's readers, as a package evaluation's scope may be matched
+        # from several threads with different readers. The session is shared by reference,
+        # so the dependency memo stays one. A segment failing closed anywhere in the block
+        # fails the whole block, even under not.
+        return self._conditions_are_matched(parsed, {**dependencies, "readers": readers})
 
     def _package_conditions_unsupported(self, conditions, text, readers, type_, key, dependencies) -> bool:
         """Whether a package's conditions hold a construct neither this SDK nor the
