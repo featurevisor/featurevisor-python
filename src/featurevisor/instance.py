@@ -27,9 +27,10 @@ from .types import DatafileContent, LogLevel
 
 empty_datafile: DatafileContent = {"schemaVersion": "2", "revision": "unknown", "segments": {}, "features": {}, "variables": {}}
 
-# Bounds the package checks kept for conditions text a package makes up at run
-# time. Past it, new text is checked on each call. Reports are kept apart, so no
-# construct is reported twice, and nothing is cleared until the datafile changes.
+# Bounds the package checks kept for conditions a package makes up at run time.
+# Past it, new conditions are checked on each call. Reports are kept apart, so no
+# construct is reported twice, and nothing is cleared until the datafile changes,
+# which also lets go of the objects the checks keep.
 _PACKAGE_CHECKS_LIMIT = 4096
 
 
@@ -87,10 +88,11 @@ class Featurevisor:
         # A package's conditions as Core writes them, JSON text, parsed once per
         # text for the current datafile.
         self._package_conditions: dict[str, Any] = {}
-        # Whether that text holds a construct this SDK does not know, by text and the
-        # names of the readers it was checked with: the construct, or "" when it knows
-        # them all. Conditions given as objects are checked on each call.
-        self._package_checks: dict[tuple[str, str], str] = {}
+        # Whether a package's conditions hold a construct this SDK does not know, by the
+        # names of the readers they were checked with and their text, or for conditions
+        # given as objects their id: the conditions, kept so an id cannot be reused while
+        # its check is, and the construct, or "" when it knows them all.
+        self._package_checks: dict[tuple[Any, str], tuple[Any, str]] = {}
         # The constructs reported for each entry and set of readers, so each is reported once per datafile.
         self._package_reports: set[tuple[Any, ...]] = set()
         self._package_reports_lock = Lock()
@@ -947,24 +949,19 @@ class Featurevisor:
     def _package_conditions_unsupported(self, conditions, text, readers, type_, key, dependencies) -> bool:
         """Whether a package's conditions hold a construct neither this SDK nor the
         package's readers know, reported once for each entry, set of readers and
-        construct. Text is checked once per set of readers, a check costing one lookup
-        after that. Conditions given as objects are checked on each call."""
-        if text is not None:
-            names = _reader_names(readers)
-            check = (text, names)
-            found = self._package_checks.get(check)
-            if found is None:
-                found = find_unsupported_condition(conditions, readers) or ""
-                if len(self._package_checks) < _PACKAGE_CHECKS_LIMIT:
-                    self._package_checks[check] = found
-            if not found:
-                return False
+        construct. Conditions are checked once per text, or object, and set of readers,
+        a check costing one lookup after that."""
+        names = _reader_names(readers)
+        check = (text if text is not None else id(conditions), names)
+        kept = self._package_checks.get(check)
+        if kept is not None:
+            found = kept[1]
         else:
             found = find_unsupported_condition(conditions, readers) or ""
-            if not found:
-                return False
-            # Named only now, so conditions that hold nothing unknown pay nothing for it.
-            names = _reader_names(readers)
+            if len(self._package_checks) < _PACKAGE_CHECKS_LIMIT:
+                self._package_checks[check] = (conditions, found)
+        if not found:
+            return False
         report = (type_, key, names, found)
         with self._package_reports_lock:
             if report in self._package_reports:

@@ -225,21 +225,34 @@ class PackageConditionsTests(unittest.TestCase):
         self.assertTrue(api["match_conditions"](leaf, {}, {**options, "readers": {"other": read, "input": read}}))
         self.assertEqual(codes(diagnostics), ["condition_unsupported"])
 
-    def test_objects_are_checked_on_each_call_and_reported_once(self) -> None:
+    def test_text_and_objects_are_checked_once_and_reported_once(self) -> None:
         import featurevisor.instance as instance_module
 
-        _, api, diagnostics = self.setup_api()
+        f, api, diagnostics = self.setup_api()
         calls = []
         original = instance_module.find_unsupported_condition
         instance_module.find_unsupported_condition = lambda *args: calls.append(args) or original(*args)
         try:
             text = json.dumps([DUTCH])
+            known = [DUTCH]
+            unknown = [UNKNOWN_OPERATOR]
             for _ in range(3):
                 self.assertTrue(api["match_conditions"](text, {}))
-                self.assertTrue(api["match_conditions"]([DUTCH], {}))
-                self.assertFalse(api["match_conditions"]([UNKNOWN_OPERATOR], {}))
-            # Text once, objects on each call.
-            self.assertEqual(len(calls), 7)
+                self.assertTrue(api["match_conditions"](known, {}))
+                self.assertFalse(api["match_conditions"](unknown, {}))
+            self.assertEqual(len(calls), 3)
+            # An object made for each call is a new object, checked again.
+            for _ in range(2):
+                self.assertTrue(api["match_conditions"]([{**DUTCH}], {}))
+            self.assertEqual(len(calls), 5)
+            # Each check keeps its object, so no later object can take its id.
+            self.assertTrue(all(kept[0] is not None for kept in f._package_checks.values()))
+            self.assertIn(known, [kept[0] for kept in f._package_checks.values()])
+            # A new datafile lets go of them, and checks again.
+            f.set_datafile({**f.datafile.get_datafile(), "revision": "2"})
+            self.assertEqual(f._package_checks, {})
+            self.assertTrue(api["match_conditions"](known, {}))
+            self.assertEqual(len(calls), 6)
         finally:
             instance_module.find_unsupported_condition = original
         self.assertEqual(codes(diagnostics), ["condition_unsupported"])
