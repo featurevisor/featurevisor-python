@@ -117,6 +117,19 @@ class IncrementalDependencyTests(unittest.TestCase):
         self.assertEqual(extract_entity_dependencies({"compose": "alias"}), (("variable", "alias"),))
         self.assertEqual(extract_entity_dependencies({"traffic": None, "variableOverrides": None}), ())
 
+    def test_dependency_extraction_follows_what_value_from_reads(self):
+        definition = {"traffic": [
+            {"conditions": '[{"attribute":"total","operator":"lessThan","valueFrom":{"variable":"threshold"}}]'},
+            {"conditions": [{"attribute": "total", "operator": "lessThan",
+                             "valueFrom": {"feature": "shipping", "variable": "minimum"}}]},
+            {"conditions": [{"variable": "limit", "operator": "lessThan", "valueFrom": {"variable": "other"}}]},
+            # Two attributes read nothing from the datafile.
+            {"conditions": [{"attribute": "a", "operator": "equals", "valueFrom": {"attribute": "b"}}]},
+        ]}
+        self.assertEqual(extract_entity_dependencies(definition), (
+            ("variable", "threshold"), ("feature", "shipping"), ("variable", "limit"), ("variable", "other"),
+        ))
+
     def test_full_merge_and_replace_refresh_same_hash_edges(self):
         for replace in (False, True):
             with self.subTest(replace=replace):
