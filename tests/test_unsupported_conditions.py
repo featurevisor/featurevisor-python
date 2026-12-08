@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import unittest
 
 from featurevisor import create_featurevisor
@@ -404,6 +405,36 @@ class PackageConditionsTests(unittest.TestCase):
             for name, value in kept.items():
                 setattr(instance_module, name, value)
             instance_module.find_unsupported_condition = original
+
+    def test_threads_finding_one_construct_at_once_report_it_once(self) -> None:
+        import threading
+
+        _, api, diagnostics = self.setup_api()
+        text = json.dumps([UNKNOWN_OPERATOR])
+        objects = [[dict(UNKNOWN_OPERATOR)] for _ in range(8)]
+        start = threading.Barrier(8)
+        answers: list[bool] = []
+
+        def run(index: int) -> None:
+            start.wait()
+            for _ in range(50):
+                # Separate package evaluations, each from its own thread, as text and as objects.
+                answers.append(api["match_conditions"](text, {}, {"type": "schema", "key": "signUp"}))
+                answers.append(api["match_conditions"](objects[index], {}, {"type": "schema", "key": "signUp"}))
+
+        threads = [threading.Thread(target=run, args=(index,)) for index in range(8)]
+        interval = sys.getswitchinterval()
+        # Threads switch as often as they can, so a check and a claim made apart would split.
+        sys.setswitchinterval(1e-6)
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            sys.setswitchinterval(interval)
+        self.assertEqual(set(answers), {False})
+        self.assertEqual(codes(diagnostics), ["condition_unsupported"])
 
     def test_a_segment_failing_closed_fails_the_whole_block(self) -> None:
         _, api, _ = self.setup_api({"schemaVersion": "4", "revision": "1", "segments": {

@@ -96,9 +96,9 @@ class Featurevisor:
         # its check is, and the construct, or "" when it knows them all.
         self._package_checks: dict[tuple[Any, str], tuple[Any, str]] = {}
         # The constructs reported for each entry and set of readers, so each is reported
-        # once per datafile, or once per cycle past the bound.
-        self._package_reports: set[tuple[Any, ...]] = set()
-        self._package_reports_lock = Lock()
+        # once per datafile, or once per cycle past the bound. Each is claimed with one
+        # setdefault, which no other thread can split, so building an instance builds no lock.
+        self._package_reports: dict[tuple[Any, ...], object] = {}
         self._datafile_lock = Lock()
         self.module_diagnostic_subscriptions: list[dict[str, Any]] = []
         self.evaluation_diagnostics = _EvaluationDiagnostics(
@@ -971,12 +971,16 @@ class Featurevisor:
         if not found:
             return False
         report = (type_, key, names, found)
-        with self._package_reports_lock:
-            if report in self._package_reports:
-                return True
-            if len(self._package_reports) >= _PACKAGE_REPORTS_LIMIT:
-                self._package_reports.clear()
-            self._package_reports.add(report)
+        reports = self._package_reports
+        if report in reports:
+            return True
+        if len(reports) >= _PACKAGE_REPORTS_LIMIT:
+            reports.clear()
+        # Of two threads finding the same construct at once, only the one whose claim
+        # is kept reports it.
+        claim = object()
+        if reports.setdefault(report, claim) is not claim:
+            return True
         self.report_diagnostic(unsupported_diagnostic(type_, key, found, dependencies["datafile"].featurevisor_version))
         return True
 
