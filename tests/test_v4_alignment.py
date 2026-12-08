@@ -366,3 +366,26 @@ class V4AlignmentTests(unittest.TestCase):
         assert_segment_references("flag", d, segments)
         with self.assertRaisesRegex(ValueError, 'variable "missing"'):
             assert_segment_references("copy", d, segments)
+
+    def test_segment_preflight_follows_what_value_from_reads(self):
+        d = datafile(features={"shipping": feature(variablesSchema={"minimum": {"type": "integer", "defaultValue": 2500}})},
+                     variables={"threshold": {"type": "integer", "defaultValue": 4000}})
+        segments = {
+            "abroad": {"conditions": {"attribute": "shipping", "operator": "notEquals", "valueFrom": {"attribute": "billing"}}},
+            "global": {"conditions": [{"attribute": "total", "operator": "lessThan", "valueFrom": {"variable": "threshold"}}]},
+            "feature": {"conditions": [{"attribute": "total", "operator": "lessThan",
+                                        "valueFrom": {"feature": "shipping", "variable": "minimum"}}]},
+            "missing": {"conditions": [{"attribute": "total", "operator": "lessThan", "valueFrom": {"variable": "absent"}}]},
+            "unknown": {"conditions": [{"attribute": "total", "operator": "lessThan",
+                                        "valueFrom": {"feature": "shipping", "variable": "absent"}}]},
+        }
+        for key in ("abroad", "global", "feature"):
+            assert_segment_references(key, d, segments)
+        # Two attributes need nothing from the datafile, a variable on the other side does.
+        assert_segment_references("abroad", datafile(), segments)
+        with self.assertRaisesRegex(ValueError, 'variable "threshold" is absent'):
+            assert_segment_references("global", datafile(), segments)
+        with self.assertRaisesRegex(ValueError, 'variable "absent" is absent'):
+            assert_segment_references("missing", d, segments)
+        with self.assertRaisesRegex(ValueError, 'variable "absent" is absent from feature "shipping"'):
+            assert_segment_references("unknown", d, segments)

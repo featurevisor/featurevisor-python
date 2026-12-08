@@ -38,15 +38,25 @@ def assert_segment_references(key, datafile, segments):
             for child in value:
                 expression(child)
         elif isinstance(value, dict):
-            if "variable" in value:
-                pending.append(("feature" if value.get("feature") is not None else "variable",
-                                value.get("feature", value["variable"]), value["variable"] if value.get("feature") is not None else None))
-            elif "feature" in value:
-                pending.append(("feature", value["feature"], None))
-            else:
+            if not read(value):
                 for group in ("and", "or", "not"):
                     if group in value:
                         expression(value[group])
+            # A comparison's other side can read a variable or a feature's variable too.
+            source = value.get("valueFrom")
+            if isinstance(source, dict):
+                read(source)
+
+    def read(side) -> bool:
+        """Adds the variable or the feature one side of a comparison reads, and says whether it read one."""
+        if "variable" in side:
+            pending.append(("feature" if side.get("feature") is not None else "variable",
+                            side.get("feature", side["variable"]), side["variable"] if side.get("feature") is not None else None))
+            return True
+        if "feature" in side:
+            pending.append(("feature", side["feature"], None))
+            return True
+        return False
 
     def selectors(entry):
         if isinstance(entry, dict):
