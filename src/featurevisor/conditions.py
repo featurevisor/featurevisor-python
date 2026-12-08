@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from .compare_versions import compare_versions
@@ -102,21 +102,23 @@ def prepare_conditions(conditions: Any) -> Any:
         return conditions
     if "attribute" in conditions:
         attribute = conditions.get("attribute")
-        prepared = _PreparedCondition(
+        other: Any = None
+        if "valueFrom" in conditions:
+            source = conditions["valueFrom"]
+            if _reads_attribute(source):
+                read = source["attribute"]
+                other = (read, tuple(read.split(".")) if "." in read else None)
+            else:
+                other = _ELSEWHERE
+        return _PreparedCondition(
             conditions,
             attribute if isinstance(attribute, str) else None,
             tuple(attribute.split(".")) if isinstance(attribute, str) and "." in attribute else None,
             conditions.get("operator"),
             conditions.get("value"),
             conditions.get("regexFlags", ""),
+            other,
         )
-        if "valueFrom" not in conditions:
-            return prepared
-        source = conditions["valueFrom"]
-        if not _reads_attribute(source):
-            return replace(prepared, other=_ELSEWHERE)
-        other = source["attribute"]
-        return replace(prepared, other=(other, tuple(other.split(".")) if "." in other else None))
     for operator in ("and", "or", "not"):
         items = conditions.get(operator)
         if isinstance(items, list):
@@ -260,6 +262,7 @@ _NO_READ = frozenset(("matches", "notMatches", "exists", "notExists", "isNull", 
 
 
 def _no_pattern(pattern: str, flags: str) -> re.Pattern[str]:
+    """What _value_is_matched takes to compile a pattern, for two reads, which never read one."""
     raise ValueError("a pattern is never read")
 
 

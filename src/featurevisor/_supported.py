@@ -46,33 +46,31 @@ _GROUPS = ("and", "or", "not")
 _SOURCE_KINDS = ("feature", "attribute", "variable")
 
 
-def _first_key(record: dict[Any, Any], names: tuple[str, ...], readers: Mapping[str, Any] | None) -> Any:
+def _first_key(record: dict[str, Any], names: tuple[str, ...], readers: Mapping[str, Any] | None) -> str | None:
     """The first of names a record has, or else its first key, in sorted order, naming one of a package's readers."""
     for name in names:
         if name in record:
             return name
-    found: Any = None
+    found: str | None = None
     if readers:
         # A package has few readers, so walking them is cheaper than walking the record.
         for name in readers:
-            if name in record and (found is None or str(name) < str(found)):
+            if name in record and (found is None or name < found):
                 found = name
     return found
 
 
-def _unknown_key(record: dict[Any, Any], known: frozenset[str], own: Any = None) -> str | None:
+def _unknown_key(record: dict[str, Any], known: frozenset[str], own: str | None = None) -> str | None:
     """The first key of a record, in sorted order, that known does not list, besides own."""
     found: str | None = None
     for key in record:
-        if key != own and key not in known:
-            text = str(key)
-            if found is None or text < found:
-                found = text
+        if key != own and key not in known and (found is None or key < found):
+            found = key
     return found
 
 
-def _record_keys(record: dict[Any, Any]) -> str:
-    return ",".join(sorted(str(key) for key in record))
+def _record_keys(record: dict[str, Any]) -> str:
+    return ",".join(sorted(record))
 
 
 def find_unsupported_condition(conditions: Any, readers: Mapping[str, Any] | None = None) -> str | None:
@@ -98,7 +96,7 @@ def find_unsupported_condition(conditions: Any, readers: Mapping[str, Any] | Non
         return None
     # Comparisons first, as they are most of what conditions hold. Something beside
     # a group is unknown whichever is found first, only its description differs.
-    own: Any = None
+    own: str | None = None
     if "attribute" in conditions:
         known = _ATTRIBUTE_KEYS
     elif "variable" in conditions:
@@ -128,11 +126,12 @@ def find_unsupported_condition(conditions: Any, readers: Mapping[str, Any] | Non
     source = conditions["valueFrom"]
     read = source if isinstance(source, dict) else {}
     source_kind = _first_key(read, _SOURCE_KINDS, readers)
-    source_keys = _SOURCES.get(source_kind) if isinstance(source_kind, str) else None
+    if source_kind is None:
+        return f"valueFrom {_record_keys(read)}"
+    source_keys = _SOURCES.get(source_kind)
     # A source names what it reads in text, and a feature's source always names its variable.
     fits = (
-        source_kind is not None
-        and isinstance(read[source_kind], str)
+        isinstance(read[source_kind], str)
         and (_unknown_key(read, source_keys) if source_keys is not None else _unknown_key(read, _NONE, source_kind)) is None
         and (source_kind != "feature" or isinstance(read.get("variable"), str))
     )
