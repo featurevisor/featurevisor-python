@@ -16,44 +16,72 @@ class ConditionsValueFromConformanceTests(unittest.TestCase):
     through valueFrom, and conditions this SDK does not know failing closed."""
 
     def test_fixture_version(self) -> None:
-        self.assertEqual(FIXTURE["version"], 1)
-        self.assertEqual(len(FIXTURE["cases"]), 82)
-        self.assertEqual({case["group"] for case in FIXTURE["cases"]}, {"unsupported", "attribute", "variable", "feature", "known"})
+        self.assertEqual(FIXTURE["version"], 2)
+        self.assertEqual(len(FIXTURE["cases"]), 88)
+        self.assertEqual(len({case["name"] for case in FIXTURE["cases"]}), len(FIXTURE["cases"]))
+        self.assertEqual(
+            {case["group"] for case in FIXTURE["cases"]},
+            {"unsupported", "attribute", "variable", "feature", "known", "update"},
+        )
 
     def test_every_case(self) -> None:
         for case in FIXTURE["cases"]:
             with self.subTest(case=case["name"]):
-                diagnostics: list[dict] = []
-                datafile = copy.deepcopy(case["datafile"])
-                f = create_featurevisor({"datafile": datafile, "logLevel": "warn", "onDiagnostic": diagnostics.append})
-                # A datafile that fails to load must never pass as an evaluation error.
-                self.assertEqual(f.get_revision(), case["datafile"]["revision"])
-                expected = case["expected"]
-                # Twice, so a cached answer is the answer and each diagnostic comes once.
-                for _ in range(2):
-                    if case["type"] == "flag":
-                        evaluation = f.evaluate_flag("subject", case["context"])
-                    else:
-                        evaluation = f.evaluate_variable("subject", case["context"])
-                    for field, value in expected.items():
-                        self.assertEqual(evaluation.get(field), value, field)
-                unsupported = [item for item in diagnostics if item["code"] == "condition_unsupported"]
-                self.assertEqual(len(unsupported), len(case["diagnostics"]))
-                for actual, wanted in zip(unsupported, case["diagnostics"]):
-                    self.assertEqual(actual["level"], wanted["level"])
-                    for name, value in wanted["details"].items():
-                        self.assertEqual(actual["details"].get(name), value, name)
-                    # The construct is free text, but always there.
-                    self.assertIsInstance(actual["details"].get("construct"), str)
-                # No other warning or error, except an error where the evaluation is one.
-                others = [
-                    item for item in diagnostics
-                    if item["code"] != "condition_unsupported"
-                    and not (item["level"] == "error" and expected.get("reason") == "error")
-                ]
-                self.assertEqual(others, [])
-                self.assertEqual(datafile, case["datafile"])
-                f.close()
+                self.check(case)
+
+    def check(self, case: dict) -> None:
+        # Diagnostics go to the step running now: the case itself, then each of its updates.
+        step = case
+        diagnostics: list[dict] = []
+        others: list[dict] = []
+
+        def collect(diagnostic: dict) -> None:
+            if diagnostic["code"] == "condition_unsupported":
+                diagnostics.append(diagnostic)
+            # No other warning or error, except an error where the evaluation is one.
+            elif not (diagnostic["level"] == "error" and step["expected"].get("reason") == "error"):
+                others.append(diagnostic)
+
+        datafile = copy.deepcopy(case["datafile"])
+        f = create_featurevisor({"datafile": datafile, "logLevel": "warn", "onDiagnostic": collect})
+        # A datafile that fails to load must never pass as an evaluation error.
+        self.assertEqual(f.get_revision(), case["datafile"]["revision"])
+
+        def evaluate(name: str) -> None:
+            expected = step["expected"]
+            # Twice, so a cached answer is the answer and each diagnostic comes once.
+            for _ in range(2):
+                if case["type"] == "flag":
+                    evaluation = f.evaluate_flag("subject", case["context"])
+                else:
+                    evaluation = f.evaluate_variable("subject", case["context"])
+                for field, value in expected.items():
+                    self.assertEqual(evaluation.get(field), value, f"{name}: {field}")
+            self.assertEqual(len(diagnostics), len(step["diagnostics"]), name)
+            for actual, wanted in zip(diagnostics, step["diagnostics"]):
+                self.assertEqual(actual["level"], wanted["level"], name)
+                for detail, value in wanted["details"].items():
+                    self.assertEqual(actual["details"].get(detail), value, f"{name}: {detail}")
+                # The construct is free text, but always there.
+                self.assertIsInstance(actual["details"].get("construct"), str, name)
+
+        evaluate("first datafile")
+        updates = []
+        for index, update in enumerate(case.get("updates", [])):
+            step = update
+            diagnostics.clear()
+            # Merged, or replacing, as the update says, its loading reported with it.
+            incoming = copy.deepcopy(update["datafile"])
+            updates.append((incoming, update["datafile"]))
+            self.assertTrue(f.set_datafile(incoming, update["replace"]), f"update {index}")
+            self.assertEqual(f.get_revision(), update["datafile"]["revision"], f"update {index}")
+            evaluate(f"update {index}")
+        self.assertEqual(others, [])
+        # Neither the first datafile nor an update is changed by loading or evaluating it.
+        self.assertEqual(datafile, case["datafile"])
+        for incoming, written in updates:
+            self.assertEqual(incoming, written)
+        f.close()
 
 
 if __name__ == "__main__":
