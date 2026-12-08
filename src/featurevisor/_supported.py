@@ -43,6 +43,8 @@ _READER_KEYS = frozenset(("operator", "value", "valueFrom", "regexFlags"))
 _NONE: frozenset[str] = frozenset()
 _GROUPS = ("and", "or", "not")
 _GROUP_KEYS = frozenset(_GROUPS)
+# Keys that make a leaf another kind before any reader is looked for.
+_OTHER_KINDS = frozenset(("variable", "feature", *_GROUPS))
 # {feature, variable} reads a feature's variable, so "feature" decides first.
 _SOURCE_KINDS = ("feature", "attribute", "variable")
 
@@ -101,6 +103,19 @@ def find_unsupported_condition(conditions: Any, readers: Mapping[str, Any] | Non
                         found = find_unsupported_condition(item[name], readers)
                         if found is not None:
                             return found
+                        continue
+                elif (readers and len(item) == 3 and "operator" in item and "value" in item
+                      and "operator" not in readers and "value" not in readers):
+                    # A reader's leaf compared with a value, its key, an operator and a
+                    # value, is known without a call when its operator is. Its third key
+                    # is the reader's, unless no reader has it or it names another kind.
+                    fits = False
+                    for name in readers:
+                        if name in item:
+                            operator = item["operator"]
+                            fits = name not in _OTHER_KINDS and type(operator) is str and operator in OPERATORS
+                            break
+                    if fits:
                         continue
             elif not isinstance(item, list):
                 continue

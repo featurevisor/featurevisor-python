@@ -154,11 +154,26 @@ class FindUnsupportedConditionTests(unittest.TestCase):
             for wrapped in ([leaf], [DUTCH, leaf], [[leaf]], {"and": [leaf]}, [{"not": [leaf]}]):
                 with self.subTest(leaf=leaf, wrapped=wrapped):
                     self.assertEqual(find_unsupported_condition(wrapped), alone)
-        readers = {"input": lambda path: MISSING, "and": lambda path: MISSING}
-        for leaf in ({"input": "a", "operator": "equals", "value": 1}, {"input": "a", "operator": "bogus"},
-                     {"and": [{"input": "a", "operator": "equals"}]}, {"and": "a", "operator": "equals"}):
-            with self.subTest(leaf=leaf, readers=True):
-                self.assertEqual(find_unsupported_condition([leaf], readers), find_unsupported_condition(leaf, readers))
+        # A reader's leaf with its key, an operator and a value is checked in the list's
+        # own loop too, so readers named like other kinds or like the keys beside it are
+        # checked both ways.
+        reader_leaves = [
+            {"input": "a", "operator": "equals", "value": 1}, {"input": "a", "operator": "bogus"},
+            {"input": "a", "operator": "bogus", "value": 1}, {"input": "a", "operator": 5, "value": 1},
+            {"input": "a", "operator": ["equals"], "value": 1}, Built({"value": 1, "operator": "in", "input": "a"}),
+            {"session": "a", "operator": "equals", "value": 1},
+            {"and": [{"input": "a", "operator": "equals"}]}, {"and": "a", "operator": "equals"},
+            {"and": "a", "operator": "equals", "value": 1}, {"not": "a", "operator": "equals", "value": 1},
+            {"feature": "f", "operator": "equals", "value": 1}, {"variable": "v", "operator": "bogus", "value": 1},
+        ]
+        read = lambda path: MISSING  # noqa: E731
+        for names in (("input", "and"), ("input", "operator"), ("value", "session"), ("feature", "variable", "not"), ("session",)):
+            readers = {name: read for name in names}
+            for leaf in reader_leaves:
+                with self.subTest(leaf=leaf, readers=names):
+                    self.assertEqual(find_unsupported_condition([leaf], readers), find_unsupported_condition(leaf, readers))
+                    self.assertEqual(find_unsupported_condition([DUTCH, {"not": [leaf]}], readers),
+                                     find_unsupported_condition(leaf, readers))
 
 
 class EntityConditionsTests(unittest.TestCase):
