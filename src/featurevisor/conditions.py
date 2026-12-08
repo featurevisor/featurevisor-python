@@ -74,10 +74,11 @@ class _PreparedCondition:
     operator: Any
     value: Any
     regex_flags: Any
-    # What valueFrom reads: None without one, an attribute and its dotted parts as a
-    # pair, or _ELSEWHERE for anything only the instance reads, such as a variable.
-    # One field, so a comparison with a literal costs no more to prepare than before.
-    other: Any = None
+    # Two attributes compared: the left one and what valueFrom reads, each with its
+    # dotted parts, or _ELSEWHERE for anything only the instance reads, such as a
+    # variable. Such a comparison leaves attribute None, which matching tests first
+    # anyway, so a comparison with a literal pays nothing for valueFrom.
+    reads: Any = None
 
 
 _ELSEWHERE = object()
@@ -86,6 +87,19 @@ _ELSEWHERE = object()
 def _reads_attribute(source: Any) -> bool:
     """Whether a valueFrom reads an attribute, which needs only the context."""
     return isinstance(source, dict) and isinstance(source.get("attribute"), str)
+
+
+def _prepare_reads(attribute: Any, source: Any) -> Any:
+    """What a comparison of two reads prepares: both attributes with their dotted parts,
+    _ELSEWHERE when valueFrom reads more than the context, or None when the left side
+    is not named by text, which never matches."""
+    if not isinstance(attribute, str):
+        return None
+    if not _reads_attribute(source):
+        return _ELSEWHERE
+    read = source["attribute"]
+    return (attribute, tuple(attribute.split(".")) if "." in attribute else None,
+            read, tuple(read.split(".")) if "." in read else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,14 +116,11 @@ def prepare_conditions(conditions: Any) -> Any:
         return conditions
     if "attribute" in conditions:
         attribute = conditions.get("attribute")
-        other: Any = None
         if "valueFrom" in conditions:
-            source = conditions["valueFrom"]
-            if _reads_attribute(source):
-                read = source["attribute"]
-                other = (read, tuple(read.split(".")) if "." in read else None)
-            else:
-                other = _ELSEWHERE
+            return _PreparedCondition(
+                conditions, None, None, conditions.get("operator"), None, "",
+                _prepare_reads(attribute, conditions["valueFrom"]),
+            )
         return _PreparedCondition(
             conditions,
             attribute if isinstance(attribute, str) else None,
@@ -117,7 +128,6 @@ def prepare_conditions(conditions: Any) -> Any:
             conditions.get("operator"),
             conditions.get("value"),
             conditions.get("regexFlags", ""),
-            other,
         )
     for operator in ("and", "or", "not"):
         items = conditions.get(operator)
@@ -226,7 +236,13 @@ def prepared_condition_is_matched(
     get_regex: Callable[[str, str], re.Pattern[str]],
 ) -> bool:
     if condition.attribute is None:
-        return False
+        # Two attributes compared, or an attribute not named by text, which never matches.
+        reads = condition.reads
+        if reads is None or reads is _ELSEWHERE:
+            return False
+        return _reads_are_matched(
+            _read_context(context, reads[0], reads[1]), _read_context(context, reads[2], reads[3]), condition.operator,
+        )
     # Read inline, as this runs for every attribute comparison of a cached evaluation.
     context_value: Any
     if condition.path is None:
@@ -240,19 +256,13 @@ def prepared_condition_is_matched(
             context_value = context_value.get(part, MISSING)
             if context_value is MISSING:
                 break
-    other = condition.other
-    if other is None:
-        return _value_is_matched(
-            context_value,
-            condition.operator,
-            condition.value,
-            condition.regex_flags,
-            get_regex,
-        )
-    # Two attributes compared. Anything else on the other side is read by the instance.
-    if other is _ELSEWHERE:
-        return False
-    return _reads_are_matched(context_value, _read_context(context, other[0], other[1]), condition.operator)
+    return _value_is_matched(
+        context_value,
+        condition.operator,
+        condition.value,
+        condition.regex_flags,
+        get_regex,
+    )
 
 
 # Operators that match when only the other side of a comparison is missing.

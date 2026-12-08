@@ -3,7 +3,9 @@ from __future__ import annotations
 import unittest
 
 from featurevisor import create_featurevisor
-from featurevisor.conditions import MISSING, condition_is_matched, _reads_are_matched
+from featurevisor.conditions import (
+    MISSING, condition_is_matched, prepare_conditions, prepared_condition_is_matched, _reads_are_matched,
+)
 
 
 def rule(conditions, key="subject"):
@@ -160,6 +162,42 @@ class PackageValueFromTests(unittest.TestCase):
         self.assertFalse(match({"input": "missing", "operator": "notEquals", "valueFrom": {"variable": "limit"}}))
         self.assertTrue(match({"input": "missing", "operator": "equals", "valueFrom": {"input": "absent"}}))
         self.assertEqual(diagnostics, [])
+
+
+class PreparedComparisonTests(unittest.TestCase):
+    def test_prepared_and_unprepared_comparisons_agree(self) -> None:
+        # Cached evaluations match prepared comparisons, a package's are matched as they
+        # are. Two attributes are prepared apart from a literal, so both ways must agree.
+        def get_regex(pattern: str, flags: str):
+            import re
+            return re.compile(pattern)
+
+        leaves = [
+            {"attribute": "total", "operator": "lessThan", "valueFrom": {"attribute": "limit"}},
+            {"attribute": "shipping.country", "operator": "notEquals", "valueFrom": {"attribute": "billing.country"}},
+            {"attribute": "total", "operator": "equals", "valueFrom": {"attribute": "billing.country"}},
+            {"attribute": "total", "operator": "exists", "valueFrom": {"attribute": "limit"}},
+            {"attribute": "total", "operator": "in", "valueFrom": {"attribute": "allowed"}},
+            {"attribute": "total", "operator": 5, "valueFrom": {"attribute": "limit"}},
+            {"attribute": 5, "operator": "equals", "valueFrom": {"attribute": "limit"}},
+            {"attribute": "total", "operator": "equals", "valueFrom": {"variable": "limit"}},
+            {"attribute": "total", "operator": "equals", "valueFrom": "limit"},
+            {"attribute": "total", "operator": "lessThan", "value": 10},
+            {"attribute": "shipping.country", "operator": "equals", "value": "nl"},
+            {"attribute": 5, "operator": "equals", "value": "nl"},
+        ]
+        contexts = [
+            {"total": 5, "limit": 10, "allowed": [5, 6], "shipping": {"country": "nl"}, "billing": {"country": "de"}},
+            {"total": 10, "limit": 5, "shipping": {"country": "nl"}, "billing": {"country": "nl"}},
+            {"total": None, "limit": None, "shipping": "nl", "billing": {}},
+            {},
+        ]
+        for leaf in leaves:
+            prepared = prepare_conditions(leaf)
+            for context in contexts:
+                with self.subTest(leaf=leaf, context=context):
+                    self.assertEqual(prepared_condition_is_matched(prepared, context, get_regex),
+                                     condition_is_matched(leaf, context, get_regex))
 
 
 if __name__ == "__main__":
