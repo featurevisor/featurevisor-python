@@ -429,7 +429,7 @@ class Featurevisor:
                 # other side is read through the dependency session.
                 if "valueFrom" in conditions and not _reads_attribute(conditions["valueFrom"]):
                     return self._comparison_is_matched(conditions, dependencies)
-                # A package's comparisons are prepared in a bounded cache of their own.
+                # A package's comparisons are matched as they are now, never prepared and kept.
                 if "readers" in dependencies:
                     return dependencies["datafile"].package_condition_is_matched(conditions, dependencies["context"])
                 return dependencies["datafile"].all_conditions_are_matched(conditions, dependencies["context"])

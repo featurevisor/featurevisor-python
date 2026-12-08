@@ -324,17 +324,20 @@ class PackageConditionsTests(unittest.TestCase):
         import time
 
         _, api, _ = self.setup_api()
-        # Each leaf reads through the call's own readers, which sleep so other threads run between them.
-        conditions = [
-            {"input": "first", "operator": "equals", "valueFrom": {"input": "expected"}},
-            {"attribute": "country", "operator": "notEquals", "valueFrom": {"input": "second"}},
-            {"input": "second", "operator": "equals", "valueFrom": {"input": "expected"}},
-        ]
         wrong: list[int] = []
 
         def callback(scope):
             def run(index: int) -> None:
+                # Each leaf reads through the call's own readers, which sleep so other threads run
+                # between them, and each thread has conditions of its own with a literal per leaf,
+                # so a leaf answered with another thread's readers fails.
                 readers = {"input": lambda path, index=index: time.sleep(0.0001) or index}
+                conditions = [
+                    {"input": "first", "operator": "equals", "value": index},
+                    {"input": "first", "operator": "equals", "valueFrom": {"input": "expected"}},
+                    {"attribute": "country", "operator": "notEquals", "valueFrom": {"input": "second"}},
+                    {"input": "second", "operator": "equals", "value": index},
+                ]
                 for _ in range(25):
                     if not scope.match_conditions(conditions, readers):
                         wrong.append(index)
@@ -348,15 +351,34 @@ class PackageConditionsTests(unittest.TestCase):
         api["evaluate"]({"type": "schema", "key": "s"}, callback)
         self.assertEqual(wrong, [])
 
-    def test_comparisons_a_package_makes_up_are_prepared_in_a_bounded_cache(self) -> None:
+    def test_comparisons_a_package_makes_up_are_never_kept(self) -> None:
         f, api, diagnostics = self.setup_api()
         for index in range(1500):
             self.assertTrue(api["match_conditions"]([{"attribute": "country", "operator": "equals", "value": "nl", "regexFlags": str(index)}], {}))
         self.assertEqual(len(f.datafile.prepared_conditions), 0)
-        self.assertLessEqual(len(f.datafile.package_prepared_conditions), 1000)
         # A comparison that cannot be answered still warns and does not match.
         self.assertFalse(api["match_conditions"]([{"attribute": "country", "operator": "semverEquals", "value": "1.0.0"}], {}))
         self.assertEqual(codes(diagnostics), ["condition_match_error"])
+
+    def test_a_package_that_changes_its_conditions_gets_answers_for_them(self) -> None:
+        _, api, _ = self.setup_api()
+        readers = {"input": lambda path: "nl"}
+        leaf = {"attribute": "country", "operator": "equals", "value": "nl"}
+        read = {"input": "country", "operator": "equals", "value": "be"}
+        conditions = [{"or": [leaf, read]}]
+
+        def scope_match():
+            return api["evaluate"]({"type": "schema", "key": "s"}, lambda scope: scope.match_conditions(conditions, readers))
+
+        self.assertTrue(api["match_conditions"](conditions, {}, {"readers": readers}))
+        self.assertTrue(scope_match())
+        # The same objects, changed after the first match, are matched as they are now.
+        leaf["value"] = "de"
+        self.assertFalse(api["match_conditions"](conditions, {}, {"readers": readers}))
+        self.assertFalse(scope_match())
+        read["value"] = "nl"
+        self.assertTrue(api["match_conditions"](conditions, {}, {"readers": readers}))
+        self.assertTrue(scope_match())
 
     def test_readers_stay_with_the_package(self) -> None:
         seen = []

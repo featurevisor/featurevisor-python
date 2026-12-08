@@ -52,9 +52,6 @@ class _InstanceEvaluationDataProvider:
         self.prepared_expression_cache: dict[str, Any] = {}
         self.cached_expression_ids: set[int] = set()
         self.prepared_conditions: dict[int, Any] = {}
-        # A package's attribute comparisons, kept apart and bounded, since a package can
-        # make its conditions up at run time, while a datafile's own are as many as it holds.
-        self.package_prepared_conditions: dict[int, Any] = {}
         self.entity_cache: dict[tuple[str, str], Any] = {}
         self._entity_lock = Lock()
         self._entity_slots: dict[tuple[str, str], _EntitySlot] = {}
@@ -258,15 +255,18 @@ class _InstanceEvaluationDataProvider:
         return False
 
     def package_condition_is_matched(self, condition: dict[str, Any], context: Context) -> bool:
-        """An attribute comparison a package passes, prepared once while its preparation is kept."""
-        prepared = self.package_prepared_conditions.get(id(condition))
-        if prepared is None:
-            # It holds preparations, not reports, so a clear costs nothing visible.
-            if len(self.package_prepared_conditions) >= 1000:
-                self.package_prepared_conditions.clear()
-            # A preparation keeps its condition as its source, so the id is not reused while kept.
-            prepared = self.package_prepared_conditions[id(condition)] = prepare_conditions(condition)
-        return self.all_conditions_are_matched(prepared, context)
+        """An attribute comparison a package passes, matched as it is now. A package may
+        change its conditions between calls, and make them up at run time, so nothing
+        is prepared and kept for it."""
+        try:
+            return condition_is_matched(condition, context, self.get_regex)
+        except Exception as exc:
+            self.diagnostics.warn(str(exc), {
+                "code": "condition_match_error",
+                "originalError": exc,
+                "details": {"condition": copy.deepcopy(condition), "context": context},
+            })
+            return False
 
     def segment_is_matched(self, segment: Segment, context: Context) -> bool:
         return self.all_conditions_are_matched(segment.get("conditions"), context)
@@ -381,7 +381,6 @@ class _InstanceEvaluationDataProvider:
             self._entity_slots.clear()
             self._attribute_selectors.clear()
         self.prepared_conditions.clear()
-        self.package_prepared_conditions.clear()
         self.expression_cache.clear()
         self.prepared_expression_cache.clear()
         self.cached_expression_ids.clear()
