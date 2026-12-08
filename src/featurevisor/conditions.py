@@ -220,6 +220,24 @@ def value_is_matched(
     )
 
 
+def value_or_nothing_is_matched(
+    actual: Any,
+    operator: Any,
+    value: Any,
+    regex_flags: Any,
+    get_regex: Callable[[str, str], re.Pattern[str]],
+) -> bool:
+    """A package's read compared with a value that may be MISSING, as JavaScript compares
+    with undefined: equals matches only an absent read, notEquals only a present one, null
+    included, and every other operator finds nothing to compare with."""
+    if value is MISSING:
+        if operator == "equals":
+            return actual is MISSING
+        if operator == "notEquals":
+            return actual is not MISSING
+    return _value_is_matched(actual, operator, value, regex_flags, get_regex)
+
+
 def _value_is_matched(
     context_value: Any,
     operator: Any,

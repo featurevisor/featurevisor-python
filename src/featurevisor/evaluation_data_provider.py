@@ -76,7 +76,7 @@ class _InstanceEvaluationDataProvider:
             if slot is None:
                 slot = self._entity_slots[identity] = _EntitySlot()
             if slot.value is None:
-                slot.value, errors = normalize_entity(kind, key, value)
+                slot.value, errors = normalize_entity(kind, key, value, featurevisor_version=self.featurevisor_version)
             result = self.entity_cache[identity] = slot.value
         # A diagnostic may reenter evaluation or publish another datafile.
         for diagnostic in errors:

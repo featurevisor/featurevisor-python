@@ -288,10 +288,9 @@ class EvaluationPerformanceContractTests(unittest.TestCase):
         self.assertEqual(fixture["segments"]["second"]["conditions"], shared_conditions)
 
     def test_diagnostic_callback_cannot_poison_nested_cached_conditions(self) -> None:
-        cached_conditions = (
-            '{"and":[{"attribute":"name","operator":"matches","value":"[",'
-            '"meta":{"nested":{"poisoned":false}}}]}'
-        )
+        # A key a comparison does not list would now fail the conditions closed
+        # before any match, so the copy is checked on the keys it has.
+        cached_conditions = '{"and":[{"attribute":"name","operator":"matches","value":"["}]}'
         fixture = datafile()
         fixture["features"]["enabled"]["force"] = [
             {"conditions": cached_conditions, "enabled": True}
@@ -305,7 +304,7 @@ class EvaluationPerformanceContractTests(unittest.TestCase):
             diagnostics.append(diagnostic)
             condition = diagnostic["details"]["condition"]
             condition["value"] = ".*"
-            condition["meta"]["nested"]["poisoned"] = True
+            condition["operator"] = "notMatches"
 
         sdk = create_featurevisor(
             {
@@ -320,8 +319,7 @@ class EvaluationPerformanceContractTests(unittest.TestCase):
         self.assertEqual(len(diagnostics), 2)
 
         cached = sdk.get_feature("enabled")["force"][0]["conditions"]
-        self.assertEqual(cached["and"][0]["value"], "[")
-        self.assertFalse(cached["and"][0]["meta"]["nested"]["poisoned"])
+        self.assertEqual(cached["and"][0], {"attribute": "name", "operator": "matches", "value": "["})
 
     def test_parse_failures_report_once_per_load_and_allow_reentrant_evaluation(self) -> None:
         sdk = create_featurevisor({"logLevel": "error"})

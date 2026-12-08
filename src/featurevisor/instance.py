@@ -12,16 +12,31 @@ from .evaluate import evaluate_with_modules
 from .events import get_changed_context_keys, get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
-from .conditions import MISSING, value_is_matched, _strict_equal
+from .conditions import MISSING, value_is_matched, value_or_nothing_is_matched, _strict_equal
 from .evaluation_data_provider import DATAFILE_KEYS
 from .events import get_changed_sections
 from .normalize import normalize_datafile, InvalidConditions, ConditionsParseFailure
 from .diagnostics import DEFAULT_LOG_LEVEL, LOG_LEVELS, _EvaluationDiagnostics, should_report, write_diagnostic_to_console
 from .mutations import _array_index, apply_variable_operations
 from .modules import FeaturevisorModule, ModulesManager, PackageEvaluationScope
+from .supported import find_unsupported_condition, unsupported_diagnostic
 from .types import DatafileContent, LogLevel
 
 empty_datafile: DatafileContent = {"schemaVersion": "2", "revision": "unknown", "segments": {}, "features": {}, "variables": {}}
+
+# Bounds the package checks kept for conditions text a package makes up at run
+# time. Past it, new text is checked on each call. Reports are kept apart, so no
+# construct is reported twice, and nothing is cleared until the datafile changes.
+_PACKAGE_CHECKS_LIMIT = 4096
+
+
+def _reader_names(readers: dict[str, Any]) -> str:
+    """The names of a package's readers, apart from their order, as a check is kept by them."""
+    if not readers:
+        return ""
+    if len(readers) == 1:
+        return next(iter(readers))
+    return "\x00".join(sorted(readers))
 
 
 class Featurevisor:
@@ -38,6 +53,13 @@ class Featurevisor:
         # A package's conditions as Core writes them, JSON text, parsed once per
         # text for the current datafile.
         self._package_conditions: dict[str, Any] = {}
+        # Whether that text holds a construct this SDK does not know, by text and the
+        # names of the readers it was checked with: the construct, or "" when it knows
+        # them all. Conditions given as objects are checked on each call.
+        self._package_checks: dict[tuple[str, str], str] = {}
+        # The constructs reported for each entry and set of readers, so each is reported once per datafile.
+        self._package_reports: set[tuple[Any, ...]] = set()
+        self._package_reports_lock = Lock()
         self._datafile_lock = Lock()
         self.module_diagnostic_subscriptions: list[dict[str, Any]] = []
         self.evaluation_diagnostics = _EvaluationDiagnostics(
@@ -110,6 +132,8 @@ class Featurevisor:
                     details["sections"] = get_changed_sections(previous_datafile, new_datafile)
                 self.datafile = new_datafile
                 self._package_conditions.clear()
+                self._package_checks.clear()
+                self._package_reports.clear()
                 self._state_version += 1
             for diagnostic in errors:
                 self.report_diagnostic(diagnostic)
@@ -385,6 +409,14 @@ class Featurevisor:
                         return any(self._match_conditions(item, dependencies) for item in items)
                     result = all(self._match_conditions(item, dependencies) for item in items)
                     return not result if operator == "not" else result
+            # A leaf only a package knows, such as "input", is read through the package's
+            # reader. The unknown check leaves one reader's key per leaf, so walking the
+            # readers, of which there are few, finds it.
+            readers = dependencies.get("readers")
+            if readers:
+                for name in readers:
+                    if name in conditions:
+                        return self._reader_leaf_is_matched(conditions, name, readers, dependencies)
         if isinstance(conditions, list):
             return bool(conditions) and all(self._match_conditions(item, dependencies) for item in conditions)
         return False
@@ -393,7 +425,7 @@ class Featurevisor:
         session = dependencies["_evaluationSession"]
         nested = {key: value for key, value in dependencies.items()
                   if key not in {"type", "featureKey", "variableKey", "defaultVariableValue",
-                                 "defaultVariationValue", "dependencyOf", "dependencyPurpose", "key"}}
+                                 "defaultVariationValue", "dependencyOf", "dependencyPurpose", "key", "readers"}}
         if reference.get("feature") is None and type_ == "variable":
             result = self._evaluate_global_variable(reference["variable"], dependencies["context"], {
                 "__featurevisor_session": session, "__dependency_of": session.parent(),
@@ -761,7 +793,7 @@ class Featurevisor:
         parent = {"type": type_, **({"key": key} if key is not None else {})}
         try:
             with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=parent):
-                return self._package_conditions_are_matched(conditions, dependencies, readers)
+                return self._package_conditions_are_matched(conditions, dependencies, readers, type_, key)
         except Exception as error:
             self.report_diagnostic({
                 "level": "error", "code": "evaluation_error", "message": "matchConditions failed",
@@ -805,7 +837,7 @@ class Featurevisor:
 
             def match(conditions, readers=None) -> bool:
                 try:
-                    return self._package_conditions_are_matched(conditions, evaluated, readers or {})
+                    return self._package_conditions_are_matched(conditions, evaluated, readers or {}, type_, key)
                 except Exception as error:
                     self.report_diagnostic({
                         "level": "error", "code": "evaluation_error", "message": "matchConditions failed",
@@ -815,20 +847,22 @@ class Featurevisor:
 
             return callback(PackageEvaluationScope(evaluated["context"], match))
 
-    def _package_conditions_are_matched(self, conditions, dependencies, readers) -> bool:
-        """A package's conditions, such as a schema mutation's: groups, JSON text and
-        leaves only the package knows, such as "input", are answered here, and every
-        other leaf by the instance's engine, in the same session."""
+    def _package_conditions_are_matched(self, conditions, dependencies, readers, type_, key) -> bool:
+        """A package's conditions, such as a schema mutation's, answered by the
+        instance's engine in the same session, the readers answering the leaves only
+        the package knows, such as "input". Conditions written as JSON text, as Core
+        writes them by default, are parsed once per text for the datafile, and a bare
+        segment key stays a key. Conditions holding a construct neither this SDK nor
+        the readers know do not match, even under not."""
+        parsed = conditions
+        text = None
         if isinstance(conditions, str):
-            if conditions == "*":
-                return True
-            text = conditions.lstrip()
-            # Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
-            if text[:1] in ("{", "[", '"'):
+            stripped = conditions.lstrip()
+            if stripped[:1] in ("{", "[", '"'):
                 parsed = self._package_conditions.get(conditions, MISSING)
                 if parsed is MISSING:
                     try:
-                        parsed = strict_json_loads(text)
+                        parsed = strict_json_loads(stripped)
                     except ValueError as error:
                         # Reported on every call, as JavaScript does, and never kept.
                         self.report_diagnostic({
@@ -838,55 +872,75 @@ class Featurevisor:
                         })
                         return False
                     # Text a package makes up at run time cannot grow the cache without bound.
+                    # It holds parses, not reports, so a clear costs nothing visible.
                     if len(self._package_conditions) >= 1000:
                         self._package_conditions.clear()
                     self._package_conditions[conditions] = parsed
-                return self._package_conditions_are_matched(parsed, dependencies, readers)
-            return self._conditions_are_matched(conditions, dependencies)
-        if isinstance(conditions, list):
-            return bool(conditions) and all(self._package_conditions_are_matched(item, dependencies, readers) for item in conditions)
-        if not isinstance(conditions, dict):
+                text = conditions
+        if isinstance(parsed, (dict, list)) and self._package_conditions_unsupported(parsed, text, readers, type_, key, dependencies):
             return False
-        if "attribute" in conditions or "variable" in conditions or "feature" in conditions:
-            return self._conditions_are_matched(conditions, dependencies)
-        # A leaf only a package knows, such as "input", is read through the package's reader.
-        kind = next((name for name in conditions if name in readers), None)
-        if kind is not None:
-            return self._reader_leaf_is_matched(conditions, kind, readers, dependencies)
-        for operator in ("and", "or", "not"):
-            if operator in conditions:
-                items = conditions[operator]
-                if not isinstance(items, list) or not items:
-                    return False
-                if operator == "or":
-                    return any(self._package_conditions_are_matched(item, dependencies, readers) for item in items)
-                result = all(self._package_conditions_are_matched(item, dependencies, readers) for item in items)
-                return not result if operator == "not" else result
-        return False
+        previous = dependencies.get("readers")
+        dependencies["readers"] = readers
+        try:
+            # A segment failing closed anywhere in the block fails the whole block, even under not.
+            return self._conditions_are_matched(parsed, dependencies)
+        finally:
+            dependencies["readers"] = previous
+
+    def _package_conditions_unsupported(self, conditions, text, readers, type_, key, dependencies) -> bool:
+        """Whether a package's conditions hold a construct neither this SDK nor the
+        package's readers know, reported once for each entry, set of readers and
+        construct. Text is checked once per set of readers, a check costing one lookup
+        after that. Conditions given as objects are checked on each call."""
+        if text is not None:
+            names = _reader_names(readers)
+            check = (text, names)
+            found = self._package_checks.get(check)
+            if found is None:
+                found = find_unsupported_condition(conditions, readers) or ""
+                if len(self._package_checks) < _PACKAGE_CHECKS_LIMIT:
+                    self._package_checks[check] = found
+            if not found:
+                return False
+        else:
+            found = find_unsupported_condition(conditions, readers) or ""
+            if not found:
+                return False
+            # Named only now, so conditions that hold nothing unknown pay nothing for it.
+            names = _reader_names(readers)
+        report = (type_, key, names, found)
+        with self._package_reports_lock:
+            if report in self._package_reports:
+                return True
+            self._package_reports.add(report)
+        self.report_diagnostic(unsupported_diagnostic(type_, key, found, dependencies["datafile"].featurevisor_version))
+        return True
 
     def _reader_leaf_is_matched(self, leaf, kind, readers, dependencies) -> bool:
+        """A leaf a package's reader answers, compared with a value or what its valueFrom reads."""
         operator = leaf.get("operator")
         if not isinstance(operator, str):
             return False
-        # "value" is always a value. "valueFrom" reads the other side, such as another input.
-        value = leaf.get("value", MISSING)
-        if "valueFrom" in leaf:
-            source = leaf["valueFrom"]
-            other = next((name for name in source if name in readers), None) if isinstance(source, dict) else None
-            # A source no reader answers matches nothing, and a pattern read from a value is one nobody reviewed, so it never runs.
-            if other is None or operator.endswith("atches"):
-                return False
-            value = readers[other](source[other])
+        get_regex = dependencies["datafile"].get_regex
         actual = readers[kind](leaf[kind])
-        if value is MISSING:
-            # Without a value to compare, JavaScript compares with undefined, which only an absent read equals.
-            if operator == "equals":
-                return actual is MISSING
-            if operator == "notEquals":
-                return actual is not MISSING
-            value = None
-        condition = {"operator": operator, "value": value, "regexFlags": leaf.get("regexFlags", "")}
-        return value_is_matched(actual, condition, dependencies["datafile"].get_regex)
+        # "value" is always a value. Without one, JavaScript compares with undefined, which only an absent read equals.
+        if "valueFrom" not in leaf:
+            return value_or_nothing_is_matched(actual, operator, leaf.get("value", MISSING), leaf.get("regexFlags", ""), get_regex)
+        # "valueFrom" reads the other side, such as another input.
+        source = leaf["valueFrom"]
+        other = None
+        if isinstance(source, dict):
+            for name in readers:
+                if name in source:
+                    other = name
+                    break
+        if other is None:
+            return False
+        # Two of a package's reads keep the answers they have had since 4.14. A pattern
+        # read from a value is one nobody reviewed, so it never runs.
+        if operator.endswith("atches"):
+            return False
+        return value_or_nothing_is_matched(actual, operator, readers[other](source[other]), "", get_regex)
 
     def clear_module_diagnostic_subscriptions(self, module: FeaturevisorModule) -> None:
         self.module_diagnostic_subscriptions = [

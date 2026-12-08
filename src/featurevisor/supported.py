@@ -1,0 +1,142 @@
+"""Conditions this SDK can read.
+
+A comparison of a kind, with an operator, or with a key it does not know was
+written for a newer release. Matching it anyway would answer without that part,
+and "not" around such an answer would match everyone, so its whole conditions
+block does not match instead, as conditions that fail to parse do.
+
+Only shapes a newer release could write count. Segment keys, "*" and values
+that are not objects keep the answers they have always had. Where a construct
+is named for a diagnostic, keys are taken in sorted order, so the text does not
+depend on the order a mapping was built in.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+# Every operator the condition engine compares.
+OPERATORS = frozenset((
+    "equals", "notEquals", "exists", "notExists", "isNull", "notNull", "empty", "notEmpty",
+    "greaterThan", "greaterThanOrEquals", "lessThan", "lessThanOrEquals",
+    "contains", "notContains", "startsWith", "endsWith",
+    "semverEquals", "semverNotEquals", "semverGreaterThan", "semverGreaterThanOrEquals",
+    "semverLessThan", "semverLessThanOrEquals", "before", "after",
+    "includes", "notIncludes", "includesAny", "notIncludesAny", "matches", "notMatches", "in", "notIn",
+))
+
+# The keys each kind of comparison may have.
+_KEYS = {
+    "attribute": frozenset(("attribute", "operator", "value", "valueFrom", "regexFlags")),
+    "variable": frozenset(("variable", "feature", "path", "operator", "value", "valueFrom", "regexFlags")),
+    "feature": frozenset(("feature", "enabled", "variation")),
+}
+
+# What valueFrom reads, with the keys each source takes.
+_SOURCES = {
+    "attribute": frozenset(("attribute",)),
+    "variable": frozenset(("variable", "path")),
+    "feature": frozenset(("feature", "variable", "path")),
+}
+
+# A package's reads, such as "input", take these beside their own key.
+_READER_KEYS = frozenset(("operator", "value", "valueFrom", "regexFlags"))
+
+_NONE: frozenset[str] = frozenset()
+_GROUPS = ("and", "or", "not")
+# The kind of a comparison is the first of these it has, so {feature, variable} is a variable comparison.
+_KINDS = ("attribute", "variable", "feature")
+# {feature, variable} reads a feature's variable, so "feature" decides first.
+_SOURCE_KINDS = ("feature", "attribute", "variable")
+
+
+def _first_key(record: dict[Any, Any], names: tuple[str, ...], readers: Mapping[str, Any] | None) -> Any:
+    """The first of names a record has, or else its first key, in sorted order, naming one of a package's readers."""
+    for name in names:
+        if name in record:
+            return name
+    found: Any = None
+    if readers:
+        for key in record:
+            if key in readers and (found is None or str(key) < str(found)):
+                found = key
+    return found
+
+
+def _unknown_key(record: dict[Any, Any], known: frozenset[str], own: Any = None) -> str | None:
+    """The first key of a record, in sorted order, that known does not list, besides own."""
+    found: str | None = None
+    for key in record:
+        if key != own and key not in known:
+            text = str(key)
+            if found is None or text < found:
+                found = text
+    return found
+
+
+def _record_keys(record: dict[Any, Any]) -> str:
+    return ",".join(sorted(str(key) for key in record))
+
+
+def find_unsupported_condition(conditions: Any, readers: Mapping[str, Any] | None = None) -> str | None:
+    """The first construct in conditions this SDK does not know, described for a
+    diagnostic, or None when it knows them all. readers are the package reads a
+    caller answers, such as "input"."""
+    if isinstance(conditions, list):
+        for item in conditions:
+            found = find_unsupported_condition(item, readers)
+            if found is not None:
+                return found
+        return None
+    if not isinstance(conditions, dict):
+        return None
+    for group in _GROUPS:
+        if group in conditions:
+            other = _unknown_key(conditions, _NONE, group)
+            return f"key {other}" if other is not None else find_unsupported_condition(conditions[group], readers)
+    kind = _first_key(conditions, _KINDS, readers)
+    if kind is None:
+        return f"comparison {_record_keys(conditions)}"
+    known = _KEYS.get(kind) if isinstance(kind, str) else None
+    other = _unknown_key(conditions, known) if known is not None else _unknown_key(conditions, _READER_KEYS, kind)
+    if other is not None:
+        return f"key {other}"
+    operator = conditions.get("operator")
+    if isinstance(operator, str) and operator not in OPERATORS:
+        return f"operator {operator}"
+    if "valueFrom" not in conditions:
+        return None
+    source = conditions["valueFrom"]
+    read = source if isinstance(source, dict) else {}
+    source_kind = _first_key(read, _SOURCE_KINDS, readers)
+    source_keys = _SOURCES.get(source_kind) if isinstance(source_kind, str) else None
+    # A source names what it reads in text, and a feature's source always names its variable.
+    fits = (
+        source_kind is not None
+        and isinstance(read[source_kind], str)
+        and (_unknown_key(read, source_keys) if source_keys is not None else _unknown_key(read, _NONE, source_kind)) is None
+        and (source_kind != "feature" or isinstance(read.get("variable"), str))
+    )
+    return None if fits else f"valueFrom {_record_keys(read)}"
+
+
+def unsupported_diagnostic(
+    entity_type: str,
+    entity_key: str | None,
+    construct: str,
+    featurevisor_version: str | None,
+) -> dict[str, Any]:
+    """The warning for conditions with a construct this SDK does not know."""
+    details: dict[str, Any] = {"entityType": entity_type}
+    # Left out when a package gives no key, rather than null.
+    if entity_key is not None:
+        details["entityKey"] = entity_key
+    details["construct"] = construct
+    if featurevisor_version is not None:
+        details["featurevisorVersion"] = featurevisor_version
+    return {
+        "level": "warn",
+        "code": "condition_unsupported",
+        "message": f"Conditions with {construct} are newer than this SDK, so they do not match",
+        "details": details,
+    }
