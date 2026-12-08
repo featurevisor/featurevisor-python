@@ -11,11 +11,9 @@ class PackageEvaluationScope:
     module's beforeEvaluation, as a getter's conditions see it, and conditions
     answered with it in the evaluation's one dependency session.
 
-    That session is not safe for threads. Conditions that read only attributes
-    and the package's readers may be matched from several threads in one scope,
-    each call with its own readers, but match those that read a feature, a
-    variable or a segment needing the session from one thread at a time.
-    Separate package evaluations are safe from many threads."""
+    Use a scope only inside the callback it is passed to, one call at a time,
+    since its conditions answer in that one session. Separate package
+    evaluations are safe from many threads."""
 
     def __init__(self, context: dict[str, Any], match: Callable[..., bool]) -> None:
         self.context = context

@@ -459,37 +459,29 @@ class PackageConditionsTests(unittest.TestCase):
         self.assertTrue(match({"input": "missing", "operator": "equals"}, {}, readers))
         self.assertFalse(match({"input": "nothing", "operator": "equals"}, {}, readers))
 
-    def test_one_scope_matched_from_threads_with_different_readers(self) -> None:
-        import threading
-        import time
-
-        _, api, _ = self.setup_api()
-        wrong: list[int] = []
+    def test_calls_in_one_scope_each_read_with_their_own_readers(self) -> None:
+        # A scope is used one call at a time, and each call reads through its own readers,
+        # never an earlier call's, on either side of a comparison. Each call has a literal
+        # per leaf, so a leaf answered with another call's readers fails.
+        _, api, diagnostics = self.setup_api()
+        answers: list[bool] = []
 
         def callback(scope):
-            def run(index: int) -> None:
-                # Each leaf reads through the call's own readers, which sleep so other threads run
-                # between them, and each thread has conditions of its own with a literal per leaf,
-                # so a leaf answered with another thread's readers fails.
-                readers = {"input": lambda path, index=index: time.sleep(0.0001) or index}
+            for index in range(4):
+                readers = {"input": lambda path, index=index: index}
                 conditions = [
                     {"input": "first", "operator": "equals", "value": index},
                     {"input": "first", "operator": "equals", "valueFrom": {"input": "expected"}},
                     {"attribute": "country", "operator": "notEquals", "valueFrom": {"input": "second"}},
                     {"input": "second", "operator": "equals", "value": index},
                 ]
-                for _ in range(25):
-                    if not scope.match_conditions(conditions, readers):
-                        wrong.append(index)
-
-            threads = [threading.Thread(target=run, args=(index,)) for index in range(8)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
+                answers.append(scope.match_conditions(conditions, readers))
+            # Without readers, a reader's leaf is unknown, whatever readers came before.
+            answers.append(scope.match_conditions([{"input": "first", "operator": "equals", "value": 3}]))
 
         api["evaluate"]({"type": "schema", "key": "s"}, callback)
-        self.assertEqual(wrong, [])
+        self.assertEqual(answers, [True, True, True, True, False])
+        self.assertEqual(codes(diagnostics), ["condition_unsupported"])
 
     def test_comparisons_a_package_makes_up_are_never_kept(self) -> None:
         f, api, diagnostics = self.setup_api()

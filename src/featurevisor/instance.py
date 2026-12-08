@@ -948,9 +948,9 @@ class Featurevisor:
             return False
         # A copy for this call's readers, so two calls in one package evaluation never
         # read each other's. The session is shared by reference, so the dependency memo
-        # stays one, and it is not safe for threads: only conditions that read attributes
-        # and readers alone may be matched from several threads in one scope. A segment
-        # failing closed anywhere in the block fails the whole block, even under not.
+        # stays one, which is why a scope is used only inside its callback, one call at
+        # a time. A segment failing closed anywhere in the block fails the whole block,
+        # even under not.
         return self._conditions_are_matched(parsed, {**dependencies, "readers": readers})
 
     def _package_conditions_unsupported(self, conditions, text, readers, type_, key, dependencies) -> bool:
