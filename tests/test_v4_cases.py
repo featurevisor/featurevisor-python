@@ -25,6 +25,8 @@ class SDKV4PortableCases(unittest.TestCase):
             original_options = copy.deepcopy(options)
             sdk = create_featurevisor({"datafile": datafile, "logLevel": "fatal"})
             try:
+                # A datafile that fails to load must never pass as an evaluation error.
+                self.assertEqual(sdk.get_revision(), case["datafile"]["revision"], case["name"])
                 for run in range(2):
                     with self.subTest(case=case["name"], run=run):
                         value = sdk.get_variable("subject", context, options)
