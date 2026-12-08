@@ -112,6 +112,27 @@ class EntityConditionsTests(unittest.TestCase):
         self.assertFalse(f.is_enabled("subject", {"country": "nl", "userId": "user-1"}))
         self.assertEqual(codes(diagnostics), ["condition_unsupported"] * 2)
 
+    def test_a_retained_entity_does_not_report_again_after_a_partial_merge(self) -> None:
+        for schema in ("4", "2"):
+            with self.subTest(schema=schema):
+                def partial(revision, **features):
+                    return {"schemaVersion": schema, "revision": revision, "featurevisorVersion": "4.99.0",
+                            "segments": {}, "features": features}
+
+                f, diagnostics = instance(partial("1", subject=flag([UNKNOWN_OPERATOR]), other=flag([DUTCH])))
+                context = {"country": "nl", "userId": "user-1"}
+                self.assertFalse(f.is_enabled("subject", context))
+                self.assertEqual(codes(diagnostics), ["condition_unsupported"])
+                # Another entity merged in leaves this one as it was read, so it says nothing again.
+                self.assertTrue(f.set_datafile(partial("2", other=flag([DUTCH])), False))
+                self.assertFalse(f.is_enabled("subject", context))
+                self.assertTrue(f.is_enabled("other", context))
+                self.assertEqual(codes(diagnostics), ["condition_unsupported"])
+                # Replacing it in a partial merge lets it report again.
+                self.assertTrue(f.set_datafile(partial("3", subject=flag([{**UNKNOWN_OPERATOR, "value": "BE"}])), False))
+                self.assertFalse(f.is_enabled("subject", context))
+                self.assertEqual(codes(diagnostics), ["condition_unsupported"] * 2)
+
     def test_schema_2_is_checked_on_loading(self) -> None:
         datafile = self.datafile("2", subject=flag(json.dumps([UNKNOWN_OPERATOR])))
         datafile["features"]["subject"]["traffic"][0]["segments"] = "*"
