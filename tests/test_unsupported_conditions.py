@@ -327,6 +327,16 @@ class PackageConditionsTests(unittest.TestCase):
         api["evaluate"]({"type": "schema", "key": "s"}, callback)
         self.assertEqual(wrong, [])
 
+    def test_comparisons_a_package_makes_up_are_prepared_in_a_bounded_cache(self) -> None:
+        f, api, diagnostics = self.setup_api()
+        for index in range(1500):
+            self.assertTrue(api["match_conditions"]([{"attribute": "country", "operator": "equals", "value": "nl", "regexFlags": str(index)}], {}))
+        self.assertEqual(len(f.datafile.prepared_conditions), 0)
+        self.assertLessEqual(len(f.datafile.package_prepared_conditions), 1000)
+        # A comparison that cannot be answered still warns and does not match.
+        self.assertFalse(api["match_conditions"]([{"attribute": "country", "operator": "semverEquals", "value": "1.0.0"}], {}))
+        self.assertEqual(codes(diagnostics), ["condition_match_error"])
+
     def test_readers_stay_with_the_package(self) -> None:
         seen = []
         datafile = {"schemaVersion": "4", "revision": "1", "segments": {}, "features": {
