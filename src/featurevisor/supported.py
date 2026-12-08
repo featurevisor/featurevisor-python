@@ -26,11 +26,9 @@ OPERATORS = frozenset((
 ))
 
 # The keys each kind of comparison may have.
-_KEYS = {
-    "attribute": frozenset(("attribute", "operator", "value", "valueFrom", "regexFlags")),
-    "variable": frozenset(("variable", "feature", "path", "operator", "value", "valueFrom", "regexFlags")),
-    "feature": frozenset(("feature", "enabled", "variation")),
-}
+_ATTRIBUTE_KEYS = frozenset(("attribute", "operator", "value", "valueFrom", "regexFlags"))
+_VARIABLE_KEYS = frozenset(("variable", "feature", "path", "operator", "value", "valueFrom", "regexFlags"))
+_FEATURE_KEYS = frozenset(("feature", "enabled", "variation"))
 
 # What valueFrom reads, with the keys each source takes.
 _SOURCES = {
@@ -44,8 +42,6 @@ _READER_KEYS = frozenset(("operator", "value", "valueFrom", "regexFlags"))
 
 _NONE: frozenset[str] = frozenset()
 _GROUPS = ("and", "or", "not")
-# The kind of a comparison is the first of these it has, so {feature, variable} is a variable comparison.
-_KINDS = ("attribute", "variable", "feature")
 # {feature, variable} reads a feature's variable, so "feature" decides first.
 _SOURCE_KINDS = ("feature", "attribute", "variable")
 
@@ -57,9 +53,10 @@ def _first_key(record: dict[Any, Any], names: tuple[str, ...], readers: Mapping[
             return name
     found: Any = None
     if readers:
-        for key in record:
-            if key in readers and (found is None or str(key) < str(found)):
-                found = key
+        # A package has few readers, so walking them is cheaper than walking the record.
+        for name in readers:
+            if name in record and (found is None or str(name) < str(found)):
+                found = name
     return found
 
 
@@ -84,23 +81,45 @@ def find_unsupported_condition(conditions: Any, readers: Mapping[str, Any] | Non
     caller answers, such as "input"."""
     if isinstance(conditions, list):
         for item in conditions:
+            if isinstance(item, dict):
+                # An attribute compared with a value, the most common leaf, is known
+                # without a call when every key and its operator are.
+                if "attribute" in item and "valueFrom" not in item and _ATTRIBUTE_KEYS.issuperset(item):
+                    operator = item.get("operator")
+                    if not isinstance(operator, str) or operator in OPERATORS:
+                        continue
+            elif not isinstance(item, list):
+                continue
             found = find_unsupported_condition(item, readers)
             if found is not None:
                 return found
         return None
     if not isinstance(conditions, dict):
         return None
-    for group in _GROUPS:
-        if group in conditions:
-            other = _unknown_key(conditions, _NONE, group)
-            return f"key {other}" if other is not None else find_unsupported_condition(conditions[group], readers)
-    kind = _first_key(conditions, _KINDS, readers)
-    if kind is None:
-        return f"comparison {_record_keys(conditions)}"
-    known = _KEYS.get(kind) if isinstance(kind, str) else None
-    other = _unknown_key(conditions, known) if known is not None else _unknown_key(conditions, _READER_KEYS, kind)
-    if other is not None:
-        return f"key {other}"
+    # Comparisons first, as they are most of what conditions hold. Something beside
+    # a group is unknown whichever is found first, only its description differs.
+    own: Any = None
+    if "attribute" in conditions:
+        known = _ATTRIBUTE_KEYS
+    elif "variable" in conditions:
+        known = _VARIABLE_KEYS
+    elif "feature" in conditions:
+        known = _FEATURE_KEYS
+    else:
+        for group in _GROUPS:
+            if group in conditions:
+                if len(conditions) > 1:
+                    return f"key {_unknown_key(conditions, _NONE, group)}"
+                return find_unsupported_condition(conditions[group], readers)
+        own = _first_key(conditions, (), readers)
+        if own is None:
+            return f"comparison {_record_keys(conditions)}"
+        known = _READER_KEYS
+    # The set compares every key in one call, and only a key it does not list is named.
+    if not known.issuperset(conditions):
+        other = _unknown_key(conditions, known, own)
+        if other is not None:
+            return f"key {other}"
     operator = conditions.get("operator")
     if isinstance(operator, str) and operator not in OPERATORS:
         return f"operator {operator}"

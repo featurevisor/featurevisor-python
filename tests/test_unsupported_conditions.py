@@ -56,7 +56,10 @@ class FindUnsupportedConditionTests(unittest.TestCase):
             # Keys are named in sorted order, whatever order the mapping was built in.
             ({**DUTCH, "z": 1, "b": 2}, "key b"),
             ({"z": 1, **DUTCH, "b": 2}, "key b"),
-            ({"and": [DUTCH], "attribute": "x"}, "key attribute"),
+            # A comparison is found before a group, so the group's key is the one named.
+            ({"and": [DUTCH], "attribute": "x"}, "key and"),
+            ({"and": [DUTCH], "or": [DUTCH]}, "key or"),
+            ({"not": [DUTCH], "and": []}, "key not"),
             ({"feature": "f", "operator": "equals"}, "key operator"),
             ({"feature": "f", "valueFrom": {"attribute": "x"}}, "key valueFrom"),
             ({**DUTCH, "valueFrom": {"session": "x"}}, "valueFrom session"),

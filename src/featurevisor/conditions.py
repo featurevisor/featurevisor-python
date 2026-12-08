@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from .compare_versions import compare_versions
@@ -74,17 +74,13 @@ class _PreparedCondition:
     operator: Any
     value: Any
     regex_flags: Any
-    # What valueFrom reads: _LITERAL without one, _ATTRIBUTE for an attribute, read
-    # through from_attribute and from_path, and _ELSEWHERE for anything only the
-    # instance reads, such as a variable.
-    reads: int = 0
-    from_attribute: str | None = None
-    from_path: tuple[str, ...] | None = None
+    # What valueFrom reads: None without one, an attribute and its dotted parts as a
+    # pair, or _ELSEWHERE for anything only the instance reads, such as a variable.
+    # One field, so a comparison with a literal costs no more to prepare than before.
+    other: Any = None
 
 
-_LITERAL = 0
-_ATTRIBUTE = 1
-_ELSEWHERE = 2
+_ELSEWHERE = object()
 
 
 def reads_attribute(source: Any) -> bool:
@@ -106,32 +102,26 @@ def prepare_conditions(conditions: Any) -> Any:
         return conditions
     if "attribute" in conditions:
         attribute = conditions.get("attribute")
-        reads, from_attribute = _LITERAL, None
-        if "valueFrom" in conditions:
-            source = conditions["valueFrom"]
-            reads = _ATTRIBUTE if reads_attribute(source) else _ELSEWHERE
-            from_attribute = source["attribute"] if reads == _ATTRIBUTE else None
-        return _PreparedCondition(
-            source=conditions,
-            attribute=attribute if isinstance(attribute, str) else None,
-            path=_split(attribute),
-            operator=conditions.get("operator"),
-            value=conditions.get("value"),
-            regex_flags=conditions.get("regexFlags", ""),
-            reads=reads,
-            from_attribute=from_attribute,
-            from_path=_split(from_attribute),
+        prepared = _PreparedCondition(
+            conditions,
+            attribute if isinstance(attribute, str) else None,
+            tuple(attribute.split(".")) if isinstance(attribute, str) and "." in attribute else None,
+            conditions.get("operator"),
+            conditions.get("value"),
+            conditions.get("regexFlags", ""),
         )
+        if "valueFrom" not in conditions:
+            return prepared
+        source = conditions["valueFrom"]
+        if not reads_attribute(source):
+            return replace(prepared, other=_ELSEWHERE)
+        other = source["attribute"]
+        return replace(prepared, other=(other, tuple(other.split(".")) if "." in other else None))
     for operator in ("and", "or", "not"):
         items = conditions.get(operator)
         if isinstance(items, list):
             return _PreparedConditionGroup(operator, tuple(prepare_conditions(item) for item in items))
     return conditions
-
-
-def _split(attribute: Any) -> tuple[str, ...] | None:
-    """A dotted attribute's parts, or None for a name without dots, which is read directly."""
-    return tuple(attribute.split(".")) if isinstance(attribute, str) and "." in attribute else None
 
 
 def _binary64(number: int | float) -> float:
@@ -235,8 +225,21 @@ def prepared_condition_is_matched(
 ) -> bool:
     if condition.attribute is None:
         return False
-    context_value = _read_context(context, condition.attribute, condition.path)
-    if condition.reads == _LITERAL:
+    # Read inline, as this runs for every attribute comparison of a cached evaluation.
+    context_value: Any
+    if condition.path is None:
+        context_value = context.get(condition.attribute, MISSING)
+    else:
+        context_value = context
+        for part in condition.path:
+            if not isinstance(context_value, dict):
+                context_value = MISSING
+                break
+            context_value = context_value.get(part, MISSING)
+            if context_value is MISSING:
+                break
+    other = condition.other
+    if other is None:
         return _value_is_matched(
             context_value,
             condition.operator,
@@ -245,13 +248,9 @@ def prepared_condition_is_matched(
             get_regex,
         )
     # Two attributes compared. Anything else on the other side is read by the instance.
-    if condition.from_attribute is None:
+    if other is _ELSEWHERE:
         return False
-    return reads_are_matched(
-        context_value,
-        _read_context(context, condition.from_attribute, condition.from_path),
-        condition.operator,
-    )
+    return reads_are_matched(context_value, _read_context(context, other[0], other[1]), condition.operator)
 
 
 # Operators that match when only the other side of a comparison is missing.
