@@ -77,14 +77,17 @@ def normalize_entity(kind: str, key: str, value: dict[str, Any], legacy: bool = 
             features = features if isinstance(features, list) else [features]
             if features:
                 parts.append([legacy_expression(item, True) for item in features])
-        if any(isinstance(part, InvalidConditions) for part in parts):
-            result["conditions"] = InvalidConditions({"or": []})
-        elif len(parts) == 1:
+        # One part, failed conditions included, is kept as it is. Only several are
+        # looked through, so most entries make no generator.
+        if len(parts) == 1:
             result["conditions"] = parts[0]
         elif parts:
-            result["conditions"] = [leaf for part in parts for leaf in
-                                    (part if isinstance(part, list) and part else
-                                     [{"and": []}] if part == [] else [part])]
+            if any(isinstance(part, InvalidConditions) for part in parts):
+                result["conditions"] = InvalidConditions({"or": []})
+            else:
+                result["conditions"] = [leaf for part in parts for leaf in
+                                        (part if isinstance(part, list) and part else
+                                         [{"and": []}] if part == [] else [part])]
         return result
 
     def with_overrides(entry):
