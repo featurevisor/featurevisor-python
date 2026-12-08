@@ -17,7 +17,7 @@ class ConditionsValueFromConformanceTests(unittest.TestCase):
 
     def test_fixture_version(self) -> None:
         self.assertEqual(FIXTURE["version"], 1)
-        self.assertEqual(len(FIXTURE["cases"]), 80)
+        self.assertEqual(len(FIXTURE["cases"]), 81)
         self.assertEqual({case["group"] for case in FIXTURE["cases"]}, {"unsupported", "attribute", "variable", "feature", "known"})
 
     def test_every_case(self) -> None:
