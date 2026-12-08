@@ -42,6 +42,7 @@ _READER_KEYS = frozenset(("operator", "value", "valueFrom", "regexFlags"))
 
 _NONE: frozenset[str] = frozenset()
 _GROUPS = ("and", "or", "not")
+_GROUP_KEYS = frozenset(_GROUPS)
 # {feature, variable} reads a feature's variable, so "feature" decides first.
 _SOURCE_KINDS = ("feature", "attribute", "variable")
 
@@ -80,11 +81,26 @@ def find_unsupported_condition(conditions: Any, readers: Mapping[str, Any] | Non
     if isinstance(conditions, list):
         for item in conditions:
             if isinstance(item, dict):
-                # An attribute compared with a value, the most common leaf, is known
-                # without a call when every key and its operator are.
-                if "attribute" in item and "valueFrom" not in item and _ATTRIBUTE_KEYS.issuperset(item):
-                    operator = item.get("operator")
-                    if not isinstance(operator, str) or operator in OPERATORS:
+                if "attribute" in item:
+                    # An attribute compared with a value, the most common leaf, is known
+                    # without a call when it has exactly those keys and a known operator,
+                    # or, without valueFrom, when every key and its operator are known.
+                    if len(item) == 3 and "operator" in item and "value" in item:
+                        operator = item["operator"]
+                        if type(operator) is str and operator in OPERATORS:
+                            continue
+                    elif "valueFrom" not in item and _ATTRIBUTE_KEYS.issuperset(item):
+                        operator = item.get("operator")
+                        if not isinstance(operator, str) or operator in OPERATORS:
+                            continue
+                elif len(item) == 1:
+                    # A group with nothing beside it is checked as what it holds, here,
+                    # without a call for the group itself.
+                    (name,) = item
+                    if name in _GROUP_KEYS:
+                        found = find_unsupported_condition(item[name], readers)
+                        if found is not None:
+                            return found
                         continue
             elif not isinstance(item, list):
                 continue
@@ -113,8 +129,17 @@ def find_unsupported_condition(conditions: Any, readers: Mapping[str, Any] | Non
         if own is None:
             return f"comparison {_record_keys(conditions)}"
         known = _READER_KEYS
-    # The set compares every key in one call, and only a key it does not list is named.
-    if not known.issuperset(conditions):
+    if own is None:
+        # The set compares every key in one call, and only a key it does not list is named.
+        if not known.issuperset(conditions):
+            other = _unknown_key(conditions, known)
+            if other is not None:
+                return f"key {other}"
+    elif not (len(conditions) == 3 and "operator" in conditions and "value" in conditions
+              and own != "operator" and own != "value"):
+        # A reader's own key is not among the keys every reader takes, so the set cannot
+        # list them all. Its usual leaf, the key, an operator and a value, holds nothing
+        # else, and any other is walked.
         other = _unknown_key(conditions, known, own)
         if other is not None:
             return f"key {other}"

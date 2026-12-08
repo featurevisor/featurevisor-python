@@ -11,6 +11,10 @@ UNKNOWN_OPERATOR = {"attribute": "country", "operator": "equalsIgnoringCase", "v
 DUTCH = {"attribute": "country", "operator": "equals", "value": "nl"}
 
 
+class Built(dict):
+    """A mapping built in code rather than parsed."""
+
+
 def flag(rule, **extra):
     return {"bucketBy": "userId", "traffic": [
         {"key": "subject", "conditions": rule, "percentage": 100000},
@@ -87,6 +91,73 @@ class FindUnsupportedConditionTests(unittest.TestCase):
         self.assertEqual(find_unsupported_condition({"input": "a", "path": ["x"], "operator": "equals"}, readers), "key path")
         self.assertEqual(find_unsupported_condition({"input": "a", "operator": "equals", "valueFrom": {"input": "b", "path": []}}, readers), "valueFrom input,path")
         self.assertEqual(find_unsupported_condition({"input": "a", "operator": "equals", "valueFrom": {"input": 1}}, readers), "valueFrom input")
+        # A reader's usual leaf, its key, an operator and a value, is known without a walk
+        # of its keys, and answers as the walk does, whatever the readers are named.
+        self.assertIsNone(find_unsupported_condition({"input": "a", "operator": "equals", "value": 1}, readers))
+        self.assertIsNone(find_unsupported_condition(Built({"value": 1, "input": "a", "operator": "equals"}), readers))
+        self.assertEqual(find_unsupported_condition({"input": "a", "operator": "bogus", "value": 1}, readers), "operator bogus")
+        self.assertIsNone(find_unsupported_condition({"input": "a", "operator": 5, "value": 1}, readers))
+        self.assertEqual(find_unsupported_condition({"input": "a", "operator": "equals", "scale": 1}, readers), "key scale")
+        self.assertEqual(find_unsupported_condition({"input": "a", "value": 1, "scale": 1}, readers), "key scale")
+        session = {"session": "a", "operator": "equals", "value": 1}
+        for names, construct in ((("operator",), "key session"), (("value",), "key session"),
+                                 (("operator", "session"), "key session"), (("session", "value"), None)):
+            with self.subTest(readers=names):
+                named = {name: (lambda path: MISSING) for name in names}
+                self.assertEqual(find_unsupported_condition(session, named), construct)
+
+    def test_leaves_and_groups_in_a_list_answer_as_they_do_alone(self) -> None:
+        # A list checks its common leaves and its groups in place, without the call that
+        # checks an object alone. Both ways must find the same construct, or none.
+        leaves = [
+            DUTCH,
+            Built(DUTCH),
+            {"attribute": "country", "operator": "in", "value": ["nl", "be"]},
+            {"attribute": "userId", "operator": "exists"},
+            {"attribute": "email", "operator": "matches", "value": "^a", "regexFlags": "i"},
+            {"attribute": "total", "operator": "lessThan", "valueFrom": {"attribute": "limit"}},
+            {"attribute": "total", "operator": "lessThan", "valueFrom": {"session": "limit"}},
+            {"attribute": "country", "value": "nl", "caseInsensitive": True},
+            {**DUTCH, "caseInsensitive": True},
+            Built({**DUTCH, "caseInsensitive": True}),
+            UNKNOWN_OPERATOR,
+            Built(UNKNOWN_OPERATOR),
+            # Operators that are not text, hashable or not, answer as before.
+            {"attribute": "country", "operator": 5, "value": "nl"},
+            {"attribute": "country", "operator": None, "value": "nl"},
+            {"attribute": "country", "operator": ["equals"], "value": "nl"},
+            {"attribute": "country", "operator": {"equals": True}, "value": "nl"},
+            {"attribute": "country", "operator": type("Text", (str,), {})("equals"), "value": "nl"},
+            {"attribute": "country", "operator": type("Text", (str,), {})("equalsIgnoringCase"), "value": "nl"},
+            {"attribute": "country", "operator": "equals", "variable": "v"},
+            {"variable": "v", "operator": "equals", "value": 1},
+            {"variable": "v", "operator": "equalsIgnoringCase", "value": 1},
+            {"feature": "f"},
+            {"feature": "f", "operator": "equals"},
+            {"session": "pages", "operator": "greaterThan", "value": 3},
+            {"and": [DUTCH]},
+            {"or": [UNKNOWN_OPERATOR]},
+            {"not": [{"and": [{"or": [DUTCH, {**DUTCH, "z": 1}]}]}]},
+            Built({"not": [UNKNOWN_OPERATOR]}),
+            # A group that holds an object, text or nothing is checked as what it holds.
+            {"not": UNKNOWN_OPERATOR},
+            {"and": DUTCH},
+            {"or": "dutch"},
+            {"and": None},
+            {"and": [DUTCH], "or": [DUTCH]},
+            {"and": [DUTCH], "attribute": "x"},
+            {}, Built(),
+        ]
+        for leaf in leaves:
+            alone = find_unsupported_condition(leaf)
+            for wrapped in ([leaf], [DUTCH, leaf], [[leaf]], {"and": [leaf]}, [{"not": [leaf]}]):
+                with self.subTest(leaf=leaf, wrapped=wrapped):
+                    self.assertEqual(find_unsupported_condition(wrapped), alone)
+        readers = {"input": lambda path: MISSING, "and": lambda path: MISSING}
+        for leaf in ({"input": "a", "operator": "equals", "value": 1}, {"input": "a", "operator": "bogus"},
+                     {"and": [{"input": "a", "operator": "equals"}]}, {"and": "a", "operator": "equals"}):
+            with self.subTest(leaf=leaf, readers=True):
+                self.assertEqual(find_unsupported_condition([leaf], readers), find_unsupported_condition(leaf, readers))
 
 
 class EntityConditionsTests(unittest.TestCase):

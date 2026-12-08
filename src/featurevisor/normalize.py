@@ -41,10 +41,12 @@ def normalize_entity(kind: str, key: str, value: dict[str, Any], legacy: bool = 
     unsupported: list[str] = []
 
     def parse(expression):
-        parsed = expression
-        if isinstance(expression, str) and expression.lstrip()[:1] in ('{', '[', '"'):
+        if isinstance(expression, str):
+            # A segment key or "*", what most rules hold, has nothing to check.
+            if expression.lstrip()[:1] not in ('{', '[', '"'):
+                return expression
             try:
-                parsed = strict_json_loads(expression)
+                expression = strict_json_loads(expression)
             except RecursionError:
                 # Host exhaustion fails the current call and must not cache the entity as invalid.
                 raise
@@ -53,11 +55,13 @@ def normalize_entity(kind: str, key: str, value: dict[str, Any], legacy: bool = 
                                "message": "Error parsing conditions", "originalError": exc,
                                "details": {"conditions": expression, "entityType": kind, "entityKey": key}})
                 return InvalidConditions({"or": []})
-        found = find_unsupported_condition(parsed)
-        if found is None:
-            return parsed
-        unsupported.append(found)
-        return InvalidConditions({"or": []})
+        # Only objects and lists hold comparisons, so only they are checked.
+        if isinstance(expression, (list, dict)):
+            found = find_unsupported_condition(expression)
+            if found is not None:
+                unsupported.append(found)
+                return InvalidConditions({"or": []})
+        return expression
 
     def select(entry, old=False):
         result = {name: item for name, item in entry.items()
