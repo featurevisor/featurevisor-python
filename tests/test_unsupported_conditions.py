@@ -349,23 +349,61 @@ class PackageConditionsTests(unittest.TestCase):
             instance_module.find_unsupported_condition = original
         self.assertEqual(codes(diagnostics), ["condition_unsupported"])
 
-    def test_the_check_cache_never_clears_and_reports_stay_once(self) -> None:
+    def test_memories_start_over_at_their_bounds(self) -> None:
         import featurevisor.instance as instance_module
 
         f, api, diagnostics = self.setup_api()
-        limit = instance_module._PACKAGE_CHECKS_LIMIT
+        names = ("_PACKAGE_PARSES_LIMIT", "_PACKAGE_CHECKS_LIMIT", "_PACKAGE_REPORTS_LIMIT")
+        kept = {name: getattr(instance_module, name) for name in names}
+        checked: list = []
+        original = instance_module.find_unsupported_condition
+
+        def counting(conditions, readers=None):
+            checked.append(conditions)
+            return original(conditions, readers)
+
+        instance_module._PACKAGE_PARSES_LIMIT = 3
         instance_module._PACKAGE_CHECKS_LIMIT = 3
+        instance_module._PACKAGE_REPORTS_LIMIT = 2
+        instance_module.find_unsupported_condition = counting
         try:
-            texts = [json.dumps([{**UNKNOWN_OPERATOR, "value": str(index)}]) for index in range(6)]
-            for _ in range(2):
-                for text in texts:
-                    self.assertFalse(api["match_conditions"](text, {}, {"type": "schema", "key": "signUp"}))
-            self.assertEqual(len(f._package_checks), 3)
+            def match(conditions, key="signUp"):
+                self.assertFalse(api["match_conditions"](conditions, {}, {"type": "schema", "key": key}))
+                # No memory ever holds more than its bound.
+                self.assertLessEqual(len(f._package_conditions), 3)
+                self.assertLessEqual(len(f._package_checks), 3)
+                self.assertLessEqual(len(f._package_reports), 2)
+
+            def reported():
+                return [item["details"]["construct"] for item in diagnostics]
+
+            # Six constructs, each new, each report, past every bound.
+            texts = [json.dumps([{**UNKNOWN_OPERATOR, "operator": f"op{index}"}]) for index in range(6)]
+            for text in texts:
+                match(text)
+            self.assertEqual(reported(), [f"operator op{index}" for index in range(6)])
+            # A construct still remembered never reports again, however often it is matched,
+            # and its text is checked once, a check costing one lookup after that.
+            diagnostics.clear()
+            checked.clear()
+            for _ in range(5):
+                match(texts[5])
+            self.assertEqual(reported(), [])
+            self.assertEqual(len(checked), 0)
+            # Once the reports have started over, one forgotten reports again, once per cycle.
+            for _ in range(3):
+                match(texts[0])
+            self.assertEqual(reported(), ["operator op0"])
+            # Objects are checked by identity and start over at the same bound.
+            objects = [[{**UNKNOWN_OPERATOR, "operator": "op0"}] for _ in range(5)]
+            diagnostics.clear()
+            for item in objects:
+                match(item, key="register")
+            self.assertEqual(reported(), ["operator op0"])
         finally:
-            instance_module._PACKAGE_CHECKS_LIMIT = limit
-        # The report key holds no conditions text, so one construct for one entry is reported once.
-        self.assertEqual(codes(diagnostics), ["condition_unsupported"])
-        self.assertEqual(len(f._package_reports), 1)
+            for name, value in kept.items():
+                setattr(instance_module, name, value)
+            instance_module.find_unsupported_condition = original
 
     def test_a_segment_failing_closed_fails_the_whole_block(self) -> None:
         _, api, _ = self.setup_api({"schemaVersion": "4", "revision": "1", "segments": {

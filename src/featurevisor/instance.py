@@ -27,11 +27,13 @@ from .types import DatafileContent, LogLevel
 
 empty_datafile: DatafileContent = {"schemaVersion": "2", "revision": "unknown", "segments": {}, "features": {}, "variables": {}}
 
-# Bounds the package checks kept for conditions a package makes up at run time.
-# Past it, new conditions are checked on each call. Reports are kept apart, so no
-# construct is reported twice, and nothing is cleared until the datafile changes,
-# which also lets go of the objects the checks keep.
+# Bounds on what a package's conditions keep, since a package may make up conditions
+# at run time: parsed texts, checks and reports. A memory that reaches its bound is
+# cleared and starts over, as JavaScript's do, so a construct reports again at most
+# once per cycle, and one not seen before always reports. A new datafile clears them all.
+_PACKAGE_PARSES_LIMIT = 1000
 _PACKAGE_CHECKS_LIMIT = 4096
+_PACKAGE_REPORTS_LIMIT = 1000
 
 
 def _value_at_path(value: Any, path: Any) -> Any:
@@ -93,7 +95,8 @@ class Featurevisor:
         # given as objects their id: the conditions, kept so an id cannot be reused while
         # its check is, and the construct, or "" when it knows them all.
         self._package_checks: dict[tuple[Any, str], tuple[Any, str]] = {}
-        # The constructs reported for each entry and set of readers, so each is reported once per datafile.
+        # The constructs reported for each entry and set of readers, so each is reported
+        # once per datafile, or once per cycle past the bound.
         self._package_reports: set[tuple[Any, ...]] = set()
         self._package_reports_lock = Lock()
         self._datafile_lock = Lock()
@@ -937,7 +940,7 @@ class Featurevisor:
                         return False
                     # Text a package makes up at run time cannot grow the cache without bound.
                     # It holds parses, not reports, so a clear costs nothing visible.
-                    if len(self._package_conditions) >= 1000:
+                    if len(self._package_conditions) >= _PACKAGE_PARSES_LIMIT:
                         self._package_conditions.clear()
                     self._package_conditions[conditions] = parsed
                 text = conditions
@@ -953,8 +956,8 @@ class Featurevisor:
     def _package_conditions_unsupported(self, conditions, text, readers, type_, key, dependencies) -> bool:
         """Whether a package's conditions hold a construct neither this SDK nor the
         package's readers know, reported once for each entry, set of readers and
-        construct. Conditions are checked once per text, or object, and set of readers,
-        a check costing one lookup after that."""
+        construct, until the reports start over at their bound. Conditions are checked
+        once per text, or object, and set of readers, a check costing one lookup after that."""
         names = _reader_names(readers)
         check = (text if text is not None else id(conditions), names)
         kept = self._package_checks.get(check)
@@ -962,14 +965,17 @@ class Featurevisor:
             found = kept[1]
         else:
             found = find_unsupported_condition(conditions, readers) or ""
-            if len(self._package_checks) < _PACKAGE_CHECKS_LIMIT:
-                self._package_checks[check] = (conditions, found)
+            if len(self._package_checks) >= _PACKAGE_CHECKS_LIMIT:
+                self._package_checks.clear()
+            self._package_checks[check] = (conditions, found)
         if not found:
             return False
         report = (type_, key, names, found)
         with self._package_reports_lock:
             if report in self._package_reports:
                 return True
+            if len(self._package_reports) >= _PACKAGE_REPORTS_LIMIT:
+                self._package_reports.clear()
             self._package_reports.add(report)
         self.report_diagnostic(unsupported_diagnostic(type_, key, found, dependencies["datafile"].featurevisor_version))
         return True
