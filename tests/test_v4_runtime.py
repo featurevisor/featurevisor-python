@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 from featurevisor import create_featurevisor
+from featurevisor._json import strict_json_loads
 from featurevisor.conditions import MISSING, value_is_matched
 from featurevisor.mutations import apply_variable_operations
 
@@ -218,6 +219,24 @@ class SDKV4RuntimeTests(unittest.TestCase):
         codes = [item.get("code") for item in diagnostics]
         self.assertIn("conditions_parse_error", codes)
         self.assertNotIn("evaluation_error", codes)
+
+    def test_the_kept_strict_decoder_answers_as_json_loads_did(self) -> None:
+        def reject(value):
+            raise ValueError(f"Invalid JSON numeric constant: {value}")
+
+        class Text(str):
+            pass
+
+        for source in ('{"a": [1, 2.5, "x"]}', ' [] ', '"x"', b'{"a": 1}', bytearray(b"[1]"), "﻿{}",
+                       "NaN", "[-Infinity]", "{", '{"a": 1} x', Text('{"b": 2}'), 5, None):
+            answers = []
+            for decode in (strict_json_loads, lambda value: json.loads(value, parse_constant=reject)):
+                try:
+                    answers.append(("value", decode(source)))
+                except Exception as error:
+                    answers.append((type(error), str(error)))
+            with self.subTest(source=source):
+                self.assertEqual(answers[0], answers[1])
 
     def test_accumulation_publishes_one_final_callback_with_metadata(self) -> None:
         observed = []
