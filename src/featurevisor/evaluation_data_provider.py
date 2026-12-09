@@ -12,6 +12,7 @@ from .conditions import (
     normalize_portable_regex,
     prepare_conditions,
     prepared_condition_is_matched,
+    _reads_attribute,
 )
 from .diagnostics import _EvaluationDiagnostics
 from .dependencies import DatafileDependencyIndex
@@ -76,7 +77,7 @@ class _InstanceEvaluationDataProvider:
             if slot is None:
                 slot = self._entity_slots[identity] = _EntitySlot()
             if slot.value is None:
-                slot.value, errors = normalize_entity(kind, key, value)
+                slot.value, errors = normalize_entity(kind, key, value, False, self.featurevisor_version)
             result = self.entity_cache[identity] = slot.value
         # A diagnostic may reenter evaluation or publish another datafile.
         for diagnostic in errors:
@@ -148,10 +149,13 @@ class _InstanceEvaluationDataProvider:
             return None
         operator = "and"
         if isinstance(conditions, dict):
+            if "attribute" in conditions:
+                # A comparison whose other side reads a variable or a feature needs the dependency session.
+                if "valueFrom" in conditions and not _reads_attribute(conditions["valueFrom"]):
+                    return None
+                return prepare_conditions(conditions)
             if "variable" in conditions or "feature" in conditions:
                 return None
-            if "attribute" in conditions:
-                return prepare_conditions(conditions)
             operator = next((name for name in ("and", "or", "not") if name in conditions), "and")
             conditions = conditions.get(operator, [])
         if not isinstance(conditions, list):
@@ -249,6 +253,20 @@ class _InstanceEvaluationDataProvider:
         if isinstance(conditions, list):
             return all(self.all_conditions_are_matched(item, context) for item in conditions)
         return False
+
+    def package_condition_is_matched(self, condition: dict[str, Any], context: Context) -> bool:
+        """An attribute comparison a package passes, matched as it is now. A package may
+        change its conditions between calls, and make them up at run time, so nothing
+        is prepared and kept for it."""
+        try:
+            return condition_is_matched(condition, context, self.get_regex)
+        except Exception as exc:
+            self.diagnostics.warn(str(exc), {
+                "code": "condition_match_error",
+                "originalError": exc,
+                "details": {"condition": copy.deepcopy(condition), "context": context},
+            })
+            return False
 
     def segment_is_matched(self, segment: Segment, context: Context) -> bool:
         return self.all_conditions_are_matched(segment.get("conditions"), context)

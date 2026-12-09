@@ -8,7 +8,8 @@ from featurevisor.evaluation_data_provider import _InstanceEvaluationDataProvide
 from featurevisor.evaluate import EvaluationReason
 from featurevisor.helpers import get_value_by_type
 from featurevisor.diagnostics import _create_evaluation_diagnostics
-from featurevisor.bucketer import get_bucket_key
+from featurevisor.bucketer import get_bucket_key, get_bucketed_number
+from featurevisor.murmurhash import murmurhash_v3
 from featurevisor import create_featurevisor
 
 
@@ -24,7 +25,7 @@ class SDKV3ConformanceTests(unittest.TestCase):
         self.assertEqual(json.dumps({"reason": reason}), '{"reason": "feature_not_found"}')
 
     def test_allocation_and_typed_value_contracts(self) -> None:
-        self.assertEqual(self.fixture["version"], 15)
+        self.assertEqual(self.fixture["version"], 16)
         self.assertEqual(len(self.fixture["conditionCases"]), 189)
         reader = _InstanceEvaluationDataProvider(
             datafile={"schemaVersion": "2", "revision": "conformance", "segments": {}, "features": {}},
@@ -42,6 +43,12 @@ class SDKV3ConformanceTests(unittest.TestCase):
             field_type = "number" if item["type"] == "double" else item["type"]
             actual = get_value_by_type(item["value"], field_type)
             self.assertEqual(actual is not None, item["valid"])
+
+        # MurmurHash3 of each key's UTF-8 bytes under seed 1, and the bucket derived from it.
+        self.assertTrue(self.fixture["bucketedNumbers"])
+        for item in self.fixture["bucketedNumbers"]:
+            self.assertEqual(murmurhash_v3(item["bucketKey"], 1), item["hash"], repr(item["bucketKey"]))
+            self.assertEqual(get_bucketed_number(item["bucketKey"]), item["bucketedNumber"], repr(item["bucketKey"]))
 
         for item in self.fixture["numericBucketKeys"]:
             actual = get_bucket_key(

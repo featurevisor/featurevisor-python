@@ -25,10 +25,18 @@ def _condition_dependencies(expression: Any, sources: dict) -> None:
                 sources[("variable", expression["variable"])] = None
         elif "feature" in expression:
             sources[("feature", expression["feature"])] = None
-        else:
+        elif "attribute" not in expression:
             for operator in ("and", "or", "not"):
                 if operator in expression:
                     _condition_dependencies(expression[operator], sources)
+            return
+        # What a comparison reads through valueFrom is a dependency too.
+        source = expression.get("valueFrom")
+        if isinstance(source, dict):
+            if isinstance(source.get("feature"), str):
+                sources[("feature", source["feature"])] = None
+            elif isinstance(source.get("variable"), str):
+                sources[("variable", source["variable"])] = None
 
 
 def _entity_dependencies(entry: Any, sources: dict) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from ._json import strict_json_loads
+from ._supported import find_unsupported_condition, unsupported_diagnostic
 
 
 class InvalidConditions(dict):
@@ -30,22 +31,37 @@ def legacy_expression(value: Any, features: bool = False) -> Any:
     return value
 
 
-def normalize_entity(kind: str, key: str, value: dict[str, Any], legacy: bool = False):
+def normalize_entity(kind: str, key: str, value: dict[str, Any], legacy: bool = False,
+                     featurevisor_version: str | None = None):
+    """Normalize one definition. Diagnostics are returned so callers can cache before
+    reporting. Conditions holding a construct this SDK does not know become
+    InvalidConditions, so they never match, with one condition_unsupported diagnostic
+    for the definition."""
     errors: list[dict[str, Any]] = []
+    unsupported: list[str] = []
 
     def parse(expression):
-        if not isinstance(expression, str) or expression.lstrip()[:1] not in ('{', '[', '"'):
-            return expression
-        try:
-            return strict_json_loads(expression)
-        except RecursionError:
-            # Host exhaustion fails the current call and must not cache the entity as invalid.
-            raise
-        except Exception as exc:
-            errors.append({"level": "error", "code": "conditions_parse_error",
-                           "message": "Error parsing conditions", "originalError": exc,
-                           "details": {"conditions": expression, "entityType": kind, "entityKey": key}})
-            return InvalidConditions({"or": []})
+        if isinstance(expression, str):
+            # A segment key or "*", what most rules hold, has nothing to check.
+            if expression.lstrip()[:1] not in ('{', '[', '"'):
+                return expression
+            try:
+                expression = strict_json_loads(expression)
+            except RecursionError:
+                # Host exhaustion fails the current call and must not cache the entity as invalid.
+                raise
+            except Exception as exc:
+                errors.append({"level": "error", "code": "conditions_parse_error",
+                               "message": "Error parsing conditions", "originalError": exc,
+                               "details": {"conditions": expression, "entityType": kind, "entityKey": key}})
+                return InvalidConditions({"or": []})
+        # Only objects and lists hold comparisons, so only they are checked.
+        if isinstance(expression, (list, dict)):
+            found = find_unsupported_condition(expression)
+            if found is not None:
+                unsupported.append(found)
+                return InvalidConditions({"or": []})
+        return expression
 
     def select(entry, old=False):
         result = {name: item for name, item in entry.items()
@@ -61,14 +77,17 @@ def normalize_entity(kind: str, key: str, value: dict[str, Any], legacy: bool = 
             features = features if isinstance(features, list) else [features]
             if features:
                 parts.append([legacy_expression(item, True) for item in features])
-        if any(isinstance(part, InvalidConditions) for part in parts):
-            result["conditions"] = InvalidConditions({"or": []})
-        elif len(parts) == 1:
+        # One part, failed conditions included, is kept as it is. Only several are
+        # looked through, so most entries make no generator.
+        if len(parts) == 1:
             result["conditions"] = parts[0]
         elif parts:
-            result["conditions"] = [leaf for part in parts for leaf in
-                                    (part if isinstance(part, list) and part else
-                                     [{"and": []}] if part == [] else [part])]
+            if any(isinstance(part, InvalidConditions) for part in parts):
+                result["conditions"] = InvalidConditions({"or": []})
+            else:
+                result["conditions"] = [leaf for part in parts for leaf in
+                                        (part if isinstance(part, list) and part else
+                                         [{"and": []}] if part == [] else [part])]
         return result
 
     def with_overrides(entry):
@@ -94,6 +113,8 @@ def normalize_entity(kind: str, key: str, value: dict[str, Any], legacy: bool = 
             for name in ("overrides", "overrideProgram"):
                 if name in value:
                     result[name] = [select(step, legacy and name == "overrides") for step in value[name]]
+    if unsupported:
+        errors.append(unsupported_diagnostic(kind, key, unsupported[0], featurevisor_version))
     return result, errors
 
 
@@ -105,7 +126,7 @@ def normalize_datafile(datafile):
             continue
         result[name] = {}
         for key, value in (datafile[name] or {}).items():
-            normalized, diagnostics = normalize_entity(kind, key, value, True)
+            normalized, diagnostics = normalize_entity(kind, key, value, True, datafile.get("featurevisorVersion"))
             result[name][key] = normalized
             errors.extend(diagnostics)
     return result, errors

@@ -74,6 +74,32 @@ class _PreparedCondition:
     operator: Any
     value: Any
     regex_flags: Any
+    # Two attributes compared: the left one and what valueFrom reads, each with its
+    # dotted parts, or _ELSEWHERE for anything only the instance reads, such as a
+    # variable. Such a comparison leaves attribute None, which matching tests first
+    # anyway, so a comparison with a literal pays nothing for valueFrom.
+    reads: Any = None
+
+
+_ELSEWHERE = object()
+
+
+def _reads_attribute(source: Any) -> bool:
+    """Whether a valueFrom reads an attribute, which needs only the context."""
+    return isinstance(source, dict) and isinstance(source.get("attribute"), str)
+
+
+def _prepare_reads(attribute: Any, source: Any) -> Any:
+    """What a comparison of two reads prepares: both attributes with their dotted parts,
+    _ELSEWHERE when valueFrom reads more than the context, or None when the left side
+    is not named by text, which never matches."""
+    if not isinstance(attribute, str):
+        return None
+    if not _reads_attribute(source):
+        return _ELSEWHERE
+    read = source["attribute"]
+    return (attribute, tuple(attribute.split(".")) if "." in attribute else None,
+            read, tuple(read.split(".")) if "." in read else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,13 +116,18 @@ def prepare_conditions(conditions: Any) -> Any:
         return conditions
     if "attribute" in conditions:
         attribute = conditions.get("attribute")
+        if "valueFrom" in conditions:
+            return _PreparedCondition(
+                conditions, None, None, conditions.get("operator"), None, "",
+                _prepare_reads(attribute, conditions["valueFrom"]),
+            )
         return _PreparedCondition(
-            source=conditions,
-            attribute=attribute if isinstance(attribute, str) else None,
-            path=tuple(attribute.split(".")) if isinstance(attribute, str) and "." in attribute else None,
-            operator=conditions.get("operator"),
-            value=conditions.get("value"),
-            regex_flags=conditions.get("regexFlags", ""),
+            conditions,
+            attribute if isinstance(attribute, str) else None,
+            tuple(attribute.split(".")) if isinstance(attribute, str) and "." in attribute else None,
+            conditions.get("operator"),
+            conditions.get("value"),
+            conditions.get("regexFlags", ""),
         )
     for operator in ("and", "or", "not"):
         items = conditions.get(operator)
@@ -175,7 +206,28 @@ def condition_is_matched(condition: dict[str, Any], context: Context, get_regex:
     attribute = condition.get("attribute")
     if not isinstance(attribute, str):
         return False
-    return value_is_matched(get_value_from_context(context, attribute), condition, get_regex)
+    value = get_value_from_context(context, attribute)
+    if "valueFrom" not in condition:
+        return value_is_matched(value, condition, get_regex)
+    # Two attributes compared. Only an attribute is read from the context alone.
+    source = condition["valueFrom"]
+    if not _reads_attribute(source):
+        return False
+    return _reads_are_matched(value, get_value_from_context(context, source["attribute"]), condition.get("operator"))
+
+
+def _read_context(context: Context, attribute: str, path: tuple[str, ...] | None) -> Any:
+    """An attribute from the context, one walk telling missing from null."""
+    if path is None:
+        return context.get(attribute, MISSING)
+    value: Any = context
+    for part in path:
+        if not isinstance(value, dict):
+            return MISSING
+        value = value.get(part, MISSING)
+        if value is MISSING:
+            return MISSING
+    return value
 
 
 def prepared_condition_is_matched(
@@ -184,7 +236,14 @@ def prepared_condition_is_matched(
     get_regex: Callable[[str, str], re.Pattern[str]],
 ) -> bool:
     if condition.attribute is None:
-        return False
+        # Two attributes compared, or an attribute not named by text, which never matches.
+        reads = condition.reads
+        if reads is None or reads is _ELSEWHERE:
+            return False
+        return _reads_are_matched(
+            _read_context(context, reads[0], reads[1]), _read_context(context, reads[2], reads[3]), condition.operator,
+        )
+    # Read inline, as this runs for every attribute comparison of a cached evaluation.
     context_value: Any
     if condition.path is None:
         context_value = context.get(condition.attribute, MISSING)
@@ -206,6 +265,30 @@ def prepared_condition_is_matched(
     )
 
 
+# Operators that match when only the other side of a comparison is missing.
+_NEGATIVES = frozenset(("notEquals", "notIn", "notIncludes", "notIncludesAny", "notContains", "semverNotEquals"))
+# Patterns, which never read their pattern, and operators that take no value, which never compare with a read.
+_NO_READ = frozenset(("matches", "notMatches", "exists", "notExists", "isNull", "notNull", "empty", "notEmpty"))
+
+
+def _no_pattern(pattern: str, flags: str) -> re.Pattern[str]:
+    """What _value_is_matched takes to compile a pattern, for two reads, which never read one."""
+    raise ValueError("a pattern is never read")
+
+
+def _reads_are_matched(value: Any, other: Any, operator: Any) -> bool:
+    """Compares two reads, the left side and what valueFrom reads. A missing side
+    follows one safe rule: no operator matches a missing left side, and with only
+    the other side missing, each negative operator matches as the complement of its
+    positive one. Patterns are never read, and operators that take no value never
+    compare with a read."""
+    if value is MISSING or not isinstance(operator, str) or operator in _NO_READ:
+        return False
+    if other is MISSING:
+        return operator in _NEGATIVES
+    return _value_is_matched(value, operator, other, "", _no_pattern)
+
+
 def value_is_matched(
     context_value: Any,
     condition: dict[str, Any],
@@ -218,6 +301,24 @@ def value_is_matched(
         condition.get("regexFlags", ""),
         get_regex,
     )
+
+
+def _value_or_nothing_is_matched(
+    actual: Any,
+    operator: Any,
+    value: Any,
+    regex_flags: Any,
+    get_regex: Callable[[str, str], re.Pattern[str]],
+) -> bool:
+    """A package's read compared with a value that may be MISSING, as JavaScript compares
+    with undefined: equals matches only an absent read, notEquals only a present one, null
+    included, and every other operator finds nothing to compare with."""
+    if value is MISSING:
+        if operator == "equals":
+            return actual is MISSING
+        if operator == "notEquals":
+            return actual is not MISSING
+    return _value_is_matched(actual, operator, value, regex_flags, get_regex)
 
 
 def _value_is_matched(

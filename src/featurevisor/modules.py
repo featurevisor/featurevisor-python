@@ -9,7 +9,11 @@ DiagnosticHandler = Callable[[dict[str, Any]], None]
 class PackageEvaluationScope:
     """What a package evaluation's callback reads with: the context after every
     module's beforeEvaluation, as a getter's conditions see it, and conditions
-    answered with it in the evaluation's one dependency session."""
+    answered with it in the evaluation's one dependency session.
+
+    Use a scope only inside the callback it is passed to, one call at a time,
+    since its conditions answer in that one session. Separate package
+    evaluations are safe from many threads."""
 
     def __init__(self, context: dict[str, Any], match: Callable[..., bool]) -> None:
         self.context = context
