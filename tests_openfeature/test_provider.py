@@ -470,6 +470,29 @@ class OpenFeatureProviderTest(unittest.TestCase):
         self.assertEqual(result.flag_metadata["revision"], "revision-1")
         self.assertEqual(result.flag_metadata["schemaVersion"], "2")
 
+    def test_shows_a_reason_a_module_answered_as_text_and_resolves_one_it_left_out(self):
+        def answer(evaluation, options):
+            if evaluation.get("variableKey") == "title":
+                return {**evaluation, "reason": "from_a_module"}
+            if evaluation.get("variableKey") == "count":
+                return {key: value for key, value in evaluation.items() if key != "reason"}
+            return evaluation
+
+        featurevisor = create_featurevisor({"datafile": datafile(), "logLevel": "fatal",
+                                            "modules": [{"name": "answers", "afterEvaluation": answer}]})
+        provider = FeaturevisorOpenFeatureProvider(featurevisor=featurevisor)
+
+        title = provider.resolve_string_details("checkout:title", "fallback", EvaluationContext(targeting_key="u"))
+        count = provider.resolve_integer_details("checkout:count", 0, EvaluationContext(targeting_key="u"))
+
+        self.assertEqual((title.value, title.reason, title.error_code), ("Hello", Reason.DEFAULT, None))
+        self.assertEqual(title.flag_metadata["featurevisorReason"], "from_a_module")
+        self.assertIs(type(title.flag_metadata["featurevisorReason"]), str)
+        self.assertEqual((count.value, count.reason, count.error_code), (3, Reason.DEFAULT, None))
+        self.assertNotIn("featurevisorReason", count.flag_metadata)
+        allocated = provider.resolve_string_details("checkout:variation", "fallback", EvaluationContext(targeting_key="u"))
+        self.assertIs(type(allocated.flag_metadata["featurevisorReason"]), str)
+
     def test_includes_all_metadata_and_selected_variant(self):
         featurevisor = create_featurevisor({"datafile": datafile(), "logLevel": "fatal"})
         provider = FeaturevisorOpenFeatureProvider(featurevisor=featurevisor)

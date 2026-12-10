@@ -88,7 +88,7 @@ class ModuleConditionsTests(unittest.TestCase):
         self.assertTrue(api["match_conditions"]([{"feature": "paid"}], {}, {"type": "schema", "key": "signUp"}))
         self.assertEqual(seen, [{"featureKey": "paid", "dependencyOf": {"type": "schema", "key": "signUp"}}])
 
-    def test_evaluate_runs_the_modules_for_the_entry_as_a_getter_does_and_answers_in_one_session(self) -> None:
+    def test_read_runs_the_modules_for_the_entry_as_a_getter_does_and_answers_in_one_session(self) -> None:
         before = []
         after = []
 
@@ -103,7 +103,7 @@ class ModuleConditionsTests(unittest.TestCase):
             return evaluation
 
         api, _ = self.setup_api([{"name": "geo", "beforeEvaluation": geo_before, "afterEvaluation": geo_after}])
-        result = api["evaluate"](
+        result = api["read"](
             {"type": "schema", "key": "signUp", "context": {"country": "de"}},
             lambda scope: {
                 "country": scope.context["country"],
@@ -127,7 +127,7 @@ class ModuleConditionsTests(unittest.TestCase):
         self.assertFalse(api["match_conditions"]({"input": "x", "operator": "equals", "value": 1}, {}, {"readers": {"input": broken}}))
         self.assertEqual(diagnostics, ["evaluation_error"])
 
-    def test_evaluate_without_a_before_evaluation_module_answers_in_one_session(self) -> None:
+    def test_read_without_a_before_evaluation_module_answers_in_one_session(self) -> None:
         after = []
         api, diagnostics = self.setup_api([{
             "name": "reads",
@@ -136,7 +136,7 @@ class ModuleConditionsTests(unittest.TestCase):
             ),
         }])
 
-        result = api["evaluate"]({"type": "schema", "key": "signUp"}, lambda scope: [
+        result = api["read"]({"type": "schema", "key": "signUp"}, lambda scope: [
             scope.match_conditions([{"feature": "paid"}]),
             scope.match_conditions("payingDutch"),
         ])

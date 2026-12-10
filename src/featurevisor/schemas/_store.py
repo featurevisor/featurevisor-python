@@ -61,9 +61,16 @@ class Store(Resolver):
             remove = f.add_module(FeaturevisorModule({"setup": api.update}))
         self._holds_name = takes_name
         self._remove = remove
-        if "get_entry" not in api or "evaluate" not in api:
+        if "get_entry" not in api:
             self.close()
-            raise RuntimeError("featurevisor.schemas needs a featurevisor whose modules can read datafile sections.")
+            raise RuntimeError("featurevisor.schemas needs a featurevisor whose modules can read datafile sections, "
+                               "4.1.0 or later.")
+        # Validations answer through every module phase since the evaluation contract, which
+        # renamed the earlier evaluate to read, so a featurevisor from before has no read.
+        if "read" not in api:
+            self.close()
+            raise RuntimeError("featurevisor.schemas needs a featurevisor whose modules answer package evaluations, "
+                               "4.3.0 or later.")
         self.api = api
         # A new datafile starts the compiled maps again, whether or not its revision changed.
         self._stops.append(f.on("datafile_set", lambda _details: self._rotate()))
@@ -152,14 +159,50 @@ class Store(Resolver):
             self._mutated[key] = (node, rules)
         return rules
 
-    def evaluate(self, schema: str, context: dict[str, Any] | None, callback: Callable[[dict[str, Any], Any], Any]) -> Any:
-        """Runs the callback in the schema's package evaluation, so modules see it as they
-        see a getter, and its conditions read the context they leave. Conditions read
-        through the SDK, so a segment means in a schema what it means in a flag."""
-        return self.api["evaluate"](
+    def read(self, schema: str, context: dict[str, Any] | None, callback: Callable[[dict[str, Any], Any], Any]) -> Any:
+        """Runs the callback in a read of the schema, as a getter runs a flag's: modules'
+        beforeEvaluation sees {"type": "schema", "key": ..., "context": ...}, and every
+        condition reads the context they leave, so a segment means in a schema what it means
+        in a flag. Nothing is observed, for what answers nothing on its own, such as a
+        field's description."""
+        return self.api["read"](
             {"type": "schema", "key": schema, "context": context or {}},
             lambda scope: callback(scope.context, lambda conditions, reader: scope.match_conditions(conditions, {"input": reader})),
         )
+
+    def evaluate(self, schema: str, context: dict[str, Any] | None,
+                 callback: Callable[[dict[str, Any], Any], dict[str, Any]]) -> dict[str, Any]:
+        """Runs the callback in the schema's evaluation, through every module phase, as read
+        does and then afterEvaluation and observeEvaluation, so modules see the validation.
+        The callback answers the reason and details. A condition that fails, such as one
+        reading a dependency cycle, makes the answer error, while an error of the
+        application's own that the callback raises, such as a translator's, is raised again
+        once modules have seen the evaluation fail."""
+        condition_failed = False
+        thrown: Exception | None = None
+
+        def answer(scope: Any) -> dict[str, Any]:
+            nonlocal thrown
+
+            def match(conditions: Any, reader: Any) -> bool:
+                nonlocal condition_failed
+                try:
+                    return scope.match_conditions(conditions, {"input": reader})
+                except Exception:
+                    condition_failed = True
+                    raise
+
+            try:
+                return callback(scope.context, match)
+            except Exception as error:
+                if not condition_failed:
+                    thrown = error
+                raise
+
+        evaluation = self.api["evaluate"]({"type": "schema", "key": schema, "context": context or {}}, answer)
+        if thrown is not None:
+            raise thrown
+        return evaluation
 
     def _once(self, key: str) -> bool:
         """Whether a diagnostic is new for the datafile of this revision, which forgets the earlier ones."""

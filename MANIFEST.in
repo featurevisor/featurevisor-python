@@ -3,3 +3,4 @@ include README.md
 recursive-include conformance *.json
 recursive-include tests *.py
 recursive-include tests_openfeature *.py
+include RELEASE_NOTES.md

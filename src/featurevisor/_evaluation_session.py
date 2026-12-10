@@ -2,8 +2,14 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import decimal
+import enum
 import math
+import uuid
+from array import array
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from contextlib import contextmanager
+from operator import itemgetter
 from typing import Any, Iterator
 
 
@@ -18,46 +24,195 @@ class DependencySnapshot(dict[str, Any]):
 
 
 _UNSUPPORTED = object()
+# Values a snapshot can share, since nothing can change them.
+_IMMUTABLE = (str, int, float, bool, type(None))
 
 
-def _fingerprint(value: Any, active: set[int] | None = None) -> Any:
-    if value is None:
-        return ("null",)
-    if isinstance(value, bool):
-        return ("boolean", value)
-    if isinstance(value, (int, float)):
-        if isinstance(value, float) and not math.isfinite(value):
-            return _UNSUPPORTED
-        if isinstance(value, float) and value == 0 and math.copysign(1.0, value) < 0:
-            return ("number", "negative-zero")
+# The most values a context's memo key walks: past it, the memo is off for that read, so a large
+# context costs a length check rather than a walk, and a dependency read twice is evaluated twice.
+MEMO_VALUES_LIMIT = 10_000
+
+
+class _Walk:
+    """One fingerprint's walk: the values it may still read, and the containers it is inside."""
+
+    __slots__ = ("remaining", "active")
+
+    def __init__(self) -> None:
+        self.remaining = MEMO_VALUES_LIMIT
+        self.active: set[int] = set()
+
+
+def _number(value: float) -> Any:
+    # NaN is the one value not equal to itself, so it and the infinities are keyed by text,
+    # and -0.0, which equals 0.0, apart from it, so such a context keeps its memo. -0.0
+    # costs at most one more evaluation, never a wrong answer.
+    if not math.isfinite(value):
+        return ("number", "nan" if value != value else "infinity" if value > 0 else "-infinity")
+    if value == 0 and math.copysign(1.0, value) < 0:
+        return ("number", "negative-zero")
+    return ("float", value)
+
+
+def _fingerprint(value: Any, walk: _Walk | None = None) -> Any:
+    # Exact types first, the ones a context mostly holds. A subclass, such as a text enum,
+    # equals its base's value yet may read differently, so it is keyed with its class below.
+    kind = type(value)
+    if kind is str:
+        return ("string", value)
+    if kind is int:
         # Modules can distinguish Python integers from floats even when the
         # comparison operators deliberately treat their numeric values equally.
-        return ("float" if isinstance(value, float) else "integer", value)
+        return ("integer", value)
+    if kind is bool:
+        return ("boolean", value)
+    if kind is float:
+        return _number(value)
+    if value is None:
+        return _NULL
+    if kind is dict or kind is list or kind is tuple:
+        return _collection(value, _Walk() if walk is None else walk)
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        # Aware and naive alike: an aware one's text carries its offset, after its fold.
+        # A time zone that cannot answer leaves the memo off rather than failing the read.
+        try:
+            return (kind, value.isoformat())
+        except (OverflowError, ValueError, TypeError):
+            return _UNSUPPORTED
+    # Values a context often holds that never change, keyed by their type and value, a
+    # Decimal by its text, since Decimal("NaN") is not equal to itself. An enum is keyed
+    # by its class, since a text or number enum equals its value but reads as its name.
+    if isinstance(value, (uuid.UUID, enum.Enum, dt.timedelta)):
+        return (kind, value)
+    if isinstance(value, decimal.Decimal):
+        return (decimal.Decimal, str(value))
+    # Other subclasses of text and numbers, such as numpy's float64, keyed with their class
+    # and their base's value, since what a condition reads of one, such as the text bucketing
+    # makes of it, may differ from its base's.
     if isinstance(value, str):
-        return ("string", value)
-    if isinstance(value, (dt.datetime, dt.date)):
-        return (type(value).__name__, value.isoformat())
-    if not isinstance(value, (dict, list, tuple)):
+        return (kind, str.__str__(value))
+    if isinstance(value, int):
+        return (kind, int.__int__(value))
+    if isinstance(value, float):
+        return (kind, _number(float.__float__(value)))
+    if isinstance(value, (bytes, bytearray)):
+        return (kind, bytes(value))
+    if isinstance(value, (dict, list, tuple)):
+        return _collection(value, _Walk() if walk is None else walk)
+    # Any other collection, such as a read only or custom mapping, a deque or a set, which the
+    # conditions read as nothing but modules may read, keys the memo by its type and content.
+    # One whose walk raises leaves the memo off rather than failing the read.
+    if isinstance(value, (Mapping, Sequence, AbstractSet)):
+        try:
+            return _collection(value, _Walk() if walk is None else walk)
+        except RecursionError:
+            raise
+        except Exception:  # noqa: BLE001
+            return _UNSUPPORTED
+    return _UNSUPPORTED
+
+
+_NULL = ("null",)
+# Values no value of another of these types equals, so a run of them keys as itself.
+_SCALARS = frozenset({str, int, bool, type(None)})
+_TEXT = frozenset({str})
+_FLOATS = frozenset({float})
+
+
+def _first(pair: tuple[Any, Any]) -> Any:
+    return pair[0]
+
+
+def _first_text(pair: tuple[Any, Any]) -> str:
+    return repr(pair[0])
+
+
+def _packed(values: Any, kinds: set[type]) -> Any:
+    """The key of values whose types are a mix of text, whole numbers, booleans and None, or
+    floats alone, read in C without a call per value: values of one plain type as they are,
+    a mix of them with each one's type, since True equals 1, and floats by their bits, which
+    tell -0.0 and each NaN apart. Most of a large context, a list of ids, a map of names or a
+    list of small records, keys so."""
+    if len(kinds) == 1:
+        kind = next(iter(kinds))
+        return (float, array("d", values).tobytes()) if kind is float else (kind, tuple(values))
+    return (tuple(map(type, values)), tuple(values))
+
+
+def _collection(value: Any, walk: _Walk) -> Any:
+    # Counted before reading any of it, so a context past the bound is given up at once.
+    walk.remaining -= len(value)
+    if walk.remaining < 0:
         return _UNSUPPORTED
-    active = set() if active is None else active
+    # The conditions read inside a dict and nothing else, so other mappings, sets and
+    # sequences stay apart by their type. A collection of plain values is keyed first, in C,
+    # and holds nothing that could lead back to itself.
+    mapping = isinstance(value, (dict, Mapping))
+    if mapping:
+        if value and _TEXT.issuperset(map(type, value)):
+            kinds = set(map(type, value.values()))
+            if kinds <= _SCALARS or kinds == _FLOATS:
+                # Text keys are unique, so sorting them alone orders the entries, and equal
+                # dicts key alike whatever order they were built in.
+                keys = sorted(value)
+                values = itemgetter(*keys)(value) if len(keys) > 1 else (value[keys[0]],)
+                packed = (tuple(keys), _packed(values, kinds))
+                return ("dict", packed) if isinstance(value, dict) else ("mapping*", type(value), packed)
+        kinds = set()
+    else:
+        kinds = set(map(type, value)) if value else set()
+        if isinstance(value, AbstractSet):
+            # A set of one plain type compares as itself. Mixed, True and 1 would be one element.
+            kind = next(iter(kinds)) if len(kinds) == 1 else None
+            if kind in _SCALARS:
+                return ("set*", type(value), kind, frozenset(value))
+        elif kinds and (kinds <= _SCALARS or kinds == _FLOATS):
+            packed = _packed(value, kinds)
+            if isinstance(value, list):
+                return ("list", packed)
+            if isinstance(value, tuple):
+                return ("tuple*", packed)
+            return ("sequence*", type(value), packed)
+    active = walk.active
     identity = id(value)
     if identity in active:
         return _UNSUPPORTED
     active.add(identity)
     try:
-        if isinstance(value, dict):
+        if mapping:
             items = []
+            # Text keys, as JSON has, are kept as they are and sorted as text. Otherwise every
+            # key is fingerprinted, a tuple no text equals, and sorted by its text.
+            text_keys = True
             for key, item in value.items():
-                key_part = _fingerprint(key, active)
-                value_part = _fingerprint(item, active)
-                if key_part is _UNSUPPORTED or value_part is _UNSUPPORTED:
+                part = _fingerprint(item, walk)
+                if part is _UNSUPPORTED:
                     return _UNSUPPORTED
-                items.append((key_part, value_part))
-            return ("object", tuple(sorted(items, key=lambda pair: repr(pair[0]))))
-        parts = tuple(_fingerprint(item, active) for item in value)
-        if any(part is _UNSUPPORTED for part in parts):
+                if type(key) is not str:
+                    text_keys = False
+                items.append((key, part))
+            if text_keys:
+                items.sort(key=_first)
+            else:
+                items = [(_fingerprint(key, walk), part) for key, part in items]
+                if any(key is _UNSUPPORTED for key, _ in items):
+                    return _UNSUPPORTED
+                items.sort(key=_first_text)
+            entries = tuple(items)
+            return ("object", entries) if isinstance(value, dict) else ("mapping", type(value), entries)
+        if isinstance(value, AbstractSet):
+            parts = tuple([_fingerprint(item, walk) for item in value])
+            if _UNSUPPORTED in parts:
+                return _UNSUPPORTED
+            return ("set", type(value), frozenset(parts))
+        parts = tuple([_fingerprint(item, walk) for item in value])
+        if _UNSUPPORTED in parts:
             return _UNSUPPORTED
-        return ("tuple" if isinstance(value, tuple) else "array", parts)
+        if isinstance(value, list):
+            return ("array", parts)
+        if isinstance(value, tuple):
+            return ("tuple", parts)
+        return ("sequence", type(value), parts)
     finally:
         active.remove(identity)
 
@@ -161,15 +316,34 @@ class EvaluationSession:
             self.sticky_refs[id(features)] = features
         if variables is not None:
             self.sticky_refs[id(variables)] = variables
-        parts = (_fingerprint(options.get("context")), id(features), id(variables),
-                 _fingerprint(options.get("dependencyOf")))
-        if any(part is _UNSUPPORTED for part in parts):
+        context = _fingerprint(options.get("context"))
+        if context is _UNSUPPORTED:
+            return None
+        requester = _fingerprint(options.get("dependencyOf"))
+        if requester is _UNSUPPORTED:
             return None
         version = options.get("__featurevisor_state_version")
         generation = version() if callable(version) else None
-        return (self.identity(options), parts, generation, id(options.get("datafile")),
-                options.get("dependencyPurpose"),
-                tuple(id(module) for module in options["modulesManager"].get_all()))
+        return (self.identity(options), (context, id(features), id(variables), requester), generation,
+                id(options.get("datafile")), options.get("dependencyPurpose"),
+                tuple(map(id, options["modulesManager"].modules)))
+
+    @staticmethod
+    def unchanged(key: tuple[Any, ...] | None, options: dict[str, Any]) -> bool:
+        """Whether a key taken before a dependency's evaluation still holds after it, so its
+        result may be kept: what callbacks can change is checked again, the instance's state
+        version, the datafile, the sticky maps and the modules, without walking the context a
+        second time, since a module returns a new context rather than writing into the one it
+        gets, and a new one is a new evaluation's."""
+        if key is None:
+            return False
+        version = options.get("__featurevisor_state_version")
+        parts = key[1]
+        return (key[2] == (version() if callable(version) else None)
+                and key[3] == id(options.get("datafile"))
+                and parts[1] == id(options.get("stickyFeatures"))
+                and parts[2] == id(options.get("stickyVariables"))
+                and key[5] == tuple(map(id, options["modulesManager"].modules)))
 
     def get(self, key: tuple[Any, ...] | None) -> dict[str, Any] | None:
         if key is None or key not in self.memo:
@@ -195,13 +369,20 @@ class EvaluationSession:
             snapshot = DependencySnapshot(minimal)
             self.memo[key] = snapshot
             return snapshot
-        if _fingerprint(minimal) is _UNSUPPORTED:
-            return None
-        try:
-            snapshot = DependencySnapshot(copy.deepcopy(minimal))
-            self.memo[key] = snapshot
-            return snapshot
-        except RecursionError as exc:
-            raise RequirementInputError("Host recursion limit exceeded during dependency evaluation") from exc
-        except Exception:
-            return None
+        # The snapshot owns what a module could change later. Text, numbers, booleans and
+        # None cannot change, so only a value holding something else is copied, the
+        # variation's or the variable's value most often, and the shapes above are new.
+        for name, value in minimal.items():
+            if isinstance(value, _IMMUTABLE) or name in ("variableSchema", "variable"):
+                continue
+            if _fingerprint(value) is _UNSUPPORTED:
+                return None
+            try:
+                minimal[name] = copy.deepcopy(value)
+            except RecursionError as exc:
+                raise RequirementInputError("Host recursion limit exceeded during dependency evaluation") from exc
+            except Exception:
+                return None
+        snapshot = DependencySnapshot(minimal)
+        self.memo[key] = snapshot
+        return snapshot

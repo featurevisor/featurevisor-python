@@ -459,7 +459,7 @@ class PackageConditionsTests(unittest.TestCase):
         for conditions in ({"not": ["future"]}, {"or": ["future", "dutch"]}, ["dutch", {"not": [{"not": ["future"]}]}]):
             with self.subTest(conditions=conditions):
                 self.assertFalse(api["match_conditions"](conditions, {}))
-                self.assertFalse(api["evaluate"]({"type": "schema", "key": "s"}, lambda scope, c=conditions: scope.match_conditions(c)))
+                self.assertFalse(api["read"]({"type": "schema", "key": "s"}, lambda scope, c=conditions: scope.match_conditions(c)))
         self.assertTrue(api["match_conditions"]({"not": ["dutch"]}, {"country": "de"}))
         self.assertTrue(api["match_conditions"]({"or": ["dutch", "future"]}, {}))
 
@@ -494,7 +494,7 @@ class PackageConditionsTests(unittest.TestCase):
             # Without readers, a reader's leaf is unknown, whatever readers came before.
             answers.append(scope.match_conditions([{"input": "first", "operator": "equals", "value": 3}]))
 
-        api["evaluate"]({"type": "schema", "key": "s"}, callback)
+        api["read"]({"type": "schema", "key": "s"}, callback)
         self.assertEqual(answers, [True, True, True, True, False])
         self.assertEqual(codes(diagnostics), ["condition_unsupported"])
 
@@ -515,7 +515,7 @@ class PackageConditionsTests(unittest.TestCase):
         conditions = [{"or": [leaf, read]}]
 
         def scope_match():
-            return api["evaluate"]({"type": "schema", "key": "s"}, lambda scope: scope.match_conditions(conditions, readers))
+            return api["read"]({"type": "schema", "key": "s"}, lambda scope: scope.match_conditions(conditions, readers))
 
         self.assertTrue(api["match_conditions"](conditions, {}, {"readers": readers}))
         self.assertTrue(scope_match())

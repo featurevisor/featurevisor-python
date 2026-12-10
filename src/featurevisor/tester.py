@@ -468,6 +468,9 @@ def _selected_sets(project_directory_path: str, config: dict[str, Any], set_name
 
 def _coverage_module(assertion: dict[str, Any], set_name: str | None, selections: list[dict[str, Any]]) -> dict[str, Any]:
     def after_evaluation(evaluation: dict[str, Any], _options: dict[str, Any]) -> dict[str, Any]:
+        # A package's evaluation, such as a schema validation, selects no rule of a feature.
+        if evaluation.get("type") not in ("flag", "variation", "variable"):
+            return evaluation
         if evaluation.get("featureKey") in getattr(_options.get("datafile"), "synthetic_keys", set()):
             return evaluation
         rule_key = evaluation.get("ruleKey")

@@ -74,6 +74,31 @@ def _expand(value: Any, steps: Sequence[Step], path: list[Any], found: list[tupl
     return found
 
 
+# Shared by every valid answer, which has no issues to list, and read only.
+_NO_ISSUES: tuple[dict[str, Any], ...] = ()
+
+
+def _validation_answer(run: Run, root: tuple[dict[str, Any], Validator] | None) -> dict[str, Any]:
+    """What a validation of the schema's rules answers for modules: its reason, and in its
+    details whether it is valid, the schema's hash, and each issue by its path, its code
+    and its mutation, never a value or a message, since either can carry what people typed."""
+    if root is None:
+        reason, hash_ = "schema_not_found", None
+    else:
+        hash_ = root[0].get("hash")
+        reason = "invalid" if run.failed else "valid"
+    if not run.failed:
+        details = ({"valid": True, "issues": _NO_ISSUES} if hash_ is None
+                   else {"valid": True, "hash": hash_, "issues": _NO_ISSUES})
+        return {"reason": reason, "details": details}
+    issues = tuple([{"path": issue.path, "code": issue.code} if issue.mutation is None
+                    else {"path": issue.path, "code": issue.code, "mutation": issue.mutation}
+                    for issue in run.issues])
+    details = ({"valid": False, "issues": issues} if hash_ is None
+               else {"valid": False, "hash": hash_, "issues": issues})
+    return {"reason": reason, "details": details}
+
+
 def _found(answer: Any) -> bool:
     """Whether a lookup found a choice: anything but None and False."""
     return answer is not None and answer is not False
@@ -116,7 +141,7 @@ class SchemaHandle:
         await avalidate where the handle has one."""
         input_ = plain(value)
         # The rules run in the schema's evaluation, and checks in code after it.
-        run, located = self._evaluated(context, lambda run: (run, self._apply_rules(input_, run)))
+        run, located = self._answered(context, input_)
         checks = self._checks() if located else []
         if not checks:
             return ValidationResult(value, tuple(run.issues))
@@ -147,7 +172,7 @@ class SchemaHandle:
         cancelled task cancels them."""
         input_ = plain(value)
         # The rules run in the schema's evaluation, and checks in code after it.
-        run, located = self._evaluated(context, lambda run: (run, self._apply_rules(input_, run)))
+        run, located = self._answered(context, input_)
         checks = self._checks() if located else []
         if not checks:
             return ValidationResult(value, tuple(run.issues))
@@ -189,27 +214,62 @@ class SchemaHandle:
     def _passes(check: _Check, answer: Any) -> bool:
         return answer is True if check.kind == "refine" else _found(answer)
 
-    def _evaluated(self, given: Mapping[str, Any] | None, callback: Callable[[Run], Any]) -> Any:
-        """Runs the callback with a run in the schema's package evaluation, so modules see it
-        and its conditions read the context they leave. A view's context comes first, with
-        one given to the call merged over it."""
-        merged = dict(given) if given else None
+    def _context_for(self, given: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        """The context a call evaluates with: a view's, with one given to the call merged over it."""
         if self._view is not None and self._view.context:
-            merged = {**self._view.context, **(given or {})}
+            return {**self._view.context, **(given or {})}
+        return dict(given) if given else None
 
-        def run(context: dict[str, Any], match: Any) -> Any:
-            info = MessageInfo(lambda: context)
-            sources = Sources(self._form, self._schemas._messages, info)
-            return callback(Run(self.key, sources, self._schemas._translate, match))
+    def _run(self, context: dict[str, Any], match: Any) -> Run:
+        info = MessageInfo(lambda: context)
+        return Run(self.key, Sources(self._form, self._schemas._messages, info), self._schemas._translate, match)
 
-        return self._store.evaluate(self.key, merged, run)
+    def _evaluated(self, given: Mapping[str, Any] | None, callback: Callable[[Run], Any]) -> Any:
+        """Runs the callback with a run in a read of the schema, so modules' beforeEvaluation
+        sees it and its conditions read the context they leave, for what answers nothing on
+        its own. Nothing observes it."""
+        return self._store.read(self.key, self._context_for(given), lambda context, match: callback(self._run(context, match)))
 
-    def _locate(self, value: Any, run: Run) -> tuple[Validator, Any, Lookup] | None:
+    def _answered(self, given: Mapping[str, Any] | None, value: Any) -> tuple[Run, tuple[Validator, Any, Lookup] | None]:
+        """Validates a value against the schema's rules in the schema's evaluation as an
+        answer, so modules see the validation through every phase and observers count it,
+        and answers from what comes back: valid drops the rules' issues, and an evaluation
+        that failed, or invalid with no issue to show, fails the value closed, since no
+        value can be shown to meet rules that could not be read."""
+        store = self._store
+        view = self._view
+        merged = self._context_for(given) if given or (view is not None and view.context) else None
+        found: list[Any] = [None, None]
+        key = self.key
+        schemas = self._schemas
+
+        def answer(context: dict[str, Any], match: Any) -> dict[str, Any]:
+            root = store.resolve(key)
+            run = found[0] = Run(key, Sources(self._form, schemas._messages, MessageInfo(lambda: context)),
+                                 schemas._translate, match)
+            found[1] = self._apply_rules(value, run, root)
+            return _validation_answer(run, root)
+
+        evaluation = store.evaluate(self.key, merged, answer)
+        run, located = found
+        if run is None:
+            # The evaluation failed before its callback ran, such as in a module's beforeEvaluation.
+            run = self._run(merged or {}, lambda conditions, reader: False)
+        reason = evaluation.get("reason")
+        if reason == "valid":
+            run.issues.clear()
+        elif reason == "error" or not run.issues:
+            run.issues.clear()
+            located = None
+            report(run, Position([], Lookup([])), "refineError", {})
+            translate_issues(run)
+        return run, located
+
+    def _locate(self, value: Any, run: Run, root: tuple[dict[str, Any], Validator] | None) -> tuple[Validator, Any, Lookup] | None:
         """Where this handle's field sits in its schema, or None when the datafile lacks
         it. In a view, the fields around it read the view's values, with the value
-        being validated in the field's place."""
+        being validated in the field's place, and a condition that fails stops the walk."""
         store = self._store
-        root = store.resolve(self.key)
         if root is None:
             return None
         node, validate = root
@@ -231,17 +291,17 @@ class SchemaHandle:
             return store.compile(entry[1]), entry[1], entry[2]
         view = self._view
         walk = Walk(place(view.values, self._steps[view.start:], value), view.start,
-                    adjuster(run.match, store.mutated_rules))
+                    adjuster(run.match, store.mutated_rules, True))
         field = locate(store, node, self._steps, walk=walk)
         if field is None:
             return None
         return store.compile(field.node), field.node, Lookup(field.mpath, field.scopes)
 
-    def _apply_rules(self, value: Any, run: Run) -> tuple[Validator, Any, Lookup] | None:
-        located = self._locate(value, run)
+    def _apply_rules(self, value: Any, run: Run, root: tuple[dict[str, Any], Validator] | None) -> tuple[Validator, Any, Lookup] | None:
+        located = self._locate(value, run, root)
         if located is None:
             # A field the schema lacks is not a schema the datafile lacks.
-            if self._store.entry(self.key) is None:
+            if root is None:
                 self._store.report_missing(self.key)
             params: dict[str, Any] = {"schema": self.key}
             if self._steps:
@@ -369,7 +429,7 @@ class SchemaHandle:
                 return None
             return resolve_tree(field.node, field.value, adjust, store), field.required
 
-        return store.evaluate(self.key, view.context, described)
+        return store.read(self.key, view.context, described)
 
     def _derive(self, kind: str, make: Callable[[Any, bool], Any], otherwise: Any) -> Any:
         store = self._store

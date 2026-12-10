@@ -141,7 +141,15 @@ class DatafileContent(TypedDict):
 
 
 class Evaluation(TypedDict, total=False):
-    type: Literal["flag", "variation", "variable"]
+    """A flag's, a variation's, a variable's or a package's evaluation. type is "flag",
+    "variation", "variable" or a package's own, such as "schema", whose evaluation has
+    only type, key, reason, error and details. Check type before reading the rest."""
+
+    type: str
+    key: str
+    """The datafile entry read: the feature's key for flags, variations and a feature's
+    variables, the feature a module redirected to included, a global variable's own key,
+    or a package's entry key."""
     featureKey: FeatureKey
     reason: str
     conditions: Any
@@ -164,6 +172,26 @@ class Evaluation(TypedDict, total=False):
     variableOverrideKey: str
     variableOverridePath: list[str]
     variableOverridePaths: list[list[str]]
+    details: Any
+    """A package's own answer, such as a schema validation's."""
+
+
+class PackageAnswer(TypedDict, total=False):
+    """What a package's callback answers for the module API's evaluate."""
+
+    reason: str
+    details: Any
+
+
+class ObserveEvaluationOptions(TypedDict):
+    """What observeEvaluation gets beside the evaluation."""
+
+    source: Literal["application", "dependency", "bulk"]
+    """application when the application asked, through a getter, a child's or a package's
+    method, dependency when another evaluation asked for it, and bulk for the reads
+    get_feature_evaluations and get_variable_evaluations make themselves."""
+    context: Context
+    """The context after every module's beforeEvaluation."""
 
 
 class FeaturevisorDiagnostic(TypedDict, total=False):
@@ -182,6 +210,7 @@ class FeaturevisorModule(TypedDict, total=False):
     bucketValue: Callable[[dict[str, Any]], BucketValue]
     beforeEvaluation: Callable[[dict[str, Any]], dict[str, Any]]
     afterEvaluation: Callable[[Evaluation, dict[str, Any]], Evaluation]
+    observeEvaluation: Callable[[Evaluation, ObserveEvaluationOptions], None]
     setup: Callable[[dict[str, Any]], None]
     close: Callable[[], None]
 

@@ -8,15 +8,24 @@ from ._engine import Matcher, Resolver, has_mutations, inputs_of, matching_mutat
 from ._paths import Step
 
 
-def adjuster(match: Matcher, rules_of: Callable[[Any, str], Any]) -> Callable[[Any, Any], Any]:
+def adjuster(match: Matcher, rules_of: Callable[[Any, str], Any], fail_closed: bool = False) -> Callable[[Any, Any], Any]:
     """Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
-    The rules come from the store, so the same matches give the same node."""
+    The rules come from the store, so the same matches give the same node. A node whose mutations cannot be
+    applied stays as it is, since a view describes a form and validating reports the failure. In a validation,
+    fail_closed, a condition that fails is raised on instead, so the walk stops: the value fails closed, and
+    nothing words issues the caller never gets."""
 
     def adjust(node: Any, value: Any) -> Any:
         if not has_mutations(node):
             return node
         try:
-            return rules_of(node, matching_mutations(node, value, match))
+            matched = matching_mutations(node, value, match)
+        except Exception:  # noqa: BLE001
+            if fail_closed:
+                raise
+            return node
+        try:
+            return rules_of(node, matched)
         except Exception:  # noqa: BLE001
             return node
 

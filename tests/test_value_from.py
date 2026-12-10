@@ -147,7 +147,7 @@ class PackageValueFromTests(unittest.TestCase):
         readers = {"input": lambda path: value.get(path, MISSING)}
 
         def match(conditions, context=None):
-            return api["evaluate"]({"type": "schema", "key": "booking", "context": context or {}},
+            return api["read"]({"type": "schema", "key": "booking", "context": context or {}},
                                    lambda scope: scope.match_conditions(conditions, readers))
 
         self.assertTrue(match({"input": "guests", "operator": "greaterThan", "valueFrom": {"variable": "limit"}}))

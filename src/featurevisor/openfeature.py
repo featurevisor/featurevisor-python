@@ -178,10 +178,11 @@ class FeaturevisorOpenFeatureProvider(AbstractProvider):
         return result
 
     def _metadata(self, evaluation: dict[str, Any]) -> dict[str, bool | int | float | str]:
-        metadata: dict[str, bool | int | float | str] = {
-            "featurevisorReason": evaluation["reason"],
-            "schemaVersion": self.featurevisor.get_schema_version(),
-        }
+        metadata: dict[str, bool | int | float | str] = {"schemaVersion": self.featurevisor.get_schema_version()}
+        # The reason as text, the SDK's own or one a module answered, and none when a module left it out.
+        reason = evaluation.get("reason")
+        if reason is not None:
+            metadata["featurevisorReason"] = str(reason)
         if evaluation.get("featureKey") is not None:
             metadata["featureKey"] = evaluation["featureKey"]
         revision = self.featurevisor.get_revision()
