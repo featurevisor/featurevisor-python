@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import enum
 import gc
 import unittest
 import types
@@ -185,6 +186,56 @@ class EvaluationSessionTests(unittest.TestCase):
         self.assertEqual(_fingerprint({"a": 1, "b": 2}), _fingerprint({"b": 2, "a": 1}))
         self.assertEqual(_fingerprint(frozenset({1, 2})), _fingerprint(frozenset({2, 1})))
         self.assertNotEqual(_fingerprint([1, "a"]), _fingerprint(["a", 1]))
+
+    def test_memo_fingerprint_keys_subclasses_of_text_and_numbers_with_their_class(self):
+        # A text or number enum equals its value, yet bucketing reads its text, "Tier.GOLD", so
+        # the memo keeps them apart, as it does any other subclass of text and numbers.
+        class Tier(str, enum.Enum):
+            GOLD = "gold"
+
+        class Level(enum.IntEnum):
+            ONE = 1
+
+        class Name(str):
+            pass
+
+        class Score(float):
+            pass
+
+        self.assertNotEqual(_fingerprint({"plan": Tier.GOLD}), _fingerprint({"plan": "gold"}))
+        self.assertNotEqual(_fingerprint({"level": Level.ONE}), _fingerprint({"level": 1}))
+        self.assertNotEqual(_fingerprint({"name": Name("ada")}), _fingerprint({"name": "ada"}))
+        self.assertNotEqual(_fingerprint({"score": Score(1.5)}), _fingerprint({"score": 1.5}))
+        self.assertNotEqual(_fingerprint({"score": Score(0.0)}), _fingerprint({"score": Score(-0.0)}))
+        self.assertNotEqual(_fingerprint([Tier.GOLD]), _fingerprint(["gold"]))
+        self.assertEqual(_fingerprint({"plan": Tier.GOLD, "name": Name("ada")}), _fingerprint({"name": Name("ada"), "plan": Tier.GOLD}))
+        hash(_fingerprint({"plan": Tier.GOLD, "name": Name("ada"), "score": Score(2.5)}))
+
+    def test_memo_fingerprint_keys_collections_of_plain_values_as_they_are(self):
+        # Mixed text, whole numbers, booleans and None key with each value's type, since True equals 1,
+        # and floats alone by their bits, which tell -0.0 and NaN apart.
+        self.assertNotEqual(_fingerprint([1, "a"]), _fingerprint([True, "a"]))
+        self.assertNotEqual(_fingerprint([1, None]), _fingerprint([True, None]))
+        self.assertNotEqual(_fingerprint({"a": 1, "b": "x"}), _fingerprint({"a": True, "b": "x"}))
+        self.assertNotEqual(_fingerprint([0.5, 0.0]), _fingerprint([0.5, -0.0]))
+        self.assertNotEqual(_fingerprint({"a": 0.0, "b": 1.5}), _fingerprint({"a": -0.0, "b": 1.5}))
+        self.assertNotEqual(_fingerprint([1.0, 2.0]), _fingerprint([1, 2]))
+        self.assertNotEqual(_fingerprint([1.0, 2.0]), _fingerprint([1.0, 2]))
+        self.assertEqual(_fingerprint([float("nan"), 1.5]), _fingerprint([float("nan"), 1.5]))
+        self.assertNotEqual(_fingerprint([float("inf")]), _fingerprint([float("-inf")]))
+        self.assertEqual(_fingerprint({"a": 1, "b": "x", "c": None, "d": True}),
+                         _fingerprint({"d": True, "c": None, "b": "x", "a": 1}))
+        self.assertEqual(_fingerprint({"a": 0.5, "b": 1.5}), _fingerprint({"b": 1.5, "a": 0.5}))
+        self.assertNotEqual(_fingerprint({"a": ["x"]}), _fingerprint({"a": "x"}))
+        self.assertNotEqual(_fingerprint([1, 2]), _fingerprint((1, 2)))
+        self.assertNotEqual(_fingerprint([[1, 2]]), _fingerprint([1, 2]))
+        self.assertNotEqual(_fingerprint(types.MappingProxyType({"a": 1})), _fingerprint({"a": 1}))
+        self.assertNotEqual(_fingerprint(frozenset({1})), _fingerprint(frozenset({True})))
+        self.assertNotEqual(_fingerprint({1, 2}), _fingerprint({1.0, 2}))
+        self.assertNotEqual(_fingerprint({"items": [{"id": 1, "on": True}]}), _fingerprint({"items": [{"id": True, "on": 1}]}))
+        # A plain collection inside a nested one keys the same way wherever it sits.
+        self.assertEqual(_fingerprint({"items": [{"id": 1, "name": "a"}], "n": [1.5]}),
+                         _fingerprint({"n": [1.5], "items": [{"name": "a", "id": 1}]}))
 
     def test_internal_dependencies_keep_post_module_context_without_restoring_root_keys(self):
         datafile = graph_datafile()

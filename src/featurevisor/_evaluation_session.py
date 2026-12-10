@@ -6,8 +6,10 @@ import decimal
 import enum
 import math
 import uuid
+from array import array
 from collections.abc import Mapping, Sequence, Set as AbstractSet
 from contextlib import contextmanager
+from operator import itemgetter
 from typing import Any, Iterator
 
 
@@ -41,43 +43,62 @@ class _Walk:
         self.active: set[int] = set()
 
 
+def _number(value: float) -> Any:
+    # NaN is the one value not equal to itself, so it and the infinities are keyed by text,
+    # and -0.0, which equals 0.0, apart from it, so such a context keeps its memo. -0.0
+    # costs at most one more evaluation, never a wrong answer.
+    if not math.isfinite(value):
+        return ("number", "nan" if value != value else "infinity" if value > 0 else "-infinity")
+    if value == 0 and math.copysign(1.0, value) < 0:
+        return ("number", "negative-zero")
+    return ("float", value)
+
+
 def _fingerprint(value: Any, walk: _Walk | None = None) -> Any:
-    if value is None:
-        return _NULL
-    if isinstance(value, str):
+    # Exact types first, the ones a context mostly holds. A subclass, such as a text enum,
+    # equals its base's value yet may read differently, so it is keyed with its class below.
+    kind = type(value)
+    if kind is str:
         return ("string", value)
-    if isinstance(value, bool):
-        return ("boolean", value)
-    if isinstance(value, int):
+    if kind is int:
         # Modules can distinguish Python integers from floats even when the
         # comparison operators deliberately treat their numeric values equally.
         return ("integer", value)
-    if isinstance(value, float):
-        # NaN is the one value not equal to itself, so it and the infinities are keyed
-        # by text, and -0.0, which equals 0.0, apart from it, so such a context keeps
-        # its memo. -0.0 costs at most one more evaluation, never a wrong answer.
-        if not math.isfinite(value):
-            return ("number", "nan" if value != value else "infinity" if value > 0 else "-infinity")
-        if value == 0 and math.copysign(1.0, value) < 0:
-            return ("number", "negative-zero")
-        return ("float", value)
-    if isinstance(value, (dict, list, tuple)):
+    if kind is bool:
+        return ("boolean", value)
+    if kind is float:
+        return _number(value)
+    if value is None:
+        return _NULL
+    if kind is dict or kind is list or kind is tuple:
         return _collection(value, _Walk() if walk is None else walk)
     if isinstance(value, (dt.datetime, dt.date, dt.time)):
         # Aware and naive alike: an aware one's text carries its offset, after its fold.
         # A time zone that cannot answer leaves the memo off rather than failing the read.
         try:
-            return (type(value), value.isoformat())
+            return (kind, value.isoformat())
         except (OverflowError, ValueError, TypeError):
             return _UNSUPPORTED
     # Values a context often holds that never change, keyed by their type and value, a
-    # Decimal by its text, since Decimal("NaN") is not equal to itself.
+    # Decimal by its text, since Decimal("NaN") is not equal to itself. An enum is keyed
+    # by its class, since a text or number enum equals its value but reads as its name.
     if isinstance(value, (uuid.UUID, enum.Enum, dt.timedelta)):
-        return (type(value), value)
+        return (kind, value)
     if isinstance(value, decimal.Decimal):
         return (decimal.Decimal, str(value))
+    # Other subclasses of text and numbers, such as numpy's float64, keyed with their class
+    # and their base's value, since what a condition reads of one, such as the text bucketing
+    # makes of it, may differ from its base's.
+    if isinstance(value, str):
+        return (kind, str.__str__(value))
+    if isinstance(value, int):
+        return (kind, int.__int__(value))
+    if isinstance(value, float):
+        return (kind, _number(float.__float__(value)))
     if isinstance(value, (bytes, bytearray)):
-        return (type(value), bytes(value))
+        return (kind, bytes(value))
+    if isinstance(value, (dict, list, tuple)):
+        return _collection(value, _Walk() if walk is None else walk)
     # Any other collection, such as a read only or custom mapping, a deque or a set, which the
     # conditions read as nothing but modules may read, keys the memo by its type and content.
     # One whose walk raises leaves the memo off rather than failing the read.
@@ -92,6 +113,10 @@ def _fingerprint(value: Any, walk: _Walk | None = None) -> Any:
 
 
 _NULL = ("null",)
+# Values no value of another of these types equals, so a run of them keys as itself.
+_SCALARS = frozenset({str, int, bool, type(None)})
+_TEXT = frozenset({str})
+_FLOATS = frozenset({float})
 
 
 def _first(pair: tuple[Any, Any]) -> Any:
@@ -102,16 +127,16 @@ def _first_text(pair: tuple[Any, Any]) -> str:
     return repr(pair[0])
 
 
-def _plain(values: Any) -> type | None:
-    """str or int when every value is of exactly that type, else None. Such a value keys as
-    itself, since no other kind of value equals it, so the walk is done in C, where a large
-    context, a list of ids or a map of counts, mostly holds them."""
-    kinds = set(map(type, values))
+def _packed(values: Any, kinds: set[type]) -> Any:
+    """The key of values whose types are a mix of text, whole numbers, booleans and None, or
+    floats alone, read in C without a call per value: values of one plain type as they are,
+    a mix of them with each one's type, since True equals 1, and floats by their bits, which
+    tell -0.0 and each NaN apart. Most of a large context, a list of ids, a map of names or a
+    list of small records, keys so."""
     if len(kinds) == 1:
-        kind = kinds.pop()
-        if kind is str or kind is int:
-            return kind
-    return None
+        kind = next(iter(kinds))
+        return (float, array("d", values).tobytes()) if kind is float else (kind, tuple(values))
+    return (tuple(map(type, values)), tuple(values))
 
 
 def _collection(value: Any, walk: _Walk) -> Any:
@@ -119,18 +144,42 @@ def _collection(value: Any, walk: _Walk) -> Any:
     walk.remaining -= len(value)
     if walk.remaining < 0:
         return _UNSUPPORTED
+    # The conditions read inside a dict and nothing else, so other mappings, sets and
+    # sequences stay apart by their type. A collection of plain values is keyed first, in C,
+    # and holds nothing that could lead back to itself.
+    mapping = isinstance(value, (dict, Mapping))
+    if mapping:
+        if value and _TEXT.issuperset(map(type, value)):
+            kinds = set(map(type, value.values()))
+            if kinds <= _SCALARS or kinds == _FLOATS:
+                # Text keys are unique, so sorting them alone orders the entries, and equal
+                # dicts key alike whatever order they were built in.
+                keys = sorted(value)
+                values = itemgetter(*keys)(value) if len(keys) > 1 else (value[keys[0]],)
+                packed = (tuple(keys), _packed(values, kinds))
+                return ("dict", packed) if isinstance(value, dict) else ("mapping*", type(value), packed)
+        kinds = set()
+    else:
+        kinds = set(map(type, value)) if value else set()
+        if isinstance(value, AbstractSet):
+            # A set of one plain type compares as itself. Mixed, True and 1 would be one element.
+            kind = next(iter(kinds)) if len(kinds) == 1 else None
+            if kind in _SCALARS:
+                return ("set*", type(value), kind, frozenset(value))
+        elif kinds and (kinds <= _SCALARS or kinds == _FLOATS):
+            packed = _packed(value, kinds)
+            if isinstance(value, list):
+                return ("list", packed)
+            if isinstance(value, tuple):
+                return ("tuple*", packed)
+            return ("sequence*", type(value), packed)
     active = walk.active
     identity = id(value)
     if identity in active:
         return _UNSUPPORTED
     active.add(identity)
     try:
-        if isinstance(value, (dict, Mapping)):
-            kind = _plain(value.values()) if value and _plain(value) is str else None
-            if kind is not None:
-                # Text keys are unique, so sorting the entries never compares their values.
-                plain = tuple(sorted(value.items()))
-                return ("object", kind, plain) if isinstance(value, dict) else ("mapping", type(value), kind, plain)
+        if mapping:
             items = []
             # Text keys, as JSON has, are kept as they are and sorted as text. Otherwise every
             # key is fingerprinted, a tuple no text equals, and sorted by its text.
@@ -150,17 +199,12 @@ def _collection(value: Any, walk: _Walk) -> Any:
                     return _UNSUPPORTED
                 items.sort(key=_first_text)
             entries = tuple(items)
-            # The conditions read inside a dict and nothing else, so other mappings stay apart.
             return ("object", entries) if isinstance(value, dict) else ("mapping", type(value), entries)
-        kind = _plain(value) if value else None
-        if kind is not None:
-            if isinstance(value, list):
-                return ("array", kind, tuple(value))
-            if isinstance(value, tuple):
-                return ("tuple", kind, value)
-            if isinstance(value, AbstractSet):
-                return ("set", type(value), kind, frozenset(value))
-            return ("sequence", type(value), kind, tuple(value))
+        if isinstance(value, AbstractSet):
+            parts = tuple([_fingerprint(item, walk) for item in value])
+            if _UNSUPPORTED in parts:
+                return _UNSUPPORTED
+            return ("set", type(value), frozenset(parts))
         parts = tuple([_fingerprint(item, walk) for item in value])
         if _UNSUPPORTED in parts:
             return _UNSUPPORTED
@@ -168,8 +212,6 @@ def _collection(value: Any, walk: _Walk) -> Any:
             return ("array", parts)
         if isinstance(value, tuple):
             return ("tuple", parts)
-        if isinstance(value, AbstractSet):
-            return ("set", type(value), frozenset(parts))
         return ("sequence", type(value), parts)
     finally:
         active.remove(identity)

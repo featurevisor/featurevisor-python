@@ -1008,6 +1008,27 @@ class MemoBoundTests(unittest.TestCase):
 
                 self.assertEqual(seen, ["flag paid rule dependency", "flag twice rule application"])
 
+    def test_observes_a_dependency_read_twice_once_whatever_plain_values_a_large_context_holds(self) -> None:
+        contexts = {
+            "text": {"tags": [f"tag-{index}" for index in range(4000)]},
+            "a dict of text": {"attributes": {f"k{index}": f"v{index}" for index in range(4000)}},
+            "floats": {"scores": [index * 0.5 for index in range(3000)] + [-0.0, float("nan"), float("inf")]},
+            "small records": {"items": [{"id": index, "name": f"item-{index}", "active": index % 2 == 0, "note": None}
+                                        for index in range(1000)]},
+            "mixed": {"values": [index if index % 3 else str(index) if index % 2 else index % 4 == 0 for index in range(3000)]},
+            "a dict of floats": {"weights": {f"w{index}": index / 7 for index in range(2000)}},
+            "a set of numbers": {"ids": frozenset(range(3000))},
+            "a text enum": {"plan": Tier.GOLD},
+        }
+        for name, context in contexts.items():
+            with self.subTest(context=name):
+                seen: list[str] = []
+                f, _, _ = setup([observer(seen)])
+
+                self.assertTrue(f.is_enabled("twice", context))
+
+                self.assertEqual(seen, ["flag paid rule dependency", "flag twice rule application"])
+
     def test_a_context_past_ten_thousand_values_turns_the_memo_off_without_walking_it(self) -> None:
         walks = [0]
         seen: list[str] = []
