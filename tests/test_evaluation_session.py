@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import gc
 import unittest
+import types
 import weakref
 
 from featurevisor import create_featurevisor
@@ -33,8 +34,7 @@ class EvaluationSessionTests(unittest.TestCase):
             pass
 
         class Modules:
-            def get_all(self):
-                return []
+            modules: list = []
 
         session = EvaluationSession()
         common = {"type": "flag", "featureKey": "gate", "context": {},
@@ -169,6 +169,22 @@ class EvaluationSessionTests(unittest.TestCase):
         cyclic: dict = {}
         cyclic["self"] = cyclic
         self.assertIs(_fingerprint(cyclic), _fingerprint(object()))
+
+    def test_memo_fingerprint_keys_plain_collections_apart_from_any_other(self):
+        # Lists, sets and maps of text or whole numbers alone are keyed as they are, in C, and
+        # never equal one holding booleans, floats, nested values or another kind of collection.
+        self.assertNotEqual(_fingerprint([1, 2]), _fingerprint([True, 2]))
+        self.assertNotEqual(_fingerprint([1, 2]), _fingerprint([1.0, 2]))
+        self.assertNotEqual(_fingerprint(["a"]), _fingerprint([["a"]]))
+        self.assertNotEqual(_fingerprint([1, 2]), _fingerprint((1, 2)))
+        self.assertNotEqual(_fingerprint({"a": 1}), _fingerprint({"a": True}))
+        self.assertNotEqual(_fingerprint({"a": "1"}), _fingerprint({"a": 1}))
+        self.assertNotEqual(_fingerprint({"a": [1]}), _fingerprint({"a": 1}))
+        self.assertNotEqual(_fingerprint(types.MappingProxyType({"a": 1})), _fingerprint({"a": 1}))
+        self.assertNotEqual(_fingerprint(frozenset({1})), _fingerprint({1}))
+        self.assertEqual(_fingerprint({"a": 1, "b": 2}), _fingerprint({"b": 2, "a": 1}))
+        self.assertEqual(_fingerprint(frozenset({1, 2})), _fingerprint(frozenset({2, 1})))
+        self.assertNotEqual(_fingerprint([1, "a"]), _fingerprint(["a", 1]))
 
     def test_internal_dependencies_keep_post_module_context_without_restoring_root_keys(self):
         datafile = graph_datafile()

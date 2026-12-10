@@ -781,10 +781,11 @@ class Featurevisor:
                     "level": "debug", "code": str(evaluation["reason"]),
                     "message": "Global variable evaluated", "details": dict(evaluation),
                 })
-            post_key = session.key({**input_options, "datafile": self.datafile,
-                                    "modulesManager": self.modules_manager,
-                                    "stickyFeatures": sticky_features, "stickyVariables": sticky_variables}) if cache_key is not None else None
-            snapshot = session.put(cache_key, evaluation) if cache_key is not None and cache_key == post_key else None
+            # Only a dependency read has a key, so an application read builds nothing to check it.
+            kept = cache_key is not None and session.unchanged(cache_key, {
+                **input_options, "datafile": self.datafile, "modulesManager": self.modules_manager,
+                "stickyFeatures": sticky_features, "stickyVariables": sticky_variables})
+            snapshot = session.put(cache_key, evaluation) if kept else None
             return (snapshot if snapshot is not None else evaluation), evaluation, resolved_context
         except Exception as exc:
             if isinstance(exc, RecursionError):
@@ -795,10 +796,9 @@ class Featurevisor:
             evaluation = {"type": "variable", "key": failed_key, "variableKey": failed_key, "reason": EvaluationReason.ERROR, "error": exc}
             if evaluation_options.get("dependencyOf") is None or not isinstance(exc, RequirementInputError):
                 self.report_diagnostic({"level": "error", "code": "evaluation_error", "message": "Global variable evaluation failed", "originalError": exc, "details": evaluation})
-            post_key = session.key({**input_options, "datafile": self.datafile,
-                                    "modulesManager": self.modules_manager,
-                                    "stickyFeatures": sticky_features, "stickyVariables": sticky_variables}) if cache_key is not None else None
-            if cache_key is not None and cache_key == post_key:
+            if cache_key is not None and session.unchanged(cache_key, {
+                    **input_options, "datafile": self.datafile, "modulesManager": self.modules_manager,
+                    "stickyFeatures": sticky_features, "stickyVariables": sticky_variables}):
                 session.put(cache_key, evaluation)
             return evaluation, evaluation, evaluation_options.get("context")
 

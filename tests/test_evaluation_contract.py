@@ -865,6 +865,33 @@ class OwnershipTests(unittest.TestCase):
         self.assertTrue(set(diagnostics) <= {"module_observer_error"}, set(diagnostics))
 
 
+class Plan(enum.Enum):
+    FREE = "free"
+
+
+class Tier(str, enum.Enum):
+    GOLD = "gold"
+
+
+class CountingMapping(Mapping):
+    """A read only mapping that counts how often its entries are walked."""
+
+    def __init__(self, entries: dict[str, Any], walks: list[int], length: int | None = None) -> None:
+        self.entries = entries
+        self.walks = walks
+        self.length = length
+
+    def __getitem__(self, key: str) -> Any:
+        return self.entries[key]
+
+    def __iter__(self):
+        self.walks[0] += 1
+        return iter(self.entries)
+
+    def __len__(self) -> int:
+        return len(self.entries) if self.length is None else self.length
+
+
 class FailedWhileEvaluatingTests(unittest.TestCase):
     """An evaluation that fails while evaluating, as when a bucketKey hook raises, reaches observers
     alone, and a variation or variable whose flag failed so reports once."""
@@ -953,6 +980,61 @@ class LateObserverTests(unittest.TestCase):
                     api["evaluate"]({"type": "test", "key": "first"}, lambda scope: {"reason": "answered"})
 
                 self.assertEqual(seen, [{"flag": "paid", "global variable": "theme", "package": "first"}[read]])
+
+
+class MemoBoundTests(unittest.TestCase):
+    def test_observes_a_dependency_read_twice_once_whatever_python_value_the_context_holds(self) -> None:
+        values = {
+            "uuid": uuid.UUID("12345678-1234-5678-1234-567812345678"),
+            "decimal": decimal.Decimal("9.99"),
+            "decimal nan": decimal.Decimal("NaN"),
+            "enum": Plan.FREE,
+            "text enum": Tier.GOLD,
+            "time": dt.time(8, 30, tzinfo=dt.timezone.utc),
+            "timedelta": dt.timedelta(days=2),
+        }
+        for name, value in values.items():
+            with self.subTest(value=name):
+                seen: list[str] = []
+                f, _, _ = setup([observer(seen)])
+
+                self.assertTrue(f.is_enabled("twice", {"held": value}))
+
+                self.assertEqual(seen, ["flag paid rule dependency", "flag twice rule application"])
+
+    def test_a_context_past_ten_thousand_values_turns_the_memo_off_without_walking_it(self) -> None:
+        walks = [0]
+        seen: list[str] = []
+        f, _, _ = setup([observer(seen)])
+
+        f.is_enabled("twice", {"held": CountingMapping({"a": 1}, walks, length=10_001)})
+
+        # Read twice, so observed twice, and never walked, since its length is past the bound.
+        self.assertEqual(seen, ["flag paid rule dependency", "flag paid rule dependency", "flag twice rule application"])
+        self.assertEqual(walks, [0])
+
+        seen.clear()
+        # Every value counts, at any depth: the context's own 3 entries, 9,000 and 1 and the rest.
+        f.is_enabled("twice", {"held": list(range(9_000)), "more": {"a": list(range(996))}})
+        self.assertEqual(seen, ["flag paid rule dependency", "flag twice rule application"])
+        seen.clear()
+        f.is_enabled("twice", {"held": list(range(9_000)), "more": {"a": list(range(997))}})
+        self.assertEqual(seen, ["flag paid rule dependency", "flag paid rule dependency", "flag twice rule application"])
+
+    def test_walks_the_context_once_for_each_dependency_read(self) -> None:
+        from featurevisor._evaluation_session import _fingerprint
+
+        walks = [0]
+        held = CountingMapping({"a": 1, "b": [2]}, walks)
+        _fingerprint(held)
+        once = walks[0]
+        walks[0] = 0
+        f, _, _ = setup()
+
+        self.assertTrue(f.is_enabled("checkout", {"held": held}))
+
+        # The key is taken before the dependency is evaluated and checked after it without a walk.
+        self.assertEqual(walks[0], once)
 
 if __name__ == "__main__":
     unittest.main()

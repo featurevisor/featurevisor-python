@@ -86,7 +86,7 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
                                       if key != "_evaluationSession" and not key.startswith("__featurevisor_")}
                 evaluation = modules_manager.run_after_evaluation_modules(evaluation, module_options)
             result = evaluation
-            if cache_key == session.key(options):
+            if session.unchanged(cache_key, options):
                 snapshot = session.put(cache_key, evaluation)
                 if snapshot is not None:
                     result = snapshot
@@ -106,7 +106,7 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
         # again, so only the call that started the session reports it.
         if options.get("dependencyOf") is None or not isinstance(exc, RequirementInputError):
             options["diagnostics"].error("Error during evaluation", evaluation)
-        if cache_key == session.key(options):
+        if session.unchanged(cache_key, options):
             session.put(cache_key, evaluation)
         result = evaluation
     # Observed once the evaluation's frame of the session has ended, what the caller gets
