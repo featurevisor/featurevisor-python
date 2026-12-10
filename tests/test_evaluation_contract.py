@@ -6,12 +6,17 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
+import decimal
+import enum
 import gc
 import sys
 import threading
+import time
 import types
 import unittest
+import uuid
 import weakref
+from collections.abc import Mapping
 from typing import Any
 
 from featurevisor import FeaturevisorModule, create_featurevisor
@@ -859,6 +864,50 @@ class OwnershipTests(unittest.TestCase):
         self.assertGreater(counts["observed"], 0)
         self.assertTrue(set(diagnostics) <= {"module_observer_error"}, set(diagnostics))
 
+
+class FailedWhileEvaluatingTests(unittest.TestCase):
+    """An evaluation that fails while evaluating, as when a bucketKey hook raises, reaches observers
+    alone, and a variation or variable whose flag failed so reports once."""
+
+    @staticmethod
+    def failing_bucket_key(options):
+        raise RuntimeError("bucketKey failed")
+
+    def test_after_never_gets_an_evaluation_that_failed_while_evaluating(self) -> None:
+        after: list[str] = []
+        seen: list[str] = []
+        f, _, diagnostics = setup([
+            {"name": "bucket", "bucketKey": self.failing_bucket_key},
+            observer(seen, afterEvaluation=lambda evaluation, options: after.append(evaluation["reason"]) or evaluation),
+        ])
+
+        self.assertFalse(f.is_enabled("paid"))
+        self.assertIsNone(f.get_variation("plain"))
+        self.assertIsNone(f.get_variable("plain", "limit"))
+
+        self.assertEqual(after, [])
+        self.assertEqual(seen, ["flag paid error application", "variation plain error application",
+                                "variable plain error application"])
+        # One evaluation_error for each read, the variation's and the variable's flag reporting nothing.
+        self.assertEqual(diagnostics, ["evaluation_error"] * 3)
+
+    def test_an_after_cannot_turn_a_failed_evaluation_into_an_answer(self) -> None:
+        f, _, diagnostics = setup([{
+            "name": "bucket", "bucketKey": self.failing_bucket_key,
+            "afterEvaluation": lambda evaluation, options: {**evaluation, "reason": "rule", "enabled": True, "error": None},
+        }])
+
+        self.assertFalse(f.is_enabled("paid"))
+        self.assertEqual(diagnostics, ["evaluation_error"])
+
+    def test_defaults_still_apply_to_an_evaluation_that_failed_while_evaluating(self) -> None:
+        f, _, _ = setup([{"name": "bucket", "bucketKey": self.failing_bucket_key}])
+
+        variation = f.evaluate_variation("plain", {}, {"defaultVariationValue": "fallback"})
+        variable = f.evaluate_variable("plain", "limit", {}, {"defaultVariableValue": 9})
+
+        self.assertEqual((variation["reason"], variation["variationValue"]), ("error", "fallback"))
+        self.assertEqual((variable["reason"], variable["variableValue"]), ("error", 9))
 
 if __name__ == "__main__":
     unittest.main()

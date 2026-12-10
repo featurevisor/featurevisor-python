@@ -13,6 +13,7 @@ FIXTURE = json.loads((ROOT / "conformance" / "sdk-observations.json").read_text(
 KNOWN = {
     "beforeEvaluation": {"context", "throwFor", "featureKey"},
     "afterEvaluation": {"type", "set"},
+    "bucketKey": {"throws"},
     "observeEvaluation": {"throws"},
 }
 
@@ -52,12 +53,22 @@ def module_of(spec: dict[str, Any], index: int) -> dict[str, Any]:
         module["afterEvaluation"] = lambda evaluation, options: (
             {**evaluation, **after["set"]} if evaluation.get("type") == after["type"] else evaluation
         )
+    if spec.get("bucketKey", {}).get("throws"):
+        def bucket_key(options: dict[str, Any]) -> str:
+            raise RuntimeError("bucketKey failed")
+
+        module["bucketKey"] = bucket_key
     if spec.get("observeEvaluation", {}).get("throws"):
         def throws(evaluation: dict[str, Any], options: dict[str, Any]) -> None:
             raise RuntimeError("observer failed")
 
         module["observeEvaluation"] = throws
     return module
+
+
+def typed(value: Any) -> str:
+    """A value as JSON writes it, keys sorted, so True, 1 and 1.0 stay apart, as Python's == would not keep them."""
+    return json.dumps(value, sort_keys=True)
 
 
 def value_of(evaluation: dict[str, Any]) -> Any:
@@ -98,7 +109,15 @@ class ObservationsConformanceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             refuse_unknown({"afterEvaluation": {"type": "flag", "set": {}, "unknown": 1}})
         with self.assertRaises(ValueError):
-            refuse_unknown({"bucketKey": {}})
+            refuse_unknown({"bucketValue": {}})
+        with self.assertRaises(ValueError):
+            refuse_unknown({"bucketKey": {"returns": "x"}})
+
+    def test_tells_true_from_one_and_one_from_one_point_zero(self) -> None:
+        self.assertNotEqual(typed(True), typed(1))
+        self.assertNotEqual(typed(1), typed(1.0))
+        self.assertNotEqual(typed({"value": [1]}), typed({"value": [True]}))
+        self.assertEqual(typed({"b": 1, "a": (2,)}), typed({"a": [2], "b": 1}))
 
     def test_every_case(self) -> None:
         # A fixture of another kind or version is refused before any case runs.
@@ -149,8 +168,8 @@ class ObservationsConformanceTests(unittest.TestCase):
                 target = f.spawn(call["child"]) if "child" in call else f
                 value = getattr(target, method)(*call.get("args", []))
             if "value" in call:
-                self.assertEqual(value, call["value"], f"call {index} {method}")
-        self.assertEqual(observations, case["observations"])
+                self.assertEqual(typed(value), typed(call["value"]), f"call {index} {method}")
+        self.assertEqual([typed(item) for item in observations], [typed(item) for item in case["observations"]])
         if "afterEvaluation" in case:
             self.assertEqual(after_evaluation, case["afterEvaluation"])
         self.assertEqual(diagnostics, case.get("diagnostics", []))

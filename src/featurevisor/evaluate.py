@@ -77,8 +77,10 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
             ):
                 evaluation["variableValue"] = current_options["defaultVariableValue"]
             # Evaluation callbacks may install a module after the initial
-            # check. Its after hook must still see public options.
-            if modules_manager.has_after_evaluation:
+            # check. Its after hook must still see public options. Only an evaluation
+            # that completes goes to modules: one that failed while evaluating, such as
+            # when a bucketKey hook raised, is seen by observers alone, as every failure is.
+            if modules_manager.has_after_evaluation and evaluation.get("reason") != EvaluationReason.ERROR:
                 if module_options is None:
                     module_options = {key: value for key, value in options.items()
                                       if key != "_evaluationSession" and not key.startswith("__featurevisor_")}
@@ -129,7 +131,10 @@ def _find_override_index(overrides: list[dict[str, Any]], context: dict[str, Any
     return -1
 
 
-def evaluate(options: dict[str, Any]) -> dict[str, Any]:
+def evaluate(options: dict[str, Any], flag_only: bool = False) -> dict[str, Any]:
+    """An evaluation of its options' type, or with flag_only the flag a variation or a
+    variable reads first, which reports no failure of its own: the evaluation that read
+    it fails with it and reports it once."""
     evaluation: dict[str, Any]
     type_ = options["type"]
     feature_key = options["featureKey"]
@@ -142,8 +147,9 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
 
     try:
         if type_ != "flag":
-            flag = evaluate({**options, "type": "flag"})
-            if isinstance(flag.get("error"), RequirementInputError):
+            flag = evaluate({**options, "type": "flag"}, True)
+            # A flag that failed fails this evaluation, which reports it once.
+            if flag.get("reason") == EvaluationReason.ERROR:
                 raise flag["error"]
             if flag.get("enabled") is False:
                 evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.DISABLED}
@@ -479,7 +485,8 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
         if isinstance(exc, RecursionError):
             exc = RequirementInputError("Host recursion limit exceeded during dependency evaluation")
         evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "variableKey": variable_key, "reason": EvaluationReason.ERROR, "error": exc}
-        # evaluate_with_modules raises dependency failures again and reports them once.
-        if not isinstance(exc, RequirementInputError):
+        # evaluate_with_modules raises dependency failures again and reports them once, and a
+        # flag read for a variation or a variable is reported by that evaluation.
+        if not flag_only and not isinstance(exc, RequirementInputError):
             diagnostics.error("Error during evaluation", evaluation)
         return evaluation
