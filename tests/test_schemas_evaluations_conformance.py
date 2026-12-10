@@ -28,7 +28,8 @@ def as_json(value: Any) -> Any:
 
 
 def issues_of(issues: list[dict[str, Any]], expected: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Issues by path and code, with the mutation where the expected issues name one, in a stable order."""
+    """Issues by path and code, with their mutation where the expected issues name one, in a stable order,
+    for the details an observer sees, which list each issue whole."""
     named = any("mutation" in issue for issue in expected)
     picked = []
     for issue in issues:
@@ -37,6 +38,22 @@ def issues_of(issues: list[dict[str, Any]], expected: list[dict[str, Any]]) -> l
             item["mutation"] = issue["mutation"]
         picked.append(item)
     return sorted(picked, key=lambda item: json.dumps(item, sort_keys=True))
+
+
+def unmatched(actual: list[dict[str, Any]], expected: list[dict[str, Any]]) -> list[Any]:
+    """What fails to pair the result's issues with the expected ones, in any order: each expected issue
+    takes one actual issue of its path and code, and of its mutation only when it names one."""
+    left = [{"path": list(issue["path"]), "code": issue["code"], "mutation": issue.get("mutation")} for issue in actual]
+    missing = []
+    for issue in expected:
+        for index, candidate in enumerate(left):
+            if (candidate["path"] == list(issue["path"]) and candidate["code"] == issue["code"]
+                    and ("mutation" not in issue or candidate["mutation"] == issue["mutation"])):
+                del left[index]
+                break
+        else:
+            missing.append(issue)
+    return missing + left
 
 
 def sorted_details(observation: dict[str, Any]) -> dict[str, Any]:
@@ -54,6 +71,14 @@ class SchemasEvaluationsConformanceTests(unittest.TestCase):
         self.assertEqual(FIXTURE["kind"], "featurevisor.schemas-evaluations")
         self.assertEqual(FIXTURE["schemaVersion"], 1)
         self.assertTrue(FIXTURE["cases"])
+
+    def test_compares_a_mutation_only_where_the_expected_issue_names_one(self) -> None:
+        actual = [{"path": ("a",), "code": "required", "mutation": "m"}, {"path": ("b",), "code": "required", "mutation": "n"}]
+        self.assertEqual(unmatched(actual, [{"path": ["a"], "code": "required", "mutation": "m"},
+                                            {"path": ["b"], "code": "required"}]), [])
+        self.assertNotEqual(unmatched(actual, [{"path": ["a"], "code": "required", "mutation": "other"},
+                                               {"path": ["b"], "code": "required"}]), [])
+        self.assertNotEqual(unmatched(actual, [{"path": ["a"], "code": "required"}]), [])
 
     def test_every_case(self) -> None:
         # A fixture of another kind or version is refused before any case runs.
@@ -93,9 +118,10 @@ class SchemasEvaluationsConformanceTests(unittest.TestCase):
         result = create_schemas(f).get(case["schema"]).validate(case["value"])
         issues = [{"path": issue.path, "code": issue.code, "mutation": issue.mutation} for issue in result.issues]
 
-        self.assertEqual(issues_of(issues, case["issues"]), issues_of(case["issues"], case["issues"]))
-        self.assertEqual([sorted_details(item) for item in observations],
-                         [sorted_details(item) for item in case["observations"]])
+        self.assertEqual(unmatched(issues, case["issues"]), [])
+        # As JSON writes them, keys sorted, so True, 1 and 1.0 stay apart.
+        self.assertEqual([json.dumps(sorted_details(item), sort_keys=True) for item in observations],
+                         [json.dumps(sorted_details(item), sort_keys=True) for item in case["observations"]])
         self.assertEqual(sorted(diagnostics), sorted(case["diagnostics"]))
         f.close()
 
