@@ -154,7 +154,16 @@ class Stress(unittest.TestCase):
             self.assertEqual(top, sorted([("flag", "paid", "bulk"), ("flag", "plain", "bulk"), ("variation", "plain", "bulk"),
                                           ("variable", "plain", "bulk"), ("flag", "checkout", "bulk"),
                                           ("variable", "theme", "bulk"), ("variable", "gated", "bulk")]), (thread, call, seen))
-        self.assertTrue(all(calls[name] > 1 for name in ("g1", "g2", "b1", "p1", "c1")), dict(calls))
+        for (thread, call), seen in by_call.items():
+            if not thread.startswith("p") or call >= calls[thread]:
+                continue
+            top = sorted(item for item in seen if item[2] != "dependency")
+            self.assertEqual(top, [("schema", "signUp", "application"), ("test", "first", "application")], (thread, call, seen))
+            # paid, read by the package's evaluation, its read and the validation's mutation, each its own requester.
+            self.assertEqual([item for item in seen if item[2] == "dependency"].count(("flag", "paid", "dependency")), 3,
+                             (thread, call, seen))
+        # Every thread, the writer most of all, ran often enough for the rounds above to mean something.
+        self.assertTrue(all(calls[name] >= 50 for name in ("g1", "g2", "b1", "p1", "c1")), dict(calls))
 
 
 if __name__ == "__main__":

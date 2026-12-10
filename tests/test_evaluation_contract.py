@@ -939,6 +939,27 @@ class FailedWhileEvaluatingTests(unittest.TestCase):
         self.assertEqual((variation["reason"], variation["variationValue"]), ("error", "fallback"))
         self.assertEqual((variable["reason"], variable["variableValue"]), ("error", 9))
 
+    def test_a_bucket_by_that_cannot_be_read_fails_while_evaluating_keeping_defaults_and_skipping_after(self) -> None:
+        after: list[str] = []
+        seen: list[str] = []
+        f, _, diagnostics = setup([observer(seen, afterEvaluation=lambda evaluation, options: after.append(
+            evaluation["key"]) or evaluation)])
+        plain = datafile()["features"]["plain"]
+        f.set_datafile({**datafile(), "features": {**datafile()["features"], "odd": {**plain, "hash": "f9", "bucketBy": 5}}}, True)
+        diagnostics.clear()
+
+        variation = f.evaluate_variation("odd", {}, {"defaultVariationValue": "fallback"})
+        variable = f.evaluate_variable("odd", "limit", {}, {"defaultVariableValue": 9})
+
+        self.assertEqual((variation["reason"], variation["variationValue"]), ("error", "fallback"))
+        self.assertEqual((variable["reason"], variable["variableValue"]), ("error", 9))
+        self.assertEqual(f.get_variation("odd", {}, {"defaultVariationValue": "fallback"}), "fallback")
+        self.assertEqual(after, [])
+        self.assertEqual(seen, ["variation odd error application", "variable odd error application",
+                                "variation odd error application"])
+        self.assertEqual(diagnostics.count("evaluation_error"), 3)
+
+
 class BeforeReturnsNothingTests(unittest.TestCase):
     def test_a_before_that_returns_no_options_fails_every_kind_of_evaluation_named_as_asked(self) -> None:
         seen: list[str] = []
@@ -1476,6 +1497,38 @@ class HandlerFailureTests(unittest.TestCase):
             self.assertTrue(f.is_enabled("paid"))
 
         self.assertEqual(seen, ["flag paid rule application"])
+
+
+class ModuleContextTests(unittest.TestCase):
+    """A context a module returns that is not a dict fails what reads it and nothing more: no getter raises
+    past its evaluation when an observer exists (the review of PHP)."""
+
+    def test_a_context_that_is_not_a_dict_raises_past_no_getter_with_an_observer(self) -> None:
+        from featurevisor.schemas import create_schemas
+
+        for context in (None, ["list"], "text", 5):
+            with self.subTest(context=context):
+                seen: list[Any] = []
+                f, api, _ = setup([{"name": "odd", "beforeEvaluation": lambda options, context=context: {**options, "context": context}},
+                                   {"name": "audit", "observeEvaluation": lambda evaluation, options: seen.append(options["context"])}])
+                s = create_schemas(f)
+
+                self.assertFalse(f.is_enabled("paid"))
+                self.assertEqual(f.evaluate_flag("checkout")["reason"], "error")
+                self.assertIsNone(f.get_variation("plain"))
+                self.assertIsNone(f.get_variable("plain", "limit"))
+                self.assertEqual(f.evaluate_variable("gated")["reason"], "conditions_unmet")
+                self.assertEqual(f.get_feature_evaluations({}, ["paid"]), {"paid": {"enabled": False}})
+                self.assertEqual(f.get_variable_evaluations({}, ["theme"]), {"theme": "light"})
+                self.assertEqual(f.spawn({"userId": "user-2"}).evaluate_flag("paid")["reason"], "error")
+                evaluation = api["evaluate"]({"type": "test", "key": "first"}, lambda scope: {
+                    "reason": "answered", "details": [scope.context, scope.match_conditions([{"feature": "paid"}])]})
+                self.assertEqual(evaluation["details"], [context, False])
+                self.assertEqual(api["read"]({"type": "test", "key": "first"}, lambda scope: scope.context), context)
+                self.assertFalse(s.validate("missing", {}).valid)
+
+                self.assertTrue(seen)
+                self.assertTrue(all(item == context for item in seen), seen)
 
 
 class TextReasonTests(unittest.TestCase):
