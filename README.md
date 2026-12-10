@@ -1212,6 +1212,7 @@ Changes in 4.3.0 that an application may notice:
 - A reason a module answers as text shows as that text in a global variable's debug diagnostic and in OpenFeature's `featurevisorReason`, and a module that leaves the reason out fails neither, where a global variable read with debug diagnostics on failed.
 - A schema validation whose condition fails, such as one reading a dependency cycle, fails the value closed with a `refineError`, where that condition only failed itself before.
 - A failure inside a package's `read` or `match_conditions` is reported as `evaluation_error` from the instance, with no module name, to every diagnostic handler, the module that asked's own included. It was reported as that module's own, and skipped its handlers.
+- A failed variation or variable returns the call's default whatever failed, a module's `beforeEvaluation` or `afterEvaluation`, the evaluation or its dependencies, a global variable's included, and the detailed evaluation carries it with reason `error`. Before, only a failure while evaluating returned the default, and the others returned `None`.
 
 ### Release notes for 4.2.0
 
