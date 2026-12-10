@@ -75,6 +75,15 @@ def _bulk_options(options: dict[str, Any] | None) -> dict[str, Any]:
     return {**options, "__featurevisor_bulk": True} if options else {"__featurevisor_bulk": True}
 
 
+def _handler_failed(error: Exception) -> None:
+    """Says that a diagnostic handler raised, and never raises itself, even for an error whose
+    text cannot be read, so a handler that fails stops no getter and no observer after it."""
+    try:
+        print("[Featurevisor] Diagnostic handler failed:", error)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _reader_names(readers: dict[str, Any]) -> str:
     """The names of a package's readers, apart from their order, as a check is kept by them."""
     if not readers:
@@ -786,8 +795,9 @@ class Featurevisor:
                 })
                 evaluation = self.modules_manager.run_after_evaluation_modules(evaluation, public_options, membership)
             if self._diagnostic_is_observed("debug"):
+                # The reason as a module left it, text or not, so a debug receiver never changes the answer.
                 self.report_diagnostic({
-                    "level": "debug", "code": str(evaluation["reason"]),
+                    "level": "debug", "code": str(evaluation.get("reason")),
                     "message": "Global variable evaluated", "details": dict(evaluation),
                 })
             # Only a dependency read has a key, so an application read builds nothing to check it.
@@ -820,6 +830,9 @@ class Featurevisor:
             raise RequirementInputError("Invalid composition")
         value = {}
         for reference in compose:
+            # A member that cannot be read fails the composition, and what asked for it, once.
+            if not isinstance(reference, dict):
+                raise RequirementInputError("Invalid composition member")
             key = reference.get("key")
             if not isinstance(key, str) or not key or key in {"__proto__", "constructor", "prototype"}:
                 raise RequirementInputError("Invalid composition property")
@@ -1177,16 +1190,19 @@ class Featurevisor:
                 try:
                     subscription["handler"](diagnostic)
                 except Exception as exc:
-                    print("[Featurevisor] Diagnostic handler failed:", exc)
+                    _handler_failed(exc)
 
         if self.on_diagnostic:
             if self._should_report_diagnostic(diagnostic["level"], self.log_level):
                 try:
                     self.on_diagnostic(diagnostic)
                 except Exception as exc:
-                    print("[Featurevisor] Diagnostic handler failed:", exc)
+                    _handler_failed(exc)
         elif self._should_report_diagnostic(diagnostic["level"], self.log_level):
-            write_diagnostic_to_console(diagnostic)
+            try:
+                write_diagnostic_to_console(diagnostic)
+            except Exception:  # noqa: BLE001
+                pass  # A console that cannot be written to fails no evaluation.
 
         if diagnostic["level"] == "error":
             self.emitter.trigger("error", {"diagnostic": diagnostic})

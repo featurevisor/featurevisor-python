@@ -34,7 +34,12 @@ class Emitter:
             try:
                 listener(details or {})
             except Exception as exc:
-                print(exc)
+                # Saying so never raises, even for an error whose text cannot be read, so a
+                # listener that fails stops neither the listeners after it nor what triggered it.
+                try:
+                    print(exc)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def clear_all(self) -> None:
         self.listeners = defaultdict(list)

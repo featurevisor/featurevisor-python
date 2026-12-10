@@ -271,7 +271,8 @@ class ModulesManager:
         came from and the context after every beforeEvaluation, with the observers the caller
         read as the phase started. What an observer returns is ignored. One that raises
         changes nothing, the modules after it still observe, and it is reported once per
-        module in `failed`, the record of the datafile the evaluation read."""
+        module in `failed`, the record of the datafile the evaluation read. Nothing raised
+        while reporting it, such as by a diagnostic handler, stops the observers after it."""
         options = {"source": source, "context": context}
         for module in self.membership.observers if observers is None else observers:
             hook = module.observe_evaluation
@@ -284,14 +285,17 @@ class ModulesManager:
                 claim = object()
                 if failed.setdefault(module.id, claim) is not claim:
                     continue
-                self._report({
-                    "level": "error",
-                    "code": "module_observer_error",
-                    "message": "observeEvaluation failed",
-                    "moduleName": module.name,
-                    "originalError": error,
-                    "details": {"type": evaluation.get("type"), "key": evaluation.get("key")},
-                }, None)
+                try:
+                    self._report({
+                        "level": "error",
+                        "code": "module_observer_error",
+                        "message": "observeEvaluation failed",
+                        "moduleName": module.name,
+                        "originalError": error,
+                        "details": {"type": evaluation.get("type"), "key": evaluation.get("key")},
+                    }, None)
+                except Exception:  # noqa: BLE001
+                    pass  # The report is the last thing an observer's failure does.
 
     def close_all(self) -> None:
         with self._membership_lock:

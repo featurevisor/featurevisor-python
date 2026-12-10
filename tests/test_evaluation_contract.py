@@ -715,6 +715,9 @@ class NestedFailureTests(unittest.TestCase):
                                      "b": {"type": "object", "compose": [{"key": "y", "variable": "c"}]},
                                      "c": {"type": "object", "compose": []}},
             "a feature reading a cycle": {"a": {"type": "object", "compose": [{"key": "on", "feature": "outer"}]}},
+            "a member that is not an object": {"a": {"type": "object", "compose": [{"key": "x", "variable": "b"}]},
+                                               "b": {"type": "object", "compose": ["c"]},
+                                               "c": {"type": "string", "defaultValue": "c"}},
         }
         features = {
             "outer": {"bucketBy": "userId", "traffic": [{"key": "r", "conditions": [{"feature": "inner"}], "percentage": 100000}]},
@@ -1394,6 +1397,90 @@ class ObserveTimeTests(unittest.TestCase):
 
         self.assertEqual(seen, ["flag paid bulk", "flag plain bulk", "variation plain bulk", "variable plain bulk",
                                 "variable theme bulk"])
+
+
+class Unprintable(Exception):
+    def __str__(self) -> str:
+        raise RuntimeError("no text")
+
+
+class HandlerFailureTests(unittest.TestCase):
+    """A diagnostic handler that fails while an observer's failure is reported escapes nothing and
+    stops no observer after it (the review of Ruby)."""
+
+    def test_handlers_and_listeners_that_raise_while_an_observer_failure_is_reported(self) -> None:
+        import contextlib
+        import io
+
+        seen: list[str] = []
+
+        def raising(*args: Any) -> None:
+            raise Unprintable()
+
+        def broken(evaluation, options):
+            raise RuntimeError("observer failed")
+
+        def subscribe(api: dict[str, Any]) -> None:
+            api["on_diagnostic"](raising, {"level": "error"})
+
+        f = create_featurevisor({"datafile": datafile(), "logLevel": "error", "context": {"userId": "user-1"},
+                                 "onDiagnostic": raising})
+        f.on("error", raising)
+        f.add_module({"name": "subscriber", "setup": subscribe})
+        f.add_module({"name": "broken", "observeEvaluation": broken})
+        f.add_module(observer(seen, "after"))
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            evaluation = f.evaluate_flag("paid")
+            self.assertTrue(f.is_enabled("checkout"))
+
+        self.assertEqual(evaluation["reason"], "rule")
+        self.assertEqual(seen, ["flag paid rule application", "flag paid rule dependency", "flag checkout rule application"])
+
+    def test_a_console_that_cannot_be_written_to_fails_no_evaluation(self) -> None:
+        import contextlib
+
+        class Closed:
+            def write(self, text: str) -> int:
+                raise ValueError("I/O operation on closed file")
+
+            def flush(self) -> None:
+                pass
+
+        seen: list[str] = []
+        f, _, _ = setup([{"name": "broken", "observeEvaluation": lambda evaluation, options: 1 / 0}, observer(seen)])
+        f.on_diagnostic = None
+
+        with contextlib.redirect_stdout(Closed()):  # type: ignore[type-var]
+            self.assertTrue(f.is_enabled("paid"))
+
+        self.assertEqual(seen, ["flag paid rule application"])
+
+
+class TextReasonTests(unittest.TestCase):
+    """A reason a module answers as text reads as text in diagnostics, and one it leaves out fails nothing,
+    whatever level diagnostics are received at (the final rounds of Elixir and Swift)."""
+
+    def test_a_reason_a_module_answers_or_leaves_out_with_debug_diagnostics_received(self) -> None:
+        reported: list[dict[str, Any]] = []
+
+        def answer(evaluation, options):
+            if evaluation.get("key") in ("paid", "theme"):
+                return {**evaluation, "reason": "from_a_module"}
+            return {name: value for name, value in evaluation.items() if name != "reason"}
+
+        f = create_featurevisor({"datafile": datafile(), "logLevel": "debug", "context": {"userId": "user-1"},
+                                 "onDiagnostic": reported.append, "modules": [{"name": "answers", "afterEvaluation": answer}]})
+        reported.clear()
+
+        self.assertEqual(f.evaluate_flag("paid")["reason"], "from_a_module")
+        self.assertEqual(f.evaluate_variable("theme")["reason"], "from_a_module")
+        self.assertNotIn("reason", f.evaluate_variable("retired"))
+        self.assertEqual(f.get_variable("retired"), "gone")
+
+        codes = [item["code"] for item in reported if item["message"] == "Global variable evaluated"]
+        self.assertEqual(codes, ["from_a_module", "None", "None"])
+        self.assertNotIn("evaluation_error", [item["code"] for item in reported])
 
 
 if __name__ == "__main__":
