@@ -8,7 +8,7 @@ from .child import FeaturevisorChildInstance
 from ._evaluation_session import DependencySnapshot, EvaluationSession, RequirementInputError, dependency_of, refresh_evaluation_state
 from .evaluation_data_provider import _InstanceEvaluationDataProvider
 from .emitter import Emitter
-from .evaluate import INSTANCE_STATE, EvaluationReason, evaluate_with_modules
+from .evaluate import EvaluationReason, evaluate_with_modules
 from .events import get_changed_context_keys, get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
@@ -980,15 +980,15 @@ class Featurevisor:
             # Each phase reads the membership once, when it starts.
             membership = modules_manager.membership
             if membership.before:
-                # The SDK's own options and the instance's state, kept whatever a module returned,
-                # as a getter keeps them.
-                kept = {name: value for name, value in evaluated.items()
-                        if name in INSTANCE_STATE or name.startswith("__featurevisor_")}
-                public = {name: value for name, value in evaluated.items()
-                          if name != "_evaluationSession" and not name.startswith("__featurevisor_")}
+                private = {name: value for name, value in evaluated.items()
+                           if name == "_evaluationSession" or name.startswith("__featurevisor_")}
+                public = {name: value for name, value in evaluated.items() if name not in private}
                 try:
                     module_options = modules_manager.run_before_evaluation_modules(public, session.retain, membership)
-                    evaluated = {**module_options, **kept}
+                    # The SDK's own options and the instance's state, whatever a module returned, as a getter keeps them.
+                    evaluated = {**module_options, **private, "datafile": dependencies["datafile"],
+                                 "diagnostics": dependencies["diagnostics"],
+                                 "reportDiagnostic": dependencies["reportDiagnostic"], "modulesManager": modules_manager}
                     session.retain(evaluated)
                 except Exception as error:
                     # The phase applies whole or not at all, so the evaluation goes on as asked.

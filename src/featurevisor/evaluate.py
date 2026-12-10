@@ -30,12 +30,6 @@ class EvaluationReason(str, Enum):
         return self.value
 
 
-# What a module's options never replace: the instance's own state, its datafile, its
-# diagnostics and its modules. A module sees them, and whatever it returns, the evaluation
-# goes on with the instance's, so one that builds its own options cannot drop them.
-INSTANCE_STATE = frozenset({"_evaluationSession", "datafile", "diagnostics", "reportDiagnostic", "modulesManager"})
-
-
 def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
     session: EvaluationSession = options.get("_evaluationSession") or EvaluationSession()
     options = {**options, "_evaluationSession": session}
@@ -59,14 +53,16 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
             # Each phase reads the membership once, when it starts.
             membership = modules_manager.membership
             if membership.before:
-                # The SDK's own options and the instance's state, which the options after the
-                # phase take from those the call began with, whatever a module returned.
-                kept = {key: value for key, value in options.items()
-                        if key in INSTANCE_STATE or key.startswith("__featurevisor_")}
-                module_options = {key: value for key, value in options.items()
-                                  if key != "_evaluationSession" and not key.startswith("__featurevisor_")}
+                private = {key: value for key, value in options.items()
+                           if key == "_evaluationSession" or key.startswith("__featurevisor_")}
+                module_options = {key: value for key, value in options.items() if key not in private}
                 module_options = modules_manager.run_before_evaluation_modules(module_options, session.retain, membership)
-                current_options = {**module_options, **kept}
+                # The SDK's own options and the instance's state, its datafile, diagnostics and
+                # modules, come from the options the call began with, whatever a module returned,
+                # so one that builds its own options cannot drop them.
+                current_options = {**module_options, **private, "datafile": options["datafile"],
+                                   "diagnostics": options["diagnostics"], "reportDiagnostic": options["reportDiagnostic"],
+                                   "modulesManager": modules_manager}
                 session.retain(current_options)
                 named = current_options
             session.update(current_options)
