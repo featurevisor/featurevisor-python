@@ -19,27 +19,32 @@ class DependencySnapshot(dict[str, Any]):
 
 
 _UNSUPPORTED = object()
+# Values a snapshot can share, since nothing can change them.
+_IMMUTABLE = (str, int, float, bool, type(None))
 
 
 def _fingerprint(value: Any, active: set[int] | None = None) -> Any:
     if value is None:
-        return ("null",)
-    if isinstance(value, bool):
-        return ("boolean", value)
-    if isinstance(value, (int, float)):
-        if isinstance(value, float):
-            # NaN is the one value not equal to itself, so it and the infinities are keyed
-            # by text, and -0.0, which equals 0.0, apart from it, so such a context keeps
-            # its memo. -0.0 costs at most one more evaluation, never a wrong answer.
-            if not math.isfinite(value):
-                return ("number", "nan" if value != value else "infinity" if value > 0 else "-infinity")
-            if value == 0 and math.copysign(1.0, value) < 0:
-                return ("number", "negative-zero")
-        # Modules can distinguish Python integers from floats even when the
-        # comparison operators deliberately treat their numeric values equally.
-        return ("float" if isinstance(value, float) else "integer", value)
+        return _NULL
     if isinstance(value, str):
         return ("string", value)
+    if isinstance(value, bool):
+        return ("boolean", value)
+    if isinstance(value, int):
+        # Modules can distinguish Python integers from floats even when the
+        # comparison operators deliberately treat their numeric values equally.
+        return ("integer", value)
+    if isinstance(value, float):
+        # NaN is the one value not equal to itself, so it and the infinities are keyed
+        # by text, and -0.0, which equals 0.0, apart from it, so such a context keeps
+        # its memo. -0.0 costs at most one more evaluation, never a wrong answer.
+        if not math.isfinite(value):
+            return ("number", "nan" if value != value else "infinity" if value > 0 else "-infinity")
+        if value == 0 and math.copysign(1.0, value) < 0:
+            return ("number", "negative-zero")
+        return ("float", value)
+    if isinstance(value, (dict, list, tuple)):
+        return _collection(value, active)
     if isinstance(value, (dt.datetime, dt.date)):
         # Aware and naive alike: an aware one's text carries its offset, after its fold.
         # A time zone that cannot answer leaves the memo off rather than failing the read.
@@ -47,8 +52,6 @@ def _fingerprint(value: Any, active: set[int] | None = None) -> Any:
             return (type(value).__name__, value.isoformat())
         except (OverflowError, ValueError, TypeError):
             return _UNSUPPORTED
-    if isinstance(value, (dict, list, tuple)):
-        return _collection(value, active)
     if isinstance(value, (bytes, bytearray)):
         return (type(value), bytes(value))
     # Any other collection, such as a read only or custom mapping, a deque or a set, which the
@@ -64,6 +67,17 @@ def _fingerprint(value: Any, active: set[int] | None = None) -> Any:
     return _UNSUPPORTED
 
 
+_NULL = ("null",)
+
+
+def _first(pair: tuple[Any, Any]) -> Any:
+    return pair[0]
+
+
+def _first_text(pair: tuple[Any, Any]) -> str:
+    return repr(pair[0])
+
+
 def _collection(value: Any, active: set[int] | None) -> Any:
     active = set() if active is None else active
     identity = id(value)
@@ -73,17 +87,28 @@ def _collection(value: Any, active: set[int] | None) -> Any:
     try:
         if isinstance(value, (dict, Mapping)):
             items = []
+            # Text keys, as JSON has, are kept as they are and sorted as text. Otherwise every
+            # key is fingerprinted, a tuple no text equals, and sorted by its text.
+            text_keys = True
             for key, item in value.items():
-                key_part = _fingerprint(key, active)
-                value_part = _fingerprint(item, active)
-                if key_part is _UNSUPPORTED or value_part is _UNSUPPORTED:
+                part = _fingerprint(item, active)
+                if part is _UNSUPPORTED:
                     return _UNSUPPORTED
-                items.append((key_part, value_part))
-            entries = tuple(sorted(items, key=lambda pair: repr(pair[0])))
+                if type(key) is not str:
+                    text_keys = False
+                items.append((key, part))
+            if text_keys:
+                items.sort(key=_first)
+            else:
+                items = [(_fingerprint(key, active), part) for key, part in items]
+                if any(key is _UNSUPPORTED for key, _ in items):
+                    return _UNSUPPORTED
+                items.sort(key=_first_text)
+            entries = tuple(items)
             # The conditions read inside a dict and nothing else, so other mappings stay apart.
             return ("object", entries) if isinstance(value, dict) else ("mapping", type(value), entries)
-        parts = tuple(_fingerprint(item, active) for item in value)
-        if any(part is _UNSUPPORTED for part in parts):
+        parts = tuple([_fingerprint(item, active) for item in value])
+        if _UNSUPPORTED in parts:
             return _UNSUPPORTED
         if isinstance(value, list):
             return ("array", parts)
@@ -203,7 +228,7 @@ class EvaluationSession:
         generation = version() if callable(version) else None
         return (self.identity(options), parts, generation, id(options.get("datafile")),
                 options.get("dependencyPurpose"),
-                tuple(id(module) for module in options["modulesManager"].get_all()))
+                tuple(map(id, options["modulesManager"].get_all())))
 
     def get(self, key: tuple[Any, ...] | None) -> dict[str, Any] | None:
         if key is None or key not in self.memo:
@@ -229,13 +254,20 @@ class EvaluationSession:
             snapshot = DependencySnapshot(minimal)
             self.memo[key] = snapshot
             return snapshot
-        if _fingerprint(minimal) is _UNSUPPORTED:
-            return None
-        try:
-            snapshot = DependencySnapshot(copy.deepcopy(minimal))
-            self.memo[key] = snapshot
-            return snapshot
-        except RecursionError as exc:
-            raise RequirementInputError("Host recursion limit exceeded during dependency evaluation") from exc
-        except Exception:
-            return None
+        # The snapshot owns what a module could change later. Text, numbers, booleans and
+        # None cannot change, so only a value holding something else is copied, the
+        # variation's or the variable's value most often, and the shapes above are new.
+        for name, value in minimal.items():
+            if isinstance(value, _IMMUTABLE) or name in ("variableSchema", "variable"):
+                continue
+            if _fingerprint(value) is _UNSUPPORTED:
+                return None
+            try:
+                minimal[name] = copy.deepcopy(value)
+            except RecursionError as exc:
+                raise RequirementInputError("Host recursion limit exceeded during dependency evaluation") from exc
+            except Exception:
+                return None
+        snapshot = DependencySnapshot(minimal)
+        self.memo[key] = snapshot
+        return snapshot

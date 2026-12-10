@@ -157,6 +157,19 @@ class EvaluationSessionTests(unittest.TestCase):
         self.assertNotEqual(_fingerprint(None), _fingerprint({}))
         self.assertNotEqual(_fingerprint({}), _fingerprint({"value": None}))
 
+    def test_memo_fingerprint_keys_any_key_and_every_number(self):
+        # Keys that are not text are fingerprinted, so 1 and "1" stay apart, in any order.
+        self.assertNotEqual(_fingerprint({1: "a"}), _fingerprint({"1": "a"}))
+        self.assertEqual(_fingerprint({1: "a", "b": 2, None: 3}), _fingerprint({None: 3, "b": 2, 1: "a"}))
+        self.assertNotEqual(_fingerprint({"b": [1, 2]}), _fingerprint({"b": [2, 1]}))
+        nan = float("nan")
+        self.assertEqual(_fingerprint({"n": nan}), _fingerprint({"n": float("nan")}))
+        self.assertNotEqual(_fingerprint({"n": float("inf")}), _fingerprint({"n": float("-inf")}))
+        self.assertNotEqual(_fingerprint({"n": float("inf")}), _fingerprint({"n": "infinity"}))
+        cyclic: dict = {}
+        cyclic["self"] = cyclic
+        self.assertIs(_fingerprint(cyclic), _fingerprint(object()))
+
     def test_internal_dependencies_keep_post_module_context_without_restoring_root_keys(self):
         datafile = graph_datafile()
         datafile["features"]["gate"] = {
