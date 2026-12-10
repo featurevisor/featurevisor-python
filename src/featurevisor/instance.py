@@ -937,8 +937,9 @@ class Featurevisor:
         afterEvaluation. Either way it is observed and returned."""
         type_ = request.get("type")
         key = request.get("key")
-        identity = {"type": type_, **({"key": key} if key is not None else {})}
-        details = dict(identity)
+        # The entry, as the session's requester and as a failure's details, which
+        # report_diagnostic copies, so nothing is built for a failure that rarely happens.
+        identity = {"type": type_, "key": key} if key is not None else {"type": type_}
         dependencies = self._get_evaluation_dependencies(request.get("context") or {})
         session = dependencies["_evaluationSession"]
         modules_manager = self.modules_manager
@@ -966,7 +967,7 @@ class Featurevisor:
                         # Every subscriber hears of it, the calling module's own too.
                         self.report_diagnostic({
                             "level": "error", "code": "evaluation_error", "message": "beforeEvaluation failed",
-                            "originalError": error, "details": details,
+                            "originalError": error, "details": identity,
                         })
             refresh_evaluation_state(evaluated)
 
@@ -982,7 +983,7 @@ class Featurevisor:
                         raise
                     self.report_diagnostic({
                         "level": "error", "code": "evaluation_error", "message": "matchConditions failed",
-                        "originalError": error, "details": details,
+                        "originalError": error, "details": identity,
                     })
                     return False
 
@@ -1017,7 +1018,7 @@ class Featurevisor:
                 # Every subscriber hears of it, the calling module's own too.
                 self.report_diagnostic({
                     "level": "error", "code": "evaluation_error", "message": "Package evaluation failed",
-                    "originalError": evaluation["error"], "details": details,
+                    "originalError": evaluation["error"], "details": identity,
                 })
         # Observed once the evaluation's session has ended, with the context after every beforeEvaluation.
         if modules_manager.observers:
