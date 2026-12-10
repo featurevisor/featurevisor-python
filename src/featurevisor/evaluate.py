@@ -30,6 +30,20 @@ class EvaluationReason(str, Enum):
         return self.value
 
 
+def with_default(evaluation: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+    """Gives a variation or a variable the call's default when it has no value of its own:
+    one that failed, wherever it failed, or one with nothing to serve."""
+    kind = evaluation.get("type")
+    if kind == "variation":
+        if ("defaultVariationValue" in options and "variationValue" not in evaluation
+                and "variation" not in evaluation):
+            evaluation["variationValue"] = options["defaultVariationValue"]
+    elif kind == "variable":
+        if "defaultVariableValue" in options and "variableValue" not in evaluation:
+            evaluation["variableValue"] = options["defaultVariableValue"]
+    return evaluation
+
+
 def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
     session: EvaluationSession = options.get("_evaluationSession") or EvaluationSession()
     options = {**options, "_evaluationSession": session}
@@ -70,6 +84,7 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
             evaluation = evaluate(current_options)
             if isinstance(evaluation.get("error"), RequirementInputError):
                 raise evaluation["error"]
+            # with_default's rule, written out on the path every evaluation takes.
             if (
                 "defaultVariationValue" in current_options
                 and evaluation["type"] == "variation"
@@ -114,6 +129,8 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
         # again, so only the call that started the session reports it.
         if options.get("dependencyOf") is None or not isinstance(exc, RequirementInputError):
             options["diagnostics"].error("Error during evaluation", evaluation)
+        # The call's default applies whatever failed, after the diagnostic is reported.
+        with_default(evaluation, named)
         if session.unchanged(cache_key, options):
             session.put(cache_key, evaluation)
         result = evaluation

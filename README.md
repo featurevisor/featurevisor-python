@@ -266,6 +266,8 @@ label = f.get_variable(
 
 A default counts as given whenever the key is present, so `""`, `0`, `False` and `None` are all valid defaults.
 
+A failed variation or variable returns the call's default whatever failed: a module's `beforeEvaluation` or `afterEvaluation`, the evaluation or its dependencies, a global variable's included. The detailed evaluation carries it too, with reason `error`, so `evaluate_variation`, `evaluate_variable`, the getters and observers agree. Without a default, a failed read returns `None`. A failed flag is `False`.
+
 ## Evaluate everything at once
 
 `get_feature_evaluations` evaluates every loaded feature, or only the keys you pass:
@@ -1179,7 +1181,7 @@ make test-example-1
 
 ## Releasing
 
-The next release is `4.3.0`, with the evaluation contract: every evaluation observed, a `key` on each, and package evaluations that answer through every module phase. It includes the optional OpenFeature extra and the schemas subpackage. Before tagging, run `make check`, build both distributions with `python -m build`, and validate them with `python -m twine check dist/*`. Verify a base wheel installation without OpenFeature and a separate installation with the extra. The publish workflow rejects a tag that does not match `pyproject.toml`.
+The next release is `4.3.0`, with the evaluation contract: every evaluation observed, a `key` on each, and package evaluations that answer through every module phase. A failed variation or variable now returns the call's default whatever failed, a module's `beforeEvaluation` or `afterEvaluation`, the evaluation or its dependencies, a global variable's included, and the detailed evaluation carries it with reason `error`. Before, only a failure while evaluating returned the default, and the others returned `None`. It includes the optional OpenFeature extra and the schemas subpackage. Before tagging, run `make check`, build both distributions with `python -m build`, and validate them with `python -m twine check dist/*`. Verify a base wheel installation without OpenFeature and a separate installation with the extra. The publish workflow rejects a tag that does not match `pyproject.toml`.
 
 - Update version in pyproject.toml
 - Push commit to main branch

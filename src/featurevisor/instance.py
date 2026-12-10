@@ -8,7 +8,7 @@ from .child import FeaturevisorChildInstance
 from ._evaluation_session import DependencySnapshot, EvaluationSession, RequirementInputError, dependency_of, refresh_evaluation_state
 from .evaluation_data_provider import _InstanceEvaluationDataProvider
 from .emitter import Emitter
-from .evaluate import EvaluationReason, evaluate_with_modules
+from .evaluate import EvaluationReason, evaluate_with_modules, with_default
 from .events import get_changed_context_keys, get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
@@ -382,7 +382,7 @@ class Featurevisor:
             return None
         except Exception as exc:
             self.report_diagnostic({"level": "error", "code": "evaluation_error", "message": "getVariation failed", "originalError": exc, "details": {"featureKey": feature_key}})
-            return None
+            return (options or {}).get("defaultVariationValue")
 
     def evaluate_variable(self, feature_or_variable_key: str, variable_key_or_context=None, context_or_options=None, options=None):
         if isinstance(variable_key_or_context, str):
@@ -408,7 +408,7 @@ class Featurevisor:
             return None
         except Exception as exc:
             self.report_diagnostic({"level": "error", "code": "evaluation_error", "message": "getVariable failed", "originalError": exc, "details": {"variableKey": feature_or_variable_key}})
-            return None
+            return (options if isinstance(variable_key_or_context, str) else context_or_options or {}).get("defaultVariableValue")
 
     def get_variable_boolean(self, *args):
         return get_value_by_type(self.get_variable(*args), "boolean")
@@ -617,6 +617,7 @@ class Featurevisor:
                 exc = RequirementInputError("Host recursion limit exceeded during dependency evaluation")
             result = evaluation = {"type": "variable", "key": variable_key, "variableKey": variable_key,
                                    "reason": EvaluationReason.ERROR, "error": exc}
+            with_default(evaluation, options)
             observed_context = context if options.get("__featurevisor_context_is_effective") else self.get_context(context)
         # Observed once the evaluation's frame of the session has ended, as a feature's is, reading the
         # observers as the phase starts, so one a module or a diagnostic handler added meanwhile observes
@@ -815,6 +816,8 @@ class Featurevisor:
             evaluation = {"type": "variable", "key": failed_key, "variableKey": failed_key, "reason": EvaluationReason.ERROR, "error": exc}
             if evaluation_options.get("dependencyOf") is None or not isinstance(exc, RequirementInputError):
                 self.report_diagnostic({"level": "error", "code": "evaluation_error", "message": "Global variable evaluation failed", "originalError": exc, "details": evaluation})
+            # The call's default applies whatever failed, as for a feature's variable.
+            with_default(evaluation, evaluation_options)
             if cache_key is not None and session.unchanged(cache_key, {
                     **input_options, "datafile": self.datafile, "modulesManager": self.modules_manager,
                     "stickyFeatures": sticky_features, "stickyVariables": sticky_variables}):

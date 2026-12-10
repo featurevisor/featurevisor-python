@@ -12,7 +12,7 @@ FIXTURE = json.loads((ROOT / "conformance" / "sdk-observations.json").read_text(
 # The module behaviours this runner can build, by phase.
 KNOWN = {
     "beforeEvaluation": {"context", "throwFor", "featureKey"},
-    "afterEvaluation": {"type", "set"},
+    "afterEvaluation": {"type", "set", "throwFor"},
     "bucketKey": {"throws"},
     "observeEvaluation": {"throws"},
 }
@@ -36,7 +36,7 @@ def module_of(spec: dict[str, Any], index: int) -> dict[str, Any]:
         def before_evaluation(options: dict[str, Any]) -> dict[str, Any]:
             throw_for = before.get("throwFor")
             feature_key = options.get("featureKey")
-            key = feature_key if feature_key is not None else options.get("key")
+            key = feature_key if feature_key is not None else options.get("key", options.get("variableKey"))
             if throw_for and options.get("type") == throw_for["type"] and key == throw_for["key"]:
                 raise RuntimeError("module failed")
             following = options
@@ -50,9 +50,15 @@ def module_of(spec: dict[str, Any], index: int) -> dict[str, Any]:
         module["beforeEvaluation"] = before_evaluation
     after = spec.get("afterEvaluation")
     if after is not None:
-        module["afterEvaluation"] = lambda evaluation, options: (
-            {**evaluation, **after["set"]} if evaluation.get("type") == after["type"] else evaluation
-        )
+        def after_evaluation(evaluation: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+            throw_for = after.get("throwFor")
+            if throw_for and evaluation.get("type") == throw_for["type"] and evaluation.get("key") == throw_for["key"]:
+                raise RuntimeError("module failed")
+            if "set" in after and evaluation.get("type") == after.get("type"):
+                return {**evaluation, **after["set"]}
+            return evaluation
+
+        module["afterEvaluation"] = after_evaluation
     if spec.get("bucketKey", {}).get("throws"):
         def bucket_key(options: dict[str, Any]) -> str:
             raise RuntimeError("bucketKey failed")
@@ -166,7 +172,13 @@ class ObservationsConformanceTests(unittest.TestCase):
                 value = self.package_call(api, method, call["entry"])
             else:
                 target = f.spawn(call["child"]) if "child" in call else f
-                value = getattr(target, method)(*call.get("args", []))
+                args = list(call.get("args", []))
+                # A getter's options come after its keys and its context, an empty one when args give none.
+                if "options" in call:
+                    names = [arg for arg in args if isinstance(arg, str)]
+                    context = next((arg for arg in args if isinstance(arg, dict)), {})
+                    args = [*names, context, call["options"]]
+                value = getattr(target, method)(*args)
             if "value" in call:
                 self.assertEqual(typed(value), typed(call["value"]), f"call {index} {method}")
         self.assertEqual([typed(item) for item in observations], [typed(item) for item in case["observations"]])

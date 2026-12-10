@@ -1499,6 +1499,40 @@ class HandlerFailureTests(unittest.TestCase):
         self.assertEqual(seen, ["flag paid rule application"])
 
 
+class DefaultsOnFailureTests(unittest.TestCase):
+    def test_a_failed_variation_or_variable_answers_the_calls_default_whatever_failed(self) -> None:
+        def before(options: dict[str, Any]) -> dict[str, Any]:
+            if options["type"] == "variable" and not options.get("featureKey"):
+                raise RuntimeError("before failed")
+            return options
+
+        def after(evaluation: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+            if evaluation["type"] == "variation" or evaluation.get("featureKey") == "plain":
+                raise RuntimeError("after failed")
+            return evaluation
+
+        f, _, diagnostics = setup([{"name": "failing", "beforeEvaluation": before, "afterEvaluation": after}])
+
+        # afterEvaluation fails a feature's variation and variable, beforeEvaluation a global variable.
+        variation = f.evaluate_variation("plain", {}, {"defaultVariationValue": "fallback"})
+        self.assertEqual(variation["reason"], "error")
+        self.assertEqual(variation["variationValue"], "fallback")
+        self.assertEqual(f.get_variation("plain", {}, {"defaultVariationValue": "fallback"}), "fallback")
+        self.assertIsNone(f.get_variation("plain"))
+
+        theme = f.evaluate_variable("theme", {}, {"defaultVariableValue": "dark"})
+        self.assertEqual(theme["reason"], "error")
+        self.assertEqual(theme["variableValue"], "dark")
+        self.assertEqual(f.get_variable("theme", {}, {"defaultVariableValue": "dark"}), "dark")
+        self.assertIsNone(f.get_variable("theme"))
+
+        limit = f.evaluate_variable("plain", "limit", {}, {"defaultVariableValue": 3})
+        self.assertEqual((limit["reason"], limit["variableValue"]), ("error", 3))
+        self.assertEqual(f.get_variable("plain", "limit", {}, {"defaultVariableValue": 3}), 3)
+        self.assertEqual(f.get_variable_integer("plain", "limit", {}, {"defaultVariableValue": 3}), 3)
+        self.assertEqual(diagnostics.count("evaluation_error"), 9)
+
+
 class ModuleContextTests(unittest.TestCase):
     """A context a module returns that is not a dict fails what reads it and nothing more: no getter raises
     past its evaluation when an observer exists (the review of PHP)."""

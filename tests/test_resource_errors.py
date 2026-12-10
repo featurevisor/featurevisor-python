@@ -81,9 +81,13 @@ class ResourceErrorTests(unittest.TestCase):
                     with self.subTest(child=owner is not f, key=key):
                         session = EvaluationSession()
                         options = {"__featurevisor_session": session, "defaultVariableValue": "outer fallback"}
-                        self.assert_error(owner.evaluate_variable(key, {}, options), variable_key=key)
+                        # A failure still reads as an error, and carries the call's default.
+                        failed = owner.evaluate_variable(key, {}, options)
+                        self.assertEqual(failed.pop("variableValue"), "outer fallback")
+                        self.assert_error(failed, variable_key=key)
                         self.assert_clean(session)
-                        self.assertIsNone(owner.get_variable(key, {}, options))
+                        self.assertIsNone(owner.get_variable(key, {}))
+                        self.assertEqual(owner.get_variable(key, {}, options), "outer fallback")
                         self.assert_clean(session)
                         self.assertEqual(owner.get_variable("healthy", {}, options), 7)
                         self.assert_clean(session)
