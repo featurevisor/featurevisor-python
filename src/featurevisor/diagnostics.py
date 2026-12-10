@@ -31,6 +31,9 @@ class _EvaluationDiagnostics:
     def _emit(self, level: str, message: str, details: dict[str, Any] | None = None) -> None:
         if self._is_interested is not None and not self._is_interested(level):
             return
+        self._build(level, message, details)
+
+    def _build(self, level: str, message: str, details: dict[str, Any] | None) -> None:
         details = dict(details or {})
         explicit_code = details.pop("code", None)
         original_error = details.pop("originalError", details.pop("error", None))
@@ -62,7 +65,10 @@ class _EvaluationDiagnostics:
         self._report(diagnostic)
 
     def debug(self, message: str, details: dict[str, Any] | None = None) -> None:
-        self._emit("debug", message, details)
+        # Every getter asks, so the answer for nobody listening costs one check.
+        if self._is_interested is not None and not self._is_interested("debug"):
+            return
+        self._build("debug", message, details)
 
     def warn(self, message: str, details: dict[str, Any] | None = None) -> None:
         self._emit("warn", message, details)

@@ -8,7 +8,7 @@ from .child import FeaturevisorChildInstance
 from ._evaluation_session import DependencySnapshot, EvaluationSession, RequirementInputError, dependency_of, refresh_evaluation_state
 from .evaluation_data_provider import _InstanceEvaluationDataProvider
 from .emitter import Emitter
-from .evaluate import EvaluationReason, evaluate_with_modules, observe_evaluation
+from .evaluate import EvaluationReason, evaluate_with_modules
 from .events import get_changed_context_keys, get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
@@ -19,7 +19,8 @@ from .conditions import (
 from .evaluation_data_provider import DATAFILE_KEYS
 from .events import get_changed_sections
 from .normalize import normalize_datafile, InvalidConditions, ConditionsParseFailure
-from .diagnostics import DEFAULT_LOG_LEVEL, LOG_LEVELS, _EvaluationDiagnostics, should_report, write_diagnostic_to_console
+from .diagnostics import (DEFAULT_LOG_LEVEL, LOG_LEVELS, _LOG_LEVEL_INDEX, _EvaluationDiagnostics, should_report,
+                          write_diagnostic_to_console)
 from .mutations import _array_index, apply_variable_operations
 from .modules import FeaturevisorModule, ModulesManager, PackageEvaluationScope
 from ._supported import find_unsupported_condition, unsupported_diagnostic
@@ -341,7 +342,7 @@ class Featurevisor:
         # A bulk getter's own reads, which observers see as bulk. It goes down the call,
         # never on the instance, so another thread's read, or one an observer makes
         # meanwhile, is the application's own.
-        if options.get("__featurevisor_bulk"):
+        if "__featurevisor_bulk" in options:
             dependencies["__featurevisor_bulk"] = True
         return dependencies
 
@@ -604,10 +605,15 @@ class Featurevisor:
             result = evaluation = {"type": "variable", "key": variable_key, "variableKey": variable_key,
                                    "reason": "error", "error": exc}
             observed_context = context if options.get("__featurevisor_context_is_effective") else self.get_context(context)
-        # Observed once the evaluation's frame of the session has ended, as a feature's is.
+        # Observed once the evaluation's frame of the session has ended, as a feature's is, with where
+        # it came from. A dependency that failed is not handed on: what asked for it fails with it.
         if evaluation is not None and self.modules_manager.observers:
-            observe_evaluation(self.modules_manager, evaluation, observed_context, options.get("__dependency_of"),
-                               options.get("__featurevisor_bulk"), self.datafile)
+            if "__dependency_of" not in options:
+                self.modules_manager.observe(evaluation, observed_context,
+                                             "bulk" if "__featurevisor_bulk" in options else "application",
+                                             self.datafile.failed_observers)
+            elif not isinstance(evaluation.get("error"), RequirementInputError):
+                self.modules_manager.observe(evaluation, observed_context, "dependency", self.datafile.failed_observers)
         return result
 
     def _evaluate_global_variable_impl(self, variable_key: str, context: dict[str, Any], options: dict[str, Any],
@@ -1015,7 +1021,7 @@ class Featurevisor:
                 })
         # Observed once the evaluation's session has ended, with the context after every beforeEvaluation.
         if modules_manager.observers:
-            observe_evaluation(modules_manager, evaluation, evaluated.get("context"), None, None, self.datafile)
+            modules_manager.observe(evaluation, evaluated.get("context"), "application", self.datafile.failed_observers)
         return evaluation
 
     def _package_conditions_are_matched(self, conditions, dependencies, readers, type_, key) -> bool:
@@ -1165,12 +1171,17 @@ class Featurevisor:
     ) -> bool:
         if diagnostic_level == "error":
             return True
+        # should_report inline, since every getter asks whether anyone receives its debug diagnostic.
+        level = _LOG_LEVEL_INDEX.get(diagnostic_level)
+        if level is None:
+            return False
         for subscription in self.module_diagnostic_subscriptions:
             if source_module and subscription["moduleId"] == source_module.id:
                 continue
             if self._should_report_diagnostic(diagnostic_level, subscription["level"]):
                 return True
-        return self._should_report_diagnostic(diagnostic_level, self.log_level)
+        configured = _LOG_LEVEL_INDEX.get(self.log_level)
+        return configured is not None and configured >= level
 
     def _should_report_diagnostic(self, diagnostic_level: str, subscriber_level: str) -> bool:
         return should_report(subscriber_level, diagnostic_level)

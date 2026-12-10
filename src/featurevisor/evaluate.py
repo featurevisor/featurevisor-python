@@ -110,25 +110,15 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
     # Observed once the evaluation's frame of the session has ended, what the caller gets
     # in full, though a dependency's caller reads only the memo's snapshot of it.
     if modules_manager.observers:
-        observe_evaluation(modules_manager, evaluation, named.get("context"), options.get("dependencyOf"),
-                           options.get("__featurevisor_bulk"), options["datafile"])
+        # Where it came from, from the options the call began with, which no module returns. A
+        # dependency that failed is not handed on: the evaluation that asked for it fails with it.
+        if "dependencyOf" not in options:
+            modules_manager.observe(evaluation, named.get("context"),
+                                    "bulk" if "__featurevisor_bulk" in options else "application",
+                                    options["datafile"].failed_observers)
+        elif not isinstance(evaluation.get("error"), RequirementInputError):
+            modules_manager.observe(evaluation, named.get("context"), "dependency", options["datafile"].failed_observers)
     return result
-
-
-def observe_evaluation(modules_manager, evaluation: dict[str, Any], context: Any, dependency_of: Any, bulk: Any,
-                       provider) -> None:
-    """Hands an evaluation to the modules that observe it, with where it came from, taken
-    from the options the call began with, which no module returns: dependency when another
-    evaluation asked for it, bulk for the reads a bulk getter makes itself, and application
-    otherwise. A dependency that failed is not handed on: the evaluation that asked for it
-    fails with it, and is observed."""
-    if dependency_of is not None:
-        if isinstance(evaluation.get("error"), RequirementInputError):
-            return
-        source = "dependency"
-    else:
-        source = "bulk" if bulk else "application"
-    modules_manager.observe(evaluation, context, source, provider.failed_observers)
 
 
 def _find_override_index(overrides: list[dict[str, Any]], context: dict[str, Any], datafile, options: dict[str, Any]) -> int:

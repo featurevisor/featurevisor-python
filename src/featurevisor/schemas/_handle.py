@@ -82,18 +82,20 @@ def _validation_answer(run: Run, root: tuple[dict[str, Any], Validator] | None) 
     """What a validation of the schema's rules answers for modules: its reason, and in its
     details whether it is valid, the schema's hash, and each issue by its path, its code
     and its mutation, never a value or a message, since either can carry what people typed."""
-    node = root[0] if root is not None else None
-    hash_ = node.get("hash") if node is not None else None
-    if not run.failed:
-        issues = _NO_ISSUES
+    if root is None:
+        reason, hash_ = "schema_not_found", None
     else:
-        issues = tuple({"path": issue.path, "code": issue.code} if issue.mutation is None
-                       else {"path": issue.path, "code": issue.code, "mutation": issue.mutation}
-                       for issue in run.issues)
-    valid = not run.failed
-    details = ({"valid": valid, "issues": issues} if hash_ is None
-               else {"valid": valid, "hash": hash_, "issues": issues})
-    reason = ("valid" if valid else "invalid") if node is not None else "schema_not_found"
+        hash_ = root[0].get("hash")
+        reason = "invalid" if run.failed else "valid"
+    if not run.failed:
+        details = ({"valid": True, "issues": _NO_ISSUES} if hash_ is None
+                   else {"valid": True, "hash": hash_, "issues": _NO_ISSUES})
+        return {"reason": reason, "details": details}
+    issues = tuple([{"path": issue.path, "code": issue.code} if issue.mutation is None
+                    else {"path": issue.path, "code": issue.code, "mutation": issue.mutation}
+                    for issue in run.issues])
+    details = ({"valid": False, "issues": issues} if hash_ is None
+               else {"valid": False, "hash": hash_, "issues": issues})
     return {"reason": reason, "details": details}
 
 
@@ -235,12 +237,16 @@ class SchemaHandle:
         that failed, or invalid with no issue to show, fails the value closed, since no
         value can be shown to meet rules that could not be read."""
         store = self._store
-        merged = self._context_for(given)
+        view = self._view
+        merged = self._context_for(given) if given or (view is not None and view.context) else None
         found: list[Any] = [None, None]
+        key = self.key
+        schemas = self._schemas
 
         def answer(context: dict[str, Any], match: Any) -> dict[str, Any]:
-            root = store.resolve(self.key)
-            run = found[0] = self._run(context, match)
+            root = store.resolve(key)
+            run = found[0] = Run(key, Sources(self._form, schemas._messages, MessageInfo(lambda: context)),
+                                 schemas._translate, match)
             found[1] = self._apply_rules(value, run, root)
             return _validation_answer(run, root)
 
