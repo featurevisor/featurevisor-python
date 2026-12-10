@@ -596,21 +596,19 @@ class Featurevisor:
         session: EvaluationSession = options.get("__featurevisor_session") or EvaluationSession()
         options = {**options, "__featurevisor_session": session}
         identity = {"type": "variable", "variableKey": variable_key}
-        # What observers see and the context it used, only kept when there are observers.
-        observed: list[Any] | None = [] if self.modules_manager.observers else None
         try:
             with session.frame(identity):
-                result = self._evaluate_global_variable_impl(variable_key, context, options, session, observed)
+                result, evaluation, observed_context = self._evaluate_global_variable_impl(variable_key, context, options, session)
         except (RequirementInputError, RecursionError) as exc:
             if isinstance(exc, RecursionError):
                 exc = RequirementInputError("Host recursion limit exceeded during dependency evaluation")
-            result = {"type": "variable", "key": variable_key, "variableKey": variable_key, "reason": "error", "error": exc}
-            if observed is not None:
-                observed[:] = [result, context if options.get("__featurevisor_context_is_effective") else self.get_context(context)]
-        # Observed once the evaluation's frame of the session has ended, as a feature's is, with where
-        # it came from. A dependency that failed is not handed on: what asked for it fails with it.
-        if observed:
-            evaluation, observed_context = observed
+            result = evaluation = {"type": "variable", "key": variable_key, "variableKey": variable_key,
+                                   "reason": EvaluationReason.ERROR, "error": exc}
+            observed_context = context if options.get("__featurevisor_context_is_effective") else self.get_context(context)
+        # Observed once the evaluation's frame of the session has ended, as a feature's is, reading the
+        # observers as the phase starts, so one a module added meanwhile observes too, with where it came
+        # from. A dependency that failed is not handed on: what asked for it fails with it.
+        if evaluation is not None and self.modules_manager.observers:
             if "__dependency_of" not in options:
                 self.modules_manager.observe(evaluation, observed_context,
                                              "bulk" if "__featurevisor_bulk" in options else "application",
@@ -620,10 +618,10 @@ class Featurevisor:
         return result
 
     def _evaluate_global_variable_impl(self, variable_key: str, context: dict[str, Any], options: dict[str, Any],
-                                       session: EvaluationSession, observed: list[Any] | None) -> dict[str, Any]:
-        """The global variable's evaluation. A dependency's caller reads the memo's snapshot.
-        When there are observers, `observed` receives what they see and the context it used,
-        and a memo hit leaves it empty, since the read it repeats was observed."""
+                                       session: EvaluationSession) -> tuple[dict[str, Any], dict[str, Any] | None, Any]:
+        """The global variable's evaluation, as (what the caller reads, what observers see, the
+        context it used). A dependency's caller reads the memo's snapshot, and a memo hit is
+        observed by nobody, since the read it repeats was."""
         options = {
             **options,
             "__featurevisor_child_sticky_source": options.get("__featurevisor_child_sticky_source") or
@@ -673,7 +671,7 @@ class Featurevisor:
         }) if "dependencyOf" in evaluation_options else None
         cached = session.get(cache_key)
         if cached is not None:
-            return cached
+            return cached, None, None
         input_options = evaluation_options
         try:
             had_modules = self.modules_manager.has_before_evaluation
@@ -787,16 +785,14 @@ class Featurevisor:
                                     "modulesManager": self.modules_manager,
                                     "stickyFeatures": sticky_features, "stickyVariables": sticky_variables}) if cache_key is not None else None
             snapshot = session.put(cache_key, evaluation) if cache_key is not None and cache_key == post_key else None
-            if observed is not None:
-                observed[:] = [evaluation, resolved_context]
-            return snapshot if snapshot is not None else evaluation
+            return (snapshot if snapshot is not None else evaluation), evaluation, resolved_context
         except Exception as exc:
             if isinstance(exc, RecursionError):
                 exc = RequirementInputError("Host recursion limit exceeded during dependency evaluation")
             # Named as a successful evaluation would be, after every beforeEvaluation, or as
             # asked when that phase raised and so left none of its changes.
             failed_key = evaluation_options.get("variableKey")
-            evaluation = {"type": "variable", "key": failed_key, "variableKey": failed_key, "reason": "error", "error": exc}
+            evaluation = {"type": "variable", "key": failed_key, "variableKey": failed_key, "reason": EvaluationReason.ERROR, "error": exc}
             if evaluation_options.get("dependencyOf") is None or not isinstance(exc, RequirementInputError):
                 self.report_diagnostic({"level": "error", "code": "evaluation_error", "message": "Global variable evaluation failed", "originalError": exc, "details": evaluation})
             post_key = session.key({**input_options, "datafile": self.datafile,
@@ -804,9 +800,7 @@ class Featurevisor:
                                     "stickyFeatures": sticky_features, "stickyVariables": sticky_variables}) if cache_key is not None else None
             if cache_key is not None and cache_key == post_key:
                 session.put(cache_key, evaluation)
-            if observed is not None:
-                observed[:] = [evaluation, evaluation_options.get("context")]
-            return evaluation
+            return evaluation, evaluation, evaluation_options.get("context")
 
     def _compose_variable(self, compose, dependencies):
         if isinstance(compose, str) and compose:

@@ -180,12 +180,19 @@ class ModulesManager:
         return list(self.modules)
 
     def run_before_evaluation_modules(self, options: dict[str, Any], on_option: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+        """Runs every module's beforeEvaluation in registration order, each given what the one
+        before returned. A module that returns no options fails the evaluation, as one that
+        raises does, and the caller then goes on with the options it began with."""
         current = options
         if on_option:
             on_option(current)
         for module in self.modules:
-            current = module.call_before_evaluation(current)
-            if on_option and isinstance(current, dict):
+            if not module.before_evaluation:
+                continue
+            current = module.before_evaluation(current)
+            if not isinstance(current, dict):
+                raise TypeError(f"beforeEvaluation of {module.name or 'a module'} returned no options")
+            if on_option:
                 on_option(current)
         return current
 

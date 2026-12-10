@@ -909,5 +909,50 @@ class FailedWhileEvaluatingTests(unittest.TestCase):
         self.assertEqual((variation["reason"], variation["variationValue"]), ("error", "fallback"))
         self.assertEqual((variable["reason"], variable["variableValue"]), ("error", 9))
 
+
+class BeforeReturnsNothingTests(unittest.TestCase):
+    def test_a_before_that_returns_no_options_fails_every_kind_of_evaluation_named_as_asked(self) -> None:
+        seen: list[str] = []
+        f, api, diagnostics = setup([{
+            "name": "broken", "beforeEvaluation": lambda options: None,
+            "observeEvaluation": lambda evaluation, options: seen.append(
+                f"{evaluation['type']} {evaluation.get('key')} {evaluation['reason']}"),
+        }])
+
+        self.assertEqual(f.evaluate_flag("paid")["reason"], "error")
+        self.assertEqual(f.evaluate_variable("theme")["reason"], "error")
+        self.assertEqual(f.evaluate_variable("plain", "limit")["reason"], "error")
+        evaluation = api["evaluate"]({"type": "test", "key": "first"}, lambda scope: {"reason": "answered"})
+
+        self.assertIsInstance(evaluation["error"], TypeError)
+        self.assertIn("returned no options", str(evaluation["error"]))
+        self.assertEqual(seen, ["flag paid error", "variable theme error", "variable plain error", "test first error"])
+        self.assertEqual(diagnostics, ["evaluation_error"] * 4)
+
+
+class LateObserverTests(unittest.TestCase):
+    def test_an_observer_added_during_before_observes_that_evaluation(self) -> None:
+        for read in ("flag", "global variable", "package"):
+            with self.subTest(read=read):
+                seen: list[str] = []
+                added = [False]
+                f: Any = None
+
+                def before(options):
+                    if not added[0]:
+                        added[0] = True
+                        f.add_module({"name": "late", "observeEvaluation": lambda evaluation, o: seen.append(evaluation["key"])})
+                    return options
+
+                f, api, _ = setup([{"name": "adder", "beforeEvaluation": before}])
+                if read == "flag":
+                    f.is_enabled("paid")
+                elif read == "global variable":
+                    f.get_variable("theme")
+                else:
+                    api["evaluate"]({"type": "test", "key": "first"}, lambda scope: {"reason": "answered"})
+
+                self.assertEqual(seen, [{"flag": "paid", "global variable": "theme", "package": "first"}[read]])
+
 if __name__ == "__main__":
     unittest.main()
