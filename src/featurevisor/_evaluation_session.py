@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import math
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -46,15 +47,31 @@ def _fingerprint(value: Any, active: set[int] | None = None) -> Any:
             return (type(value).__name__, value.isoformat())
         except (OverflowError, ValueError, TypeError):
             return _UNSUPPORTED
-    if not isinstance(value, (dict, list, tuple)):
-        return _UNSUPPORTED
+    if isinstance(value, (dict, list, tuple)):
+        return _collection(value, active)
+    if isinstance(value, (bytes, bytearray)):
+        return (type(value), bytes(value))
+    # Any other collection, such as a read only or custom mapping, a deque or a set, which the
+    # conditions read as nothing but modules may read, keys the memo by its type and content.
+    # One whose walk raises leaves the memo off rather than failing the read.
+    if isinstance(value, (Mapping, Sequence, AbstractSet)):
+        try:
+            return _collection(value, active)
+        except RecursionError:
+            raise
+        except Exception:  # noqa: BLE001
+            return _UNSUPPORTED
+    return _UNSUPPORTED
+
+
+def _collection(value: Any, active: set[int] | None) -> Any:
     active = set() if active is None else active
     identity = id(value)
     if identity in active:
         return _UNSUPPORTED
     active.add(identity)
     try:
-        if isinstance(value, dict):
+        if isinstance(value, (dict, Mapping)):
             items = []
             for key, item in value.items():
                 key_part = _fingerprint(key, active)
@@ -62,11 +79,19 @@ def _fingerprint(value: Any, active: set[int] | None = None) -> Any:
                 if key_part is _UNSUPPORTED or value_part is _UNSUPPORTED:
                     return _UNSUPPORTED
                 items.append((key_part, value_part))
-            return ("object", tuple(sorted(items, key=lambda pair: repr(pair[0]))))
+            entries = tuple(sorted(items, key=lambda pair: repr(pair[0])))
+            # The conditions read inside a dict and nothing else, so other mappings stay apart.
+            return ("object", entries) if isinstance(value, dict) else ("mapping", type(value), entries)
         parts = tuple(_fingerprint(item, active) for item in value)
         if any(part is _UNSUPPORTED for part in parts):
             return _UNSUPPORTED
-        return ("tuple" if isinstance(value, tuple) else "array", parts)
+        if isinstance(value, list):
+            return ("array", parts)
+        if isinstance(value, tuple):
+            return ("tuple", parts)
+        if isinstance(value, AbstractSet):
+            return ("set", type(value), frozenset(parts))
+        return ("sequence", type(value), parts)
     finally:
         active.remove(identity)
 

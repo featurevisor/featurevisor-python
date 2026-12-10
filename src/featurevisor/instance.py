@@ -107,6 +107,9 @@ class Featurevisor:
         # setdefault, which no other thread can split, so building an instance builds no lock.
         self._package_reports: dict[tuple[Any, ...], object] = {}
         self._datafile_lock = Lock()
+        # Merges into the context and sticky values, and the state version, from several
+        # threads at once lose no update. Never held while application code runs.
+        self._state_lock = Lock()
         self.module_diagnostic_subscriptions: list[dict[str, Any]] = []
         self.evaluation_diagnostics = _EvaluationDiagnostics(
             self.report_diagnostic,
@@ -180,7 +183,8 @@ class Featurevisor:
                 self._package_conditions.clear()
                 self._package_checks.clear()
                 self._package_reports.clear()
-                self._state_version += 1
+                with self._state_lock:
+                    self._state_version += 1
             for diagnostic in errors:
                 self.report_diagnostic(diagnostic)
             if details is not None:
@@ -194,20 +198,22 @@ class Featurevisor:
     def set_sticky_features(self, sticky: dict[str, Any], replace: bool = False) -> None:
         if self.closed:
             return
-        previous = self.sticky_features or {}
-        self.sticky_features = dict(sticky) if replace else {**(self.sticky_features or {}), **sticky}
-        self._state_version += 1
-        params = get_params_for_sticky_features_set_event(previous, self.sticky_features, replace)
+        with self._state_lock:
+            previous = self.sticky_features or {}
+            current = self.sticky_features = dict(sticky) if replace else {**(self.sticky_features or {}), **sticky}
+            self._state_version += 1
+        params = get_params_for_sticky_features_set_event(previous, current, replace)
         self.report_diagnostic({"level": "info", "code": "sticky_features_set", "message": "Sticky features set", "details": params})
         self.emitter.trigger("sticky_features_set", params)
 
     def set_sticky_variables(self, sticky: dict[str, Any], replace: bool = False) -> None:
         if self.closed:
             return
-        previous = self.sticky_variables or {}
-        self.sticky_variables = dict(sticky) if replace else {**(self.sticky_variables or {}), **sticky}
-        self._state_version += 1
-        params = get_params_for_sticky_variables_set_event(previous, self.sticky_variables, replace)
+        with self._state_lock:
+            previous = self.sticky_variables or {}
+            current = self.sticky_variables = dict(sticky) if replace else {**(self.sticky_variables or {}), **sticky}
+            self._state_version += 1
+        params = get_params_for_sticky_variables_set_event(previous, current, replace)
         self.report_diagnostic({"level": "info", "code": "sticky_variables_set", "message": "Sticky variables set", "details": params})
         self.emitter.trigger("sticky_variables_set", params)
 
@@ -237,14 +243,16 @@ class Featurevisor:
             return None
         added = self.modules_manager.add(module)
         if added is not None:
-            self._state_version += 1
+            with self._state_lock:
+                self._state_version += 1
         return added
 
     def remove_module(self, name: str) -> None:
         if self.closed:
             return
         self.modules_manager.remove(name)
-        self._state_version += 1
+        with self._state_lock:
+            self._state_version += 1
 
     def on(self, event_name, callback):
         if self.closed:
@@ -264,14 +272,17 @@ class Featurevisor:
     def set_context(self, context: dict[str, Any], replace: bool = False) -> None:
         if self.closed:
             return
-        previous = self.context
-        self.context = dict(context) if replace else {**self.context, **context}
-        self._state_version += 1
-        details: dict[str, Any] = {"context": self.context, "replaced": replace}
+        # A new dict each time, never written into, so an evaluation or an observer holding
+        # the one before keeps it as it was.
+        with self._state_lock:
+            previous = self.context
+            current = self.context = dict(context) if replace else {**self.context, **context}
+            self._state_version += 1
+        details: dict[str, Any] = {"context": current, "replaced": replace}
         # Only a listener or a debug diagnostic receiver reads the changed keys,
         # so only then are they worked out.
         if self.emitter.listeners.get("context_set") or self._diagnostic_is_observed("debug"):
-            details["keys"] = get_changed_context_keys(previous, self.context, None if replace else context)
+            details["keys"] = get_changed_context_keys(previous, current, None if replace else context)
         self.emitter.trigger("context_set", details)
         self.report_diagnostic({
             "level": "debug",
@@ -866,8 +877,8 @@ class Featurevisor:
             "get_entry_keys": self._get_entry_keys,
             "matchConditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
             "match_conditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
-            "evaluate": lambda request, callback: self._evaluate_package(request, callback, module, True),
-            "read": lambda request, callback: self._evaluate_package(request, callback, module),
+            "evaluate": lambda request, callback: self._evaluate_package(request, callback, True),
+            "read": lambda request, callback: self._evaluate_package(request, callback),
         }
 
     def _get_entry(self, section: str, key: str) -> Any:
@@ -893,13 +904,14 @@ class Featurevisor:
             with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=parent):
                 return self._package_conditions_are_matched(conditions, dependencies, readers, type_, key)
         except Exception as error:
+            # Every subscriber hears of it, the calling module's own too.
             self.report_diagnostic({
                 "level": "error", "code": "evaluation_error", "message": "matchConditions failed",
                 "originalError": error, "details": {"type": type_, **({"key": key} if key is not None else {})},
-            }, module)
+            })
             return False
 
-    def _evaluate_package(self, request, callback, module: FeaturevisorModule, strict: bool = False):
+    def _evaluate_package(self, request, callback, strict: bool = False):
         """A package's own entry, evaluated as a getter evaluates a feature, for the
         module API's read and, strict, its evaluate. The request's context is merged
         over the instance's, and every module's beforeEvaluation runs in registration
@@ -945,10 +957,11 @@ class Featurevisor:
                     if strict:
                         failure = error
                     else:
+                        # Every subscriber hears of it, the calling module's own too.
                         self.report_diagnostic({
                             "level": "error", "code": "evaluation_error", "message": "beforeEvaluation failed",
                             "originalError": error, "details": details,
-                        }, module)
+                        })
             refresh_evaluation_state(evaluated)
 
             def match(conditions, readers=None) -> bool:
@@ -964,7 +977,7 @@ class Featurevisor:
                     self.report_diagnostic({
                         "level": "error", "code": "evaluation_error", "message": "matchConditions failed",
                         "originalError": error, "details": details,
-                    }, module)
+                    })
                     return False
 
             if not strict:

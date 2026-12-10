@@ -4,9 +4,12 @@ carries, as JavaScript's evaluationContract.spec.ts does, and what the ports lea
 
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import gc
+import sys
 import threading
+import types
 import unittest
 import weakref
 from typing import Any
@@ -146,6 +149,33 @@ class ObserveEvaluationTests(unittest.TestCase):
                 ])
                 # afterEvaluation saw each dependency once too, since the memo held.
                 self.assertEqual(after, ["flag paid", "flag twice", "flag paid", "test first"])
+
+    def test_observes_a_dependency_read_twice_once_whatever_collection_the_context_holds(self) -> None:
+        point = collections.namedtuple("point", "x y")
+        collections_ = {
+            "read only mapping": types.MappingProxyType({"a": 1, "b": [1, 2]}),
+            "user dict": collections.UserDict({"a": 1}),
+            "ordered dict": collections.OrderedDict([("b", 2), ("a", 1)]),
+            "default dict": collections.defaultdict(list, {"a": [1]}),
+            "tuple": (1, "two", None),
+            "named tuple": point(1, 2),
+            "user list": collections.UserList([1, 2]),
+            "deque": collections.deque([1, 2]),
+            "set": {1, 2, "three"},
+            "frozen set": frozenset({1, 2}),
+            "range": range(3),
+            "bytes": b"bytes",
+            "byte array": bytearray(b"bytes"),
+            "nested": {"list": [types.MappingProxyType({"set": frozenset({(1, 2)})})]},
+        }
+        for name, value in collections_.items():
+            with self.subTest(collection=name):
+                seen: list[str] = []
+                f, _, _ = setup([observer(seen)])
+
+                self.assertTrue(f.is_enabled("twice", {"held": value}))
+
+                self.assertEqual(seen, ["flag paid rule dependency", "flag twice rule application"])
 
     def test_a_dependency_is_observed_once_for_each_evaluation_that_reads_it(self) -> None:
         seen: list[str] = []
@@ -635,20 +665,120 @@ class PackageEvaluationTests(unittest.TestCase):
         self.assertEqual(result, [False, True])
         self.assertEqual(diagnostics.count("evaluation_error"), 1)
 
-    def test_a_failed_package_evaluation_reaches_every_diagnostic_subscriber_the_callers_own_included(self) -> None:
+    def test_a_failed_package_evaluation_or_read_reaches_every_diagnostic_subscriber_the_callers_own_included(self) -> None:
         heard: list[str] = []
         api: dict[str, Any] = {}
 
         def setup_package(module_api):
             api.update(module_api)
-            module_api["on_diagnostic"](lambda diagnostic: heard.append(diagnostic["code"]), {"level": "error"})
+            module_api["on_diagnostic"](lambda diagnostic: heard.append(diagnostic["message"]), {"level": "error"})
+
+        def before(options):
+            if options.get("key") == "broken":
+                raise RuntimeError("before failed")
+            return options
 
         f = create_featurevisor({"datafile": datafile(), "logLevel": "fatal"})
+        f.add_module({"name": "before", "beforeEvaluation": before})
         f.add_module({"name": "package", "setup": setup_package})
 
         api["evaluate"]({"type": "test", "key": "first"}, lambda scope: 1 / 0)
+        api["read"]({"type": "test", "key": "first"}, lambda scope: scope.match_conditions([{"feature": "loop"}]))
+        api["read"]({"type": "test", "key": "broken"}, lambda scope: True)
+        api["match_conditions"]([{"feature": "loop"}], {})
 
-        self.assertEqual(heard, ["evaluation_error"])
+        self.assertEqual(heard, ["Package evaluation failed", "matchConditions failed", "beforeEvaluation failed",
+                                 "matchConditions failed"])
+
+
+class NestedFailureTests(unittest.TestCase):
+    def check(self, variables: dict[str, Any], features: dict[str, Any] | None = None, modules: list[Any] = ()):  # type: ignore[assignment]
+        seen: list[str] = []
+        f, _, diagnostics = setup([*modules, observer(seen)])
+        f.set_datafile({**datafile(), "features": {**datafile()["features"], **(features or {})},
+                        "variables": variables}, True)
+        return f, seen, diagnostics
+
+    def test_a_nested_composition_that_fails_fails_the_outer_evaluation_once_and_is_not_observed(self) -> None:
+        cases = {
+            "a cycle": {"a": {"type": "string", "compose": "b"}, "b": {"type": "string", "compose": "c"},
+                        "c": {"type": "string", "compose": "a"}},
+            "an invalid member": {"a": {"type": "object", "compose": [{"key": "x", "variable": "b"}]},
+                                  "b": {"type": "object", "compose": [{"key": "__proto__", "variable": "c"}]},
+                                  "c": {"type": "string", "defaultValue": "c"}},
+            "an empty composition": {"a": {"type": "object", "compose": [{"key": "x", "variable": "b"}]},
+                                     "b": {"type": "object", "compose": [{"key": "y", "variable": "c"}]},
+                                     "c": {"type": "object", "compose": []}},
+            "a feature reading a cycle": {"a": {"type": "object", "compose": [{"key": "on", "feature": "outer"}]}},
+        }
+        features = {
+            "outer": {"bucketBy": "userId", "traffic": [{"key": "r", "conditions": [{"feature": "inner"}], "percentage": 100000}]},
+            "inner": {"bucketBy": "userId", "traffic": [{"key": "r", "conditions": [{"feature": "loop"}], "percentage": 100000}]},
+        }
+        for name, variables in cases.items():
+            with self.subTest(case=name):
+                f, seen, diagnostics = self.check(variables, features)
+                diagnostics.clear()
+
+                evaluation = f.evaluate_variable("a")
+
+                # Not swallowed into a value, reported once, and observed only where it was asked for.
+                self.assertEqual(evaluation["reason"], "error")
+                self.assertNotIn("variableValue", evaluation)
+                self.assertEqual(diagnostics, ["evaluation_error"])
+                self.assertEqual(seen, ["variable a error application"])
+
+    def test_a_member_whose_module_fails_is_reported_once_observed_and_read_as_null(self) -> None:
+        def fail(options):
+            if options.get("variableKey") == "c":
+                raise RuntimeError("module failed")
+            return options
+
+        f, seen, diagnostics = self.check({"a": {"type": "string", "compose": "b"}, "b": {"type": "string", "compose": "c"},
+                                           "c": {"type": "string", "defaultValue": "c"}},
+                                          modules=[{"name": "fail", "beforeEvaluation": fail}])
+        diagnostics.clear()
+
+        evaluation = f.evaluate_variable("a")
+
+        self.assertEqual((evaluation["reason"], evaluation["variableValue"]), ("variable_composed", None))
+        self.assertEqual(diagnostics, ["evaluation_error"])
+        self.assertEqual(seen, ["variable c error dependency", "variable b variable_composed dependency",
+                                "variable a variable_composed application"])
+
+
+class ConcurrentStateTests(unittest.TestCase):
+    def test_merges_into_the_context_and_sticky_values_from_many_threads_lose_no_update(self) -> None:
+        f = create_featurevisor({"datafile": datafile(), "logLevel": "fatal"})
+        child = f.spawn()
+        barrier = threading.Barrier(8)
+        rounds = 60
+
+        def merge(index: int) -> None:
+            barrier.wait()
+            for round_ in range(rounds):
+                key = f"k{index}-{round_}"
+                f.set_context({key: round_})
+                child.set_context({key: round_})
+                f.set_sticky_features({key: {"enabled": True}})
+                child.set_sticky_variables({key: round_})
+
+        # Switching threads often makes a lost update likely wherever a merge is not guarded.
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            threads = [threading.Thread(target=merge, args=(index,)) for index in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+        finally:
+            sys.setswitchinterval(interval)
+
+        self.assertEqual(len(f.get_context()), 8 * rounds)
+        self.assertEqual(len(child.context), 8 * rounds)
+        self.assertEqual(len(f.sticky_features), 8 * rounds)
+        self.assertEqual(len(child.sticky_variables), 8 * rounds)
 
 
 class OwnershipTests(unittest.TestCase):

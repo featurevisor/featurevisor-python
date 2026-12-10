@@ -23,6 +23,10 @@ def graph_datafile() -> dict:
     }
 
 
+class UnsupportedValue:
+    """A host value of no kind the memo keys, which only modules can tell apart."""
+
+
 class EvaluationSessionTests(unittest.TestCase):
     def test_session_owns_replacement_sticky_maps_until_root_boundary(self):
         class Sticky(dict):
@@ -233,7 +237,8 @@ class EvaluationSessionTests(unittest.TestCase):
         def after(evaluation, options):
             if options.get("variableKey") == "leaf":
                 reads.append(1)
-                return {**evaluation, "variableValue": {1, 2}}
+                # A value of a class the memo cannot key, since a set or any other collection it can.
+                return {**evaluation, "variableValue": UnsupportedValue()}
             return evaluation
         sdk = create_featurevisor({"datafile": datafile, "logLevel": "fatal",
                                    "modules": [{"afterEvaluation": after}]})

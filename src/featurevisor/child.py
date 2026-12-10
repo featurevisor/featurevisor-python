@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from .emitter import Emitter
@@ -18,6 +19,8 @@ class FeaturevisorChildInstance:
         self.emitter = Emitter()
         self._parent_unsubscribers: list[Any] = []
         self._state_version = 0
+        # Merges from several threads at once lose no update. Never held while application code runs.
+        self._state_lock = Lock()
 
     def on(self, event_name, callback):
         if event_name in {"context_set", "sticky_features_set", "sticky_variables_set"}:
@@ -44,30 +47,33 @@ class FeaturevisorChildInstance:
         self.emitter.clear_all()
 
     def set_context(self, context: dict[str, Any], replace: bool = False) -> None:
-        previous = self.context
-        self.context = dict(context) if replace else {**self.context, **context}
-        self._state_version += 1
-        details: dict[str, Any] = {"context": self.context, "replaced": replace}
+        with self._state_lock:
+            previous = self.context
+            current = self.context = dict(context) if replace else {**self.context, **context}
+            self._state_version += 1
+        details: dict[str, Any] = {"context": current, "replaced": replace}
         # Only a listener reads the changed keys, so only then are they worked out.
         if self.emitter.listeners.get("context_set"):
-            details["keys"] = get_changed_context_keys(previous, self.context, None if replace else context)
+            details["keys"] = get_changed_context_keys(previous, current, None if replace else context)
         self.emitter.trigger("context_set", details)
 
     def get_context(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.parent.get_context({**self.context, **(context or {})})
 
     def set_sticky_features(self, sticky: dict[str, Any], replace: bool = False) -> None:
-        previous = self.sticky_features
-        self.sticky_features = dict(sticky) if replace else {**self.sticky_features, **sticky}
-        self._state_version += 1
-        params = get_params_for_sticky_features_set_event(previous, self.sticky_features, replace)
+        with self._state_lock:
+            previous = self.sticky_features
+            current = self.sticky_features = dict(sticky) if replace else {**self.sticky_features, **sticky}
+            self._state_version += 1
+        params = get_params_for_sticky_features_set_event(previous, current, replace)
         self.emitter.trigger("sticky_features_set", params)
 
     def set_sticky_variables(self, sticky: dict[str, Any], replace: bool = False) -> None:
-        previous = self.sticky_variables
-        self.sticky_variables = dict(sticky) if replace else {**self.sticky_variables, **sticky}
-        self._state_version += 1
-        self.emitter.trigger("sticky_variables_set", get_params_for_sticky_variables_set_event(previous, self.sticky_variables, replace))
+        with self._state_lock:
+            previous = self.sticky_variables
+            current = self.sticky_variables = dict(sticky) if replace else {**self.sticky_variables, **sticky}
+            self._state_version += 1
+        self.emitter.trigger("sticky_variables_set", get_params_for_sticky_variables_set_event(previous, current, replace))
 
     def _merge_context(self, context: dict[str, Any] | None) -> dict[str, Any]:
         return {**self.context, **(context or {})}
