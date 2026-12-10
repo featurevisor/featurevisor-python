@@ -120,7 +120,7 @@ Create one instance and reuse it. On a server that handles many users, give each
 
 ### Concurrency
 
-Evaluations are safe from many threads once an instance is set up. A package evaluation's scope is the exception: its conditions answer in one dependency session, so use it only inside the callback it is passed to, one call at a time. Separate package evaluations are safe from many threads. Apply changes, such as `set_datafile`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `add_module`, `remove_module` and `close`, from one thread at a time, never during evaluations. Module, event and diagnostic callbacks synchronize any state of their own.
+Evaluations are safe from many threads once an instance is set up. A package evaluation's scope is the exception: its conditions answer in one dependency session, so use it only inside the callback it is passed to, one call at a time. Separate package evaluations are safe from many threads. Apply changes, such as `set_datafile`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `add_module`, `remove_module` and `close`, from one thread at a time, never during evaluations. Merges into the context and sticky values from several threads lose no update, and a context is replaced rather than changed, so an evaluation or an observer that holds one keeps it as it was. Module, event and diagnostic callbacks synchronize any state of their own.
 
 Every method also has a camelCase name, such as `isEnabled` and `getVariable`.
 
@@ -550,6 +550,7 @@ For `user-4`, `evaluate_flag` returns:
 ```python
 {
     "type": "flag",
+    "key": "checkout",
     "featureKey": "checkout",
     "reason": "rule",
     "bucketKey": "user-4.checkout",
@@ -559,7 +560,7 @@ For `user-4`, `evaluate_flag` returns:
 }
 ```
 
-Every evaluation has a `type` and a `reason`. Others appear when they apply:
+Every evaluation has a `type`, a `key` and a `reason`. `key` names what was read: the feature's key for flags, variations and a feature's variables, the feature a [module](#modules) redirected to when it changed `featureKey`, and a global variable's own key. Others appear when they apply:
 
 - `featureKey`, absent for global variables, so check for it before using it
 - `bucketKey` and `bucketValue`, from 0 to 100,000, and the `ruleKey` that matched
@@ -569,6 +570,7 @@ Every evaluation has a `type` and a `reason`. Others appear when they apply:
 - `variableOverridePaths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
 - `conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
 - `error` when evaluation failed
+- `details`, a package's own answer, in an evaluation whose `type` is the package's, such as a [schema](#schemas) validation's
 
 ### Evaluation reasons
 
@@ -596,7 +598,7 @@ Every evaluation has a `type` and a `reason`. Others appear when they apply:
 
 ## Modules
 
-A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Every part is optional:
+A module hooks into evaluation. It can change the context before an evaluation, change the result after it, see every result the caller gets, or decide how users are bucketed. Every part is optional:
 
 ```python
 def setup(api):
@@ -616,6 +618,8 @@ audit_module = {
         "context": {**options["context"], "plan": "paid"},
     },
     "afterEvaluation": lambda evaluation, options: evaluation,
+    # source and context
+    "observeEvaluation": lambda evaluation, options: None,
     "bucketKey": lambda options: options["bucketKey"],
     # between 0 and 100,000
     "bucketValue": lambda options: options["bucketValue"],
@@ -623,9 +627,13 @@ audit_module = {
 }
 ```
 
-`beforeEvaluation` and `afterEvaluation` run for flags, variations and both kinds of variable, every module in registration order, and must return the options and the evaluation, changed or not. A variable evaluation without a `featureKey` is a global one. Snake case keys, such as `before_evaluation`, work too.
+Every evaluation runs four phases, once each: every module's `beforeEvaluation` in registration order, the evaluation itself, every module's `afterEvaluation`, then every module's `observeEvaluation`. That holds for flags, variations, both kinds of variable and a package's evaluations, such as a [schema](#schemas) validation, whose `type` is `schema` and whose `key` is the schema's, with no `featureKey`. A variable evaluation without a `featureKey` is a global one. Check `type` before reading or changing the rest. Snake case keys, such as `before_evaluation` and `observe_evaluation`, work too.
 
-`beforeEvaluation` also runs when a [schema](#schemas) validates, with `type` `schema` and the schema's `key` instead of a `featureKey`, so context it adds reaches the schema's conditions too. `afterEvaluation` does not run then, since a validation's result is not an evaluation. Check `type` before reading the keys.
+- `beforeEvaluation` returns the options, changed or not, such as with more context. When one module raises, none of the phase's changes apply, and the evaluation fails with reason `error`, named as asked.
+- `afterEvaluation` returns the evaluation. To change it, return a new dictionary, such as `{**evaluation, "enabled": False}`, rather than writing into the one you got, since a package may share parts of its answer. Returning anything but a dictionary, `None` included, fails the evaluation, as raising does. It runs only for an evaluation that completes, so it never gets one that failed.
+- `observeEvaluation` sees what the caller gets, errors included, once the evaluation and its dependencies are done, and what it returns is ignored. `options["source"]` is `"application"`, `"dependency"` for a read another evaluation asked for, or `"bulk"` for the reads `get_feature_evaluations` and `get_variable_evaluations` make, a child's included, and `options["context"]` is the context after every `beforeEvaluation`. The evaluation is the caller's own, so read it and never change it. One that raises changes nothing, the modules after it still observe, and it is reported once per module and datafile as `module_observer_error`, at `error`. An observer that calls a getter observes that read too, as `"application"`, so guard against reading again from inside it.
+
+A module's hooks are read when it is added. `KeyboardInterrupt`, `SystemExit` and other exceptions that are not an `Exception` pass through every phase untouched.
 
 The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
@@ -635,7 +643,9 @@ If `setup` raises, the module is not registered. The SDK removes the diagnostic 
 
 [Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options include `dependencyOf`, naming the requesting evaluation by `type`, `featureKey` and `variableKey`. `dependencyPurpose` is `"condition"` for an eligibility check and `"composition"` for a consumed member value. Direct calls have neither.
 
-When tracking consumed evaluations, skip eligibility checks, not every read with `dependencyOf`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+When tracking consumed evaluations, skip eligibility checks, not every read with `dependencyOf`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs, purpose and requester are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context. A context holding a value of a class the SDK does not know, such as an object of your own, is not memoized, so its repeated reads run every phase each time. Numbers, text, dates and any mapping, sequence or set are.
+
+A dependency is observed as an evaluation of its own, with source `"dependency"`, before the evaluation that asked for it. One that fails is not observed, since its failure fails the evaluation that asked for it.
 
 ### Register a module
 
@@ -659,9 +669,11 @@ A package, such as [schemas](#schemas), reads the datafile through the API `setu
 
 - `get_entry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`. Treat it as read only. `get_entry_keys(section)` lists a section's keys.
 - `match_conditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `options["readers"]` answer leaves only the package knows, such as `input`, returning `featurevisor.conditions.MISSING` for no value. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{"input": "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`.
-- `evaluate({"type": ..., "key": ..., "context": ...}, callback)` evaluates the package's own entry as a getter evaluates a flag. Every module's `beforeEvaluation` runs first, with `type` and `key` naming the entry, and the conditions the callback answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The callback's result is returned.
+- `evaluate({"type": ..., "key": ..., "context": ...}, callback)` answers for the package's own entry as a getter answers for a flag, through every phase. Every module's `beforeEvaluation` runs first, with `type` and `key` naming the entry, and the conditions the callback answers with `scope.match_conditions(conditions, readers)` read the context the modules leave, in one dependency session. The callback returns `{"reason": ..., "details": ...}`. The SDK builds a new evaluation from it, named by the request's `type` and `key` whatever a module's options say, runs `afterEvaluation` on it, hands it to observers and returns it, so build the package's result from what comes back.
+- An exception in any phase, the callback's own included, or a condition that cannot be answered, such as a dependency cycle, answers reason `error` with the `error` and one `evaluation_error` [diagnostic](#diagnostics), which every diagnostic handler hears, the calling module's own included. Once a condition has failed, every later `scope.match_conditions` raises the same error, so a callback that catches cannot answer in part. A callback that answers no reason, or answers `error` instead of raising, answers `error` too.
+- `read({"type": ..., "key": ..., "context": ...}, callback)` reads the entry without answering for it, such as describing a form field: `beforeEvaluation` and the scope as `evaluate` has them, the callback's result returned as it is, no `afterEvaluation` and nothing observed. A condition that fails there reports `evaluation_error` and fails only itself. `read` is what `evaluate` was before 4.3.0.
 
-Feature and variable leaves reach modules as dependencies, with `dependencyOf` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing.
+Feature and variable leaves reach modules as dependencies, with `dependencyOf` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing. Package evaluations are experimental, so this API may change in a minor release.
 
 ## Schemas
 
@@ -700,7 +712,7 @@ if not result.valid:
 - `s.is_valid(key, value)` returns a boolean.
 - `s.parse(key, value)` returns the value, or raises a `SchemaValidationError`, for a server or a script that wants a value or a stop.
 - All three take a context as a third argument, merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
-- A validation runs as the schema's own evaluation, so a [module](#modules)'s `beforeEvaluation` sees it, with `type` `schema` and the schema's `key`, and context the module adds reaches every condition, as it does for flags.
+- A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `type` `schema` and the schema's `key`, so context a module adds reaches every condition, as it does for flags. Its `reason` is `valid`, `invalid` or `schema_not_found`, and its `details` hold `valid`, the schema's `hash` and each issue by its `path`, `code` and `mutation`, never a value or a message. A valid answer's issues are an empty tuple that every valid answer shares. The result follows what `afterEvaluation` returns: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`, worded like any other issue. A condition that fails, such as one reading a dependency cycle, fails the value closed too. Describing a field, its constraints and choices, is a read that nothing observes.
 - `s.keys()` lists the schemas the datafile has, and `s.has(key)` says whether it has one.
 
 A value can be dictionaries, lists, strings, numbers, booleans and `None`, or a dataclass, a pydantic model, a tuple or another mapping or sequence, converted first. A `bool` is never a number, although Python makes it an `int`, and an `int` too big for a double reads as infinity, so it fails a `number` with a `type` issue, as in JavaScript.
@@ -1167,13 +1179,28 @@ make test-example-1
 
 ## Releasing
 
-The next release is `4.2.0`, in which conditions the SDK does not know fail closed and `valueFrom` compares with another value. It includes the optional OpenFeature extra and the schemas subpackage. Before tagging, run `make check`, build both distributions with `python -m build`, and validate them with `python -m twine check dist/*`. Verify a base wheel installation without OpenFeature and a separate installation with the extra. The publish workflow rejects a tag that does not match `pyproject.toml`.
+The next release is `4.3.0`, with the evaluation contract: every evaluation observed, a `key` on each, and package evaluations that answer through every module phase. It includes the optional OpenFeature extra and the schemas subpackage. Before tagging, run `make check`, build both distributions with `python -m build`, and validate them with `python -m twine check dist/*`. Verify a base wheel installation without OpenFeature and a separate installation with the extra. The publish workflow rejects a tag that does not match `pyproject.toml`.
 
 - Update version in pyproject.toml
 - Push commit to main branch
 - Wait for CI to complete
 - Tag the release with the version number `vX.X.X`
 - This will trigger a new release to PyPI
+
+### Release notes for 4.3.0
+
+Changes in 4.3.0 that an application may notice:
+
+- Every evaluation has a `key`, and a package's evaluation has its own `type` and `details`.
+- A module can have `observeEvaluation`, which sees every evaluation the caller gets, errors included, with where it came from and its context. One that raises is reported as `module_observer_error`.
+- `afterEvaluation` runs for a package's evaluations too, such as a schema validation, so a module that changes every evaluation without checking `type` changes those too.
+- The module API's `evaluate` now answers through every phase, with a callback answering `{"reason": ..., "details": ...}`. What it did before is `read`, so a package built on the earlier `evaluate` answers `error` until it moves to `read`. The schemas subpackage moves with the SDK.
+- An `afterEvaluation` that returns anything but a dictionary, `None` included, fails the evaluation.
+- Merges into the context and sticky values from several threads at once lose no update.
+- When a module's `beforeEvaluation` raises, none of the phase's changes apply, and the failed evaluation is named as asked. A failed evaluation is otherwise named as a successful one would be, after the feature a module redirected to.
+- A dependency read twice in one evaluation is evaluated, and so seen by modules, once, whatever numbers, dates or collections the context holds, `NaN`, infinities, read only mappings, tuples and sets included.
+- A schema validation whose condition fails, such as one reading a dependency cycle, fails the value closed with a `refineError`, where that condition only failed itself before.
+- A failure inside a package's `read` or `match_conditions` reaches the diagnostic handlers of the module that asked too.
 
 ### Release notes for 4.2.0
 
