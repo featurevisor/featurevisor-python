@@ -1532,6 +1532,19 @@ class DefaultsOnFailureTests(unittest.TestCase):
         self.assertEqual(f.get_variable_integer("plain", "limit", {}, {"defaultVariableValue": 3}), 3)
         self.assertEqual(diagnostics.count("evaluation_error"), 9)
 
+    def test_a_getter_that_fails_itself_answers_the_default_or_none(self) -> None:
+        f, _, _ = setup()
+
+        def broken(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("broken")
+
+        # The getter's own except: a feature's variable with no options must not raise.
+        f.evaluate_variable = broken  # type: ignore[method-assign]
+        self.assertIsNone(f.get_variable("plain", "limit"))
+        self.assertEqual(f.get_variable("plain", "limit", {}, {"defaultVariableValue": 3}), 3)
+        self.assertIsNone(f.get_variable("theme"))
+        self.assertEqual(f.get_variable("theme", {}, {"defaultVariableValue": "dark"}), "dark")
+
 
 class ModuleContextTests(unittest.TestCase):
     """A context a module returns that is not a dict fails what reads it and nothing more: no getter raises

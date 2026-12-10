@@ -408,7 +408,8 @@ class Featurevisor:
             return None
         except Exception as exc:
             self.report_diagnostic({"level": "error", "code": "evaluation_error", "message": "getVariable failed", "originalError": exc, "details": {"variableKey": feature_or_variable_key}})
-            return (options if isinstance(variable_key_or_context, str) else context_or_options or {}).get("defaultVariableValue")
+            getter_options = options if isinstance(variable_key_or_context, str) else context_or_options
+            return (getter_options or {}).get("defaultVariableValue")
 
     def get_variable_boolean(self, *args):
         return get_value_by_type(self.get_variable(*args), "boolean")
