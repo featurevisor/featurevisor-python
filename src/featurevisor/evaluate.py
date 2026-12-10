@@ -30,6 +30,12 @@ class EvaluationReason(str, Enum):
         return self.value
 
 
+# What a module's options never replace: the instance's own state, its datafile, its
+# diagnostics and its modules. A module sees them, and whatever it returns, the evaluation
+# goes on with the instance's, so one that builds its own options cannot drop them.
+INSTANCE_STATE = frozenset({"_evaluationSession", "datafile", "diagnostics", "reportDiagnostic", "modulesManager"})
+
+
 def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
     session: EvaluationSession = options.get("_evaluationSession") or EvaluationSession()
     options = {**options, "_evaluationSession": session}
@@ -50,12 +56,17 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
                 return cached
             module_options = None
             current_options = options
-            if modules_manager.has_before_evaluation:
-                private = {key: value for key, value in options.items()
-                           if key == "_evaluationSession" or key.startswith("__featurevisor_")}
-                module_options = {key: value for key, value in options.items() if key not in private}
-                module_options = modules_manager.run_before_evaluation_modules(module_options, session.retain)
-                current_options = {**module_options, **private}
+            # Each phase reads the membership once, when it starts.
+            membership = modules_manager.membership
+            if membership.before:
+                # The SDK's own options and the instance's state, which the options after the
+                # phase take from those the call began with, whatever a module returned.
+                kept = {key: value for key, value in options.items()
+                        if key in INSTANCE_STATE or key.startswith("__featurevisor_")}
+                module_options = {key: value for key, value in options.items()
+                                  if key != "_evaluationSession" and not key.startswith("__featurevisor_")}
+                module_options = modules_manager.run_before_evaluation_modules(module_options, session.retain, membership)
+                current_options = {**module_options, **kept}
                 session.retain(current_options)
                 named = current_options
             session.update(current_options)
@@ -80,11 +91,12 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
             # check. Its after hook must still see public options. Only an evaluation
             # that completes goes to modules: one that failed while evaluating, such as
             # when a bucketKey hook raised, is seen by observers alone, as every failure is.
-            if modules_manager.has_after_evaluation and evaluation.get("reason") != EvaluationReason.ERROR:
+            membership = modules_manager.membership
+            if membership.after and evaluation.get("reason") != EvaluationReason.ERROR:
                 if module_options is None:
                     module_options = {key: value for key, value in options.items()
                                       if key != "_evaluationSession" and not key.startswith("__featurevisor_")}
-                evaluation = modules_manager.run_after_evaluation_modules(evaluation, module_options)
+                evaluation = modules_manager.run_after_evaluation_modules(evaluation, module_options, membership)
             result = evaluation
             if session.unchanged(cache_key, options):
                 snapshot = session.put(cache_key, evaluation)
@@ -110,16 +122,19 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
             session.put(cache_key, evaluation)
         result = evaluation
     # Observed once the evaluation's frame of the session has ended, what the caller gets
-    # in full, though a dependency's caller reads only the memo's snapshot of it.
-    if modules_manager.observers:
+    # in full, though a dependency's caller reads only the memo's snapshot of it. The
+    # observers are read now, so one a module or a diagnostic handler added meanwhile observes.
+    observers = modules_manager.membership.observers
+    if observers:
         # Where it came from, from the options the call began with, which no module returns. A
         # dependency that failed is not handed on: the evaluation that asked for it fails with it.
         if "dependencyOf" not in options:
             modules_manager.observe(evaluation, named.get("context"),
                                     "bulk" if "__featurevisor_bulk" in options else "application",
-                                    options["datafile"].failed_observers)
+                                    options["datafile"].failed_observers, observers)
         elif not isinstance(evaluation.get("error"), RequirementInputError):
-            modules_manager.observe(evaluation, named.get("context"), "dependency", options["datafile"].failed_observers)
+            modules_manager.observe(evaluation, named.get("context"), "dependency",
+                                    options["datafile"].failed_observers, observers)
     return result
 
 
@@ -274,14 +289,19 @@ def evaluate(options: dict[str, Any], flag_only: bool = False) -> dict[str, Any]
             return evaluation
 
         bucket_key = get_bucket_key(featureKey=feature_key, bucketBy=feature["bucketBy"], context=context, diagnostics=diagnostics)
-        if modules_manager.has_bucket_key:
+        # Each bucket phase reads the membership once, when it starts.
+        membership = modules_manager.membership
+        if membership.bucket_key:
             bucket_key = modules_manager.run_bucket_key_modules(
-                {"featureKey": feature_key, "context": context, "bucketBy": feature["bucketBy"], "bucketKey": bucket_key}
+                {"featureKey": feature_key, "context": context, "bucketBy": feature["bucketBy"], "bucketKey": bucket_key},
+                membership,
             )
         bucket_value = get_bucketed_number(bucket_key)
-        if modules_manager.has_bucket_value:
+        membership = modules_manager.membership
+        if membership.bucket_value:
             bucket_value = modules_manager.run_bucket_value_modules(
-                {"featureKey": feature_key, "bucketKey": bucket_key, "context": context, "bucketValue": bucket_value}
+                {"featureKey": feature_key, "bucketKey": bucket_key, "context": context, "bucketValue": bucket_value},
+                membership,
             )
 
         matched_traffic = datafile.get_matched_traffic(feature["traffic"], context, options)

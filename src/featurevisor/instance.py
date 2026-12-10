@@ -8,7 +8,7 @@ from .child import FeaturevisorChildInstance
 from ._evaluation_session import DependencySnapshot, EvaluationSession, RequirementInputError, dependency_of, refresh_evaluation_state
 from .evaluation_data_provider import _InstanceEvaluationDataProvider
 from .emitter import Emitter
-from .evaluate import EvaluationReason, evaluate_with_modules
+from .evaluate import INSTANCE_STATE, EvaluationReason, evaluate_with_modules
 from .events import get_changed_context_keys, get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
@@ -610,15 +610,17 @@ class Featurevisor:
                                    "reason": EvaluationReason.ERROR, "error": exc}
             observed_context = context if options.get("__featurevisor_context_is_effective") else self.get_context(context)
         # Observed once the evaluation's frame of the session has ended, as a feature's is, reading the
-        # observers as the phase starts, so one a module added meanwhile observes too, with where it came
-        # from. A dependency that failed is not handed on: what asked for it fails with it.
-        if evaluation is not None and self.modules_manager.observers:
+        # observers as the phase starts, so one a module or a diagnostic handler added meanwhile observes
+        # too, with where it came from. A dependency that failed is not handed on: what asked for it fails with it.
+        observers = self.modules_manager.membership.observers
+        if evaluation is not None and observers:
             if "__dependency_of" not in options:
                 self.modules_manager.observe(evaluation, observed_context,
                                              "bulk" if "__featurevisor_bulk" in options else "application",
-                                             self.datafile.failed_observers)
+                                             self.datafile.failed_observers, observers)
             elif not isinstance(evaluation.get("error"), RequirementInputError):
-                self.modules_manager.observe(evaluation, observed_context, "dependency", self.datafile.failed_observers)
+                self.modules_manager.observe(evaluation, observed_context, "dependency",
+                                             self.datafile.failed_observers, observers)
         return result
 
     def _evaluate_global_variable_impl(self, variable_key: str, context: dict[str, Any], options: dict[str, Any],
@@ -678,11 +680,13 @@ class Featurevisor:
             return cached, None, None
         input_options = evaluation_options
         try:
-            had_modules = self.modules_manager.has_before_evaluation
+            # Each phase reads the membership once, when it starts.
+            membership = self.modules_manager.membership
+            had_modules = membership.before
             if had_modules:
                 evaluation_options = self.modules_manager.run_before_evaluation_modules(
                     {key: value for key, value in evaluation_options.items() if not key.startswith("__featurevisor_")},
-                    session.retain,
+                    session.retain, membership,
                 )
             session.update(evaluation_options)
             resolved_key = evaluation_options["variableKey"]
@@ -774,12 +778,13 @@ class Featurevisor:
 
             if "variableValue" not in evaluation and "defaultVariableValue" in evaluation_options:
                 evaluation["variableValue"] = evaluation_options["defaultVariableValue"]
-            if self.modules_manager.has_after_evaluation:
+            membership = self.modules_manager.membership
+            if membership.after:
                 public_options = (evaluation_options if had_modules else {
                     key: value for key, value in evaluation_options.items()
                     if not key.startswith("__featurevisor_")
                 })
-                evaluation = self.modules_manager.run_after_evaluation_modules(evaluation, public_options)
+                evaluation = self.modules_manager.run_after_evaluation_modules(evaluation, public_options, membership)
             if self._diagnostic_is_observed("debug"):
                 self.report_diagnostic({
                     "level": "debug", "code": str(evaluation["reason"]),
@@ -834,8 +839,9 @@ class Featurevisor:
 
     def get_feature_evaluations(self, context: dict[str, Any] | None = None, feature_keys: list[str] | None = None, options: dict[str, Any] | None = None) -> dict[str, Any]:
         result: dict[str, Any] = {}
-        # Only an observer reads how an evaluation was reached.
-        read = _bulk_options(options) if self.modules_manager.observers else options
+        # Every read is marked as the bulk getter's own, whether or not a module observes when
+        # it starts, so one that starts observing meanwhile sees each later read as bulk.
+        read = _bulk_options(options)
         keys = feature_keys or self.datafile.get_feature_keys()
         for feature_key in keys:
             evaluated: dict[str, Any] = {"enabled": self.is_enabled(feature_key, context or {}, read)}
@@ -853,8 +859,8 @@ class Featurevisor:
         return result
 
     def get_variable_evaluations(self, context: dict[str, Any] | None = None, variable_keys: list[str] | None = None, options: dict[str, Any] | None = None) -> dict[str, Any]:
-        # Only an observer reads how an evaluation was reached.
-        read = _bulk_options(options) if self.modules_manager.observers else (options or {})
+        # Every read is marked as the bulk getter's own, as get_feature_evaluations marks them.
+        read = _bulk_options(options)
         keys = variable_keys or self.datafile.get_variable_keys()
         return {key: self.get_variable(key, context or {}, read) for key in keys}
 
@@ -958,13 +964,18 @@ class Featurevisor:
         with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity):
             session.retain(dependencies)
             evaluated = {**dependencies, "type": type_, "key": key}
-            if modules_manager.has_before_evaluation:
-                private = {name: value for name, value in evaluated.items()
-                           if name == "_evaluationSession" or name.startswith("__featurevisor_")}
-                public = {name: value for name, value in evaluated.items() if name not in private}
+            # Each phase reads the membership once, when it starts.
+            membership = modules_manager.membership
+            if membership.before:
+                # The SDK's own options and the instance's state, kept whatever a module returned,
+                # as a getter keeps them.
+                kept = {name: value for name, value in evaluated.items()
+                        if name in INSTANCE_STATE or name.startswith("__featurevisor_")}
+                public = {name: value for name, value in evaluated.items()
+                          if name != "_evaluationSession" and not name.startswith("__featurevisor_")}
                 try:
-                    module_options = modules_manager.run_before_evaluation_modules(public, session.retain)
-                    evaluated = {**module_options, **private}
+                    module_options = modules_manager.run_before_evaluation_modules(public, session.retain, membership)
+                    evaluated = {**module_options, **kept}
                     session.retain(evaluated)
                 except Exception as error:
                     # The phase applies whole or not at all, so the evaluation goes on as asked.
@@ -996,11 +1007,11 @@ class Featurevisor:
                     return False
 
             if not strict:
-                return callback(PackageEvaluationScope(evaluated["context"], match))
+                return callback(PackageEvaluationScope(evaluated.get("context"), match))
 
             evaluation: dict[str, Any]
             try:
-                answer = callback(PackageEvaluationScope(evaluated["context"], match)) if failure is None else None
+                answer = callback(PackageEvaluationScope(evaluated.get("context"), match)) if failure is None else None
                 # A failure, a module's or a condition's, fails the answer whatever the callback did with it.
                 if failure is not None:
                     raise failure
@@ -1015,11 +1026,12 @@ class Featurevisor:
                 answered = answer.get("details", MISSING)  # type: ignore[union-attr]
                 evaluation = ({"type": type_, "key": key, "reason": reason} if answered is MISSING
                               else {"type": type_, "key": key, "reason": reason, "details": answered})
-                if modules_manager.has_after_evaluation:
+                membership = modules_manager.membership
+                if membership.after:
                     if module_options is None:
                         module_options = {name: value for name, value in evaluated.items()
                                           if name != "_evaluationSession" and not name.startswith("__featurevisor_")}
-                    evaluation = modules_manager.run_after_evaluation_modules(evaluation, module_options)
+                    evaluation = modules_manager.run_after_evaluation_modules(evaluation, module_options, membership)
             except Exception as error:
                 evaluation = {"type": type_, "key": key, "reason": EvaluationReason.ERROR,
                               "error": failure if failure is not None else error}
@@ -1028,9 +1040,12 @@ class Featurevisor:
                     "level": "error", "code": "evaluation_error", "message": "Package evaluation failed",
                     "originalError": evaluation["error"], "details": identity,
                 })
-        # Observed once the evaluation's session has ended, with the context after every beforeEvaluation.
-        if modules_manager.observers:
-            modules_manager.observe(evaluation, evaluated.get("context"), "application", self.datafile.failed_observers)
+        # Observed once the evaluation's session has ended, with the context after every beforeEvaluation,
+        # by the observers there are now.
+        observers = modules_manager.membership.observers
+        if observers:
+            modules_manager.observe(evaluation, evaluated.get("context"), "application",
+                                    self.datafile.failed_observers, observers)
         return evaluation
 
     def _package_conditions_are_matched(self, conditions, dependencies, readers, type_, key) -> bool:
@@ -1132,6 +1147,8 @@ class Featurevisor:
         return _value_or_nothing_is_matched(actual, operator, readers[other](source[other]), "", get_regex)
 
     def clear_module_diagnostic_subscriptions(self, module: FeaturevisorModule) -> None:
+        """A removed module's subscriptions go, and so does any record of its observer failing."""
+        self.datafile.failed_observers.pop(module.id, None)
         with self._subscriptions_lock:
             self.module_diagnostic_subscriptions = [
                 item for item in self.module_diagnostic_subscriptions if item["moduleId"] != module.id

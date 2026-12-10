@@ -936,7 +936,6 @@ class FailedWhileEvaluatingTests(unittest.TestCase):
         self.assertEqual((variation["reason"], variation["variationValue"]), ("error", "fallback"))
         self.assertEqual((variable["reason"], variable["variableValue"]), ("error", 9))
 
-
 class BeforeReturnsNothingTests(unittest.TestCase):
     def test_a_before_that_returns_no_options_fails_every_kind_of_evaluation_named_as_asked(self) -> None:
         seen: list[str] = []
@@ -946,15 +945,19 @@ class BeforeReturnsNothingTests(unittest.TestCase):
                 f"{evaluation['type']} {evaluation.get('key')} {evaluation['reason']}"),
         }])
 
-        self.assertEqual(f.evaluate_flag("paid")["reason"], "error")
-        self.assertEqual(f.evaluate_variable("theme")["reason"], "error")
-        self.assertEqual(f.evaluate_variable("plain", "limit")["reason"], "error")
-        evaluation = api["evaluate"]({"type": "test", "key": "first"}, lambda scope: {"reason": "answered"})
+        failed = [f.evaluate_flag("paid"), f.evaluate_variable("theme"), f.evaluate_variable("plain", "limit"),
+                  api["evaluate"]({"type": "test", "key": "first"}, lambda scope: {"reason": "answered"})]
+        self.assertIsNone(f.get_variable("theme"))
 
-        self.assertIsInstance(evaluation["error"], TypeError)
-        self.assertIn("returned no options", str(evaluation["error"]))
-        self.assertEqual(seen, ["flag paid error", "variable theme error", "variable plain error", "test first error"])
-        self.assertEqual(diagnostics, ["evaluation_error"] * 4)
+        for evaluation in failed:
+            with self.subTest(type=evaluation["type"], key=evaluation["key"]):
+                self.assertEqual(evaluation["reason"], "error")
+                self.assertIsInstance(evaluation["error"], TypeError)
+                # The error names the module, as one an afterEvaluation returns nothing for does.
+                self.assertEqual(str(evaluation["error"]), "beforeEvaluation of broken returned no options")
+        self.assertEqual(seen, ["flag paid error", "variable theme error", "variable plain error", "test first error",
+                                "variable theme error"])
+        self.assertEqual(diagnostics, ["evaluation_error"] * 5)
 
 
 class LateObserverTests(unittest.TestCase):
@@ -1066,27 +1069,62 @@ class ConcurrentMembershipTests(unittest.TestCase):
         finally:
             sys.setswitchinterval(interval)
 
-    def test_two_modules_of_one_name_added_at_once_leave_one(self) -> None:
+    def test_modules_of_one_name_added_at_once_leave_one_set_up_once(self) -> None:
         for _ in range(10):
+            set_up: list[int] = []
             closed: list[int] = []
             diagnostics: list[str] = []
             f = create_featurevisor({"logLevel": "error", "onDiagnostic": lambda d: diagnostics.append(d["code"])})
-            barrier = threading.Barrier(2)
+            barrier = threading.Barrier(8)
 
             def add(index: int) -> None:
                 barrier.wait()
-                f.add_module({"name": "same", "setup": lambda api: time.sleep(0.002),
+                f.add_module({"name": "same", "setup": lambda api: set_up.append(index) or time.sleep(0.002),
                               "close": lambda: closed.append(index)})
 
-            threads = [threading.Thread(target=add, args=(index,)) for index in range(2)]
+            threads = [threading.Thread(target=add, args=(index,)) for index in range(8)]
             for thread in threads:
                 thread.start()
             for thread in threads:
                 thread.join(10)
 
+            # The name is held from its check through setup, so the others are refused before theirs.
             self.assertEqual(sum(1 for module in f.modules_manager.modules if module.name == "same"), 1)
-            self.assertEqual(diagnostics, ["duplicate_module"])
-            self.assertEqual(len(closed), 1)
+            self.assertEqual(len(set_up), 1)
+            self.assertEqual(diagnostics, ["duplicate_module"] * 7)
+            self.assertEqual(closed, [])
+
+    def test_holds_a_modules_name_while_its_setup_runs_so_nothing_added_meanwhile_can_take_it(self) -> None:
+        setups: list[str] = []
+        diagnostics: list[str] = []
+        f: Any = None
+
+        def handler(diagnostic: dict[str, Any]) -> None:
+            diagnostics.append(diagnostic["code"])
+            # A diagnostic handler that adds one of the name while the first sets up.
+            if diagnostic["code"] == "setup_note":
+                f.add_module({"name": "only", "setup": lambda api: setups.append("from a handler")})
+
+        f = create_featurevisor({"datafile": datafile(), "logLevel": "error", "onDiagnostic": handler})
+
+        def first(api: dict[str, Any]) -> None:
+            setups.append("first")
+            f.add_module({"name": "only", "setup": lambda api: setups.append("second")})
+            api["report_diagnostic"]({"level": "error", "code": "setup_note", "message": "setting up"})
+
+        self.assertIsNotNone(f.add_module({"name": "only", "setup": first}))
+
+        self.assertEqual(setups, ["first"])
+        self.assertEqual(diagnostics, ["duplicate_module", "setup_note", "duplicate_module"])
+        self.assertEqual([module.name for module in f.modules_manager.modules], ["only"])
+
+    def test_a_name_whose_setup_failed_can_be_added_again(self) -> None:
+        diagnostics: list[str] = []
+        f = create_featurevisor({"logLevel": "error", "onDiagnostic": lambda d: diagnostics.append(d["code"])})
+
+        self.assertIsNone(f.add_module({"name": "flaky", "setup": lambda api: 1 / 0}))
+        self.assertIsNotNone(f.add_module({"name": "flaky"}))
+        self.assertEqual(diagnostics, ["module_setup_error"])
 
 
 class ReentrancyTests(unittest.TestCase):
@@ -1124,6 +1162,238 @@ class ReentrancyTests(unittest.TestCase):
         thread.start()
         thread.join(20)
         self.assertTrue(done.is_set(), "deadlock")
+
+
+
+def own_options(options: dict[str, Any]) -> dict[str, Any]:
+    """Options a module builds itself from what it read, with a context of its own, and none of the SDK's state."""
+    built = {name: options[name] for name in ("type", "featureKey", "variableKey", "key", "dependencyOf",
+                                               "dependencyPurpose", "defaultVariationValue", "defaultVariableValue")
+             if name in options}
+    return {**built, "context": {**options["context"], "region": "eu"}}
+
+
+class InstanceStateTests(unittest.TestCase):
+    """Whatever a module's beforeEvaluation returns, the evaluation goes on with the instance's own datafile,
+    diagnostics and modules (the reviews of Java and Ruby)."""
+
+    def test_a_module_that_builds_its_own_options_leaves_every_kind_of_evaluation_working(self) -> None:
+        after: list[str] = []
+        seen: list[str] = []
+        f, api, diagnostics = setup([observer(seen, beforeEvaluation=own_options, afterEvaluation=lambda evaluation, options: (
+            after.append(f"{evaluation['type']} {evaluation['key']}") or evaluation))])
+
+        self.assertTrue(f.is_enabled("checkout"))
+        self.assertEqual(f.get_variation("plain"), "treatment")
+        self.assertEqual(f.get_variable("plain", "limit"), 5)
+        self.assertEqual(f.get_variable("gated"), "on")
+        evaluation = api["evaluate"]({"type": "test", "key": "first"}, lambda scope: {
+            "reason": "answered",
+            "details": scope.match_conditions([{"attribute": "region", "operator": "equals", "value": "eu"}, {"feature": "paid"}]),
+        })
+        read = api["read"]({"type": "test", "key": "first"},
+                           lambda scope: scope.match_conditions({"attribute": "region", "operator": "equals", "value": "eu"}))
+
+        self.assertEqual((evaluation["reason"], evaluation["details"]), ("answered", True))
+        self.assertIs(read, True)
+        self.assertEqual(diagnostics, [])
+        self.assertEqual(after, ["flag paid", "flag checkout", "variation plain", "variable plain", "flag paid",
+                                 "variable gated", "flag paid", "test first"])
+        self.assertEqual(seen, [
+            "flag paid rule dependency", "flag checkout rule application", "variation plain allocated application",
+            "variable plain variable_default application", "flag paid rule dependency",
+            "variable gated variable_default application", "flag paid rule dependency", "test first answered application",
+        ])
+
+    def test_a_validation_runs_after_and_matches_its_conditions_when_a_module_builds_its_own_options(self) -> None:
+        from featurevisor.schemas import create_schemas
+
+        after: list[str] = []
+        content = datafile()
+        content["schemas"] = {"signUp": {
+            "hash": "s1", "type": "object", "required": ["email"],
+            "properties": {"email": {"type": "string", "minLength": 3, "mutations": [{
+                "key": "eu", "conditions": [{"attribute": "region", "operator": "equals", "value": "eu"}, {"feature": "paid"}],
+                "operations": [{"op": "set", "path": ["minLength"], "value": 5}]}]}},
+        }}
+        f = create_featurevisor({"datafile": content, "logLevel": "error", "context": {"userId": "user-1"}, "modules": [{
+            "name": "own", "beforeEvaluation": own_options,
+            "afterEvaluation": lambda evaluation, options: after.append(evaluation["type"]) or evaluation}]})
+        s = create_schemas(f)
+
+        result = s.validate("signUp", {"email": "abcd"})
+
+        self.assertEqual([issue.code for issue in result.issues], ["minLength"])
+        self.assertEqual(after, ["flag", "schema"])
+
+
+class NewEvaluationKeyTests(unittest.TestCase):
+    """An evaluation afterEvaluation returns new, without a key, keeps the key before anything observes it,
+    and nothing writes into what a module returned (JavaScript 3ca2d333)."""
+
+    def test_keeps_the_key_of_every_kind_of_evaluation_on_a_copy(self) -> None:
+        returned: list[dict[str, Any]] = []
+        keys: list[Any] = []
+
+        def rebuild(evaluation, options):
+            rebuilt = {name: value for name, value in evaluation.items() if name != "key"}
+            returned.append(rebuilt)
+            return rebuilt
+
+        f, api, _ = setup([{"name": "rebuilder", "afterEvaluation": rebuild,
+                            "observeEvaluation": lambda evaluation, options: keys.append(evaluation.get("key"))}])
+
+        redirected = setup([{"name": "redirect", "beforeEvaluation": lambda options: {**options, "featureKey": "paid"}
+                             if options.get("featureKey") == "renamed" else options},
+                            {"name": "rebuilder", "afterEvaluation": rebuild}])[0]
+        evaluations = [f.evaluate_flag("paid"), f.evaluate_variation("plain"), f.evaluate_variable("plain", "limit"),
+                       f.evaluate_variable("theme"),
+                       api["evaluate"]({"type": "test", "key": "first"}, lambda scope: {"reason": "answered"}),
+                       redirected.evaluate_flag("renamed")]
+
+        self.assertEqual([evaluation["key"] for evaluation in evaluations], ["paid", "plain", "plain", "theme", "first", "paid"])
+        self.assertEqual(keys, ["paid", "plain", "plain", "theme", "first"])
+        # The module's own dicts were never written into.
+        self.assertTrue(all("key" not in item for item in returned))
+
+    def test_keeps_a_key_a_module_set_itself(self) -> None:
+        f, _, _ = setup([{"name": "renamer", "afterEvaluation": lambda evaluation, options: {**evaluation, "key": "other"}}])
+
+        self.assertEqual(f.evaluate_flag("paid")["key"], "other")
+
+
+class MembershipTests(unittest.TestCase):
+    """The modules, which phases they take part in and the observers are one value, published whole
+    (the review of Ruby), and each phase reads it once when it starts."""
+
+    def test_membership_is_one_value_replaced_whole(self) -> None:
+        f, _, _ = setup()
+        manager = f.modules_manager
+        before = manager.membership
+        names = [module.name for module in before.modules]
+
+        remove = f.add_module({"name": "hooks", "beforeEvaluation": lambda options: options,
+                               "observeEvaluation": lambda evaluation, options: None})
+        added = manager.membership
+
+        self.assertIsNot(added, before)
+        self.assertEqual([module.name for module in before.modules], names)
+        self.assertEqual((before.before, before.observers), (False, ()))
+        self.assertEqual((added.before, added.after, [module.name for module in added.observers]), (True, False, ["hooks"]))
+        self.assertIs(manager.modules, added.modules)
+        assert remove is not None
+        remove()
+        self.assertEqual([module.name for module in manager.membership.modules], names)
+        self.assertEqual(manager.membership.observers, ())
+
+    def test_readers_on_other_threads_see_a_membership_whole(self) -> None:
+        f, _, _ = setup()
+        manager = f.modules_manager
+        stop = threading.Event()
+        problems: list[str] = []
+        rounds = [0]
+
+        def read() -> None:
+            while not stop.is_set():
+                membership = manager.membership
+                if membership.before != any(module.before_evaluation for module in membership.modules):
+                    problems.append("before")
+                if membership.observers != tuple(module for module in membership.modules if module.observe_evaluation):
+                    problems.append("observers")
+
+        def churn() -> None:
+            for index in range(300):
+                remove = f.add_module({"name": f"m{index}", "beforeEvaluation": lambda options: options,
+                                       "observeEvaluation": lambda evaluation, options: None})
+                if remove:
+                    remove()
+                rounds[0] += 1
+
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            readers = [threading.Thread(target=read) for _ in range(3)]
+            for thread in readers:
+                thread.start()
+            churn()
+        finally:
+            stop.set()
+            for thread in readers:
+                thread.join(10)
+            sys.setswitchinterval(interval)
+
+        self.assertEqual(rounds[0], 300)
+        self.assertEqual(problems, [])
+
+    def test_a_removed_modules_observer_failure_goes_with_it(self) -> None:
+        def broken(evaluation, options):
+            raise RuntimeError("observer failed")
+
+        f, _, diagnostics = setup()
+        module = FeaturevisorModule({"name": "broken", "observeEvaluation": broken})
+
+        f.add_module(module)
+        f.is_enabled("paid")
+        f.remove_module("broken")
+        f.add_module(module)
+        f.is_enabled("paid")
+
+        # The same module, added again in the same revision, is reported again, and nothing is kept for it meanwhile.
+        self.assertEqual(diagnostics.count("module_observer_error"), 2)
+        f.remove_module("broken")
+        self.assertNotIn(module.id, f.datafile.failed_observers)
+
+
+class ObserveTimeTests(unittest.TestCase):
+    """Observers are read when observing starts, so a module added meanwhile, by a module or by a
+    diagnostic handler, observes the evaluation in progress (Rust's final round)."""
+
+    def test_an_observer_a_diagnostic_handler_adds_mid_evaluation_observes_it(self) -> None:
+        for read, code in (("flag", "rule"), ("global variable", "variable_default"), ("package", "evaluation_error")):
+            with self.subTest(read=read):
+                seen: list[str] = []
+                added = [False]
+                f: Any = None
+
+                def handler(diagnostic: dict[str, Any], code: str = code) -> None:
+                    if diagnostic["code"] == code and not added[0]:
+                        added[0] = True
+                        f.add_module({"name": "late", "observeEvaluation": lambda evaluation, options: seen.append(
+                            f"{evaluation['key']} {options['source']}")})
+
+                f = create_featurevisor({"datafile": datafile(), "logLevel": "debug", "context": {"userId": "user-1"},
+                                         "onDiagnostic": handler})
+                api: dict[str, Any] = {}
+                f.add_module({"name": "api", "setup": api.update})
+                if read == "flag":
+                    f.is_enabled("paid")
+                elif read == "global variable":
+                    f.get_variable("theme")
+                else:
+                    api["evaluate"]({"type": "test", "key": "first"}, lambda scope: 1 / 0)
+
+                self.assertEqual(seen, [{"flag": "paid", "global variable": "theme", "package": "first"}[read] + " application"])
+
+    def test_a_bulk_read_marks_every_read_so_an_observer_added_meanwhile_sees_bulk(self) -> None:
+        seen: list[str] = []
+        added = [False]
+        f: Any = None
+
+        def before(options):
+            if not added[0]:
+                added[0] = True
+                f.add_module({"name": "late", "observeEvaluation": lambda evaluation, options: seen.append(
+                    f"{evaluation['type']} {evaluation['key']} {options['source']}")})
+            return options
+
+        f, _, _ = setup([{"name": "adder", "beforeEvaluation": before}])
+        f.get_feature_evaluations({}, ["paid", "plain"])
+        f.remove_module("late")
+        added[0] = False
+        f.get_variable_evaluations({}, ["theme"])
+
+        self.assertEqual(seen, ["flag paid bulk", "flag plain bulk", "variation plain bulk", "variable plain bulk",
+                                "variable theme bulk"])
 
 
 if __name__ == "__main__":
