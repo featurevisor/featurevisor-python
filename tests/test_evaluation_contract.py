@@ -1036,5 +1036,95 @@ class MemoBoundTests(unittest.TestCase):
         # The key is taken before the dependency is evaluated and checked after it without a walk.
         self.assertEqual(walks[0], once)
 
+
+class ConcurrentMembershipTests(unittest.TestCase):
+    def test_subscribing_and_unsubscribing_from_many_threads_lose_nothing(self) -> None:
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            for _ in range(5):
+                f = create_featurevisor({"logLevel": "fatal"})
+                apis = []
+                for index in range(8):
+                    api: dict[str, Any] = {}
+                    f.add_module({"name": f"m{index}", "setup": api.update})
+                    apis.append(api)
+                barrier = threading.Barrier(8)
+
+                def work(api: dict[str, Any]) -> None:
+                    barrier.wait()
+                    for _ in range(200):
+                        api["on_diagnostic"](lambda diagnostic: None, {"level": "error"})
+                        api["on_diagnostic"](lambda diagnostic: None, {"level": "error"})()
+
+                threads = [threading.Thread(target=work, args=(api,)) for api in apis]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(30)
+                self.assertEqual(len(f.module_diagnostic_subscriptions), 8 * 200)
+        finally:
+            sys.setswitchinterval(interval)
+
+    def test_two_modules_of_one_name_added_at_once_leave_one(self) -> None:
+        for _ in range(10):
+            closed: list[int] = []
+            diagnostics: list[str] = []
+            f = create_featurevisor({"logLevel": "error", "onDiagnostic": lambda d: diagnostics.append(d["code"])})
+            barrier = threading.Barrier(2)
+
+            def add(index: int) -> None:
+                barrier.wait()
+                f.add_module({"name": "same", "setup": lambda api: time.sleep(0.002),
+                              "close": lambda: closed.append(index)})
+
+            threads = [threading.Thread(target=add, args=(index,)) for index in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+
+            self.assertEqual(sum(1 for module in f.modules_manager.modules if module.name == "same"), 1)
+            self.assertEqual(diagnostics, ["duplicate_module"])
+            self.assertEqual(len(closed), 1)
+
+
+class ReentrancyTests(unittest.TestCase):
+    def test_observers_and_hooks_that_change_the_instance_do_not_deadlock(self) -> None:
+        f: Any = None
+        count = [0]
+
+        def observe(evaluation, options):
+            count[0] += 1
+            if count[0] > 20:
+                return
+            f.set_context({"n": count[0]})
+            remove = f.add_module({"name": f"tmp-{count[0]}", "observeEvaluation": lambda e, o: None})
+            f.set_datafile(datafile(str(count[0])), True)
+            f.is_enabled("paid")
+            if remove:
+                remove()
+
+        def before(options):
+            f.set_context({"b": 1})
+            f.set_sticky_features({"x": {"enabled": True}})
+            return options
+
+        f, api, _ = setup([{"name": "o", "observeEvaluation": observe, "beforeEvaluation": before}])
+        done = threading.Event()
+
+        def run() -> None:
+            f.is_enabled("checkout")
+            f.get_feature_evaluations({}, ["paid", "plain"])
+            api["evaluate"]({"type": "t", "key": "k"},
+                            lambda scope: {"reason": "ok", "details": scope.match_conditions([{"feature": "paid"}])})
+            done.set()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(20)
+        self.assertTrue(done.is_set(), "deadlock")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -120,15 +120,7 @@ class ModulesManager:
             return None
 
         if module.name and any(existing.name == module.name for existing in self.modules):
-            self._report(
-                {
-                    "level": "error",
-                    "code": "duplicate_module",
-                    "message": "Duplicate module name",
-                    "moduleName": module.name,
-                },
-                None,
-            )
+            self._report_duplicate(module)
             return None
 
         if self.module_api_factory:
@@ -150,9 +142,18 @@ class ModulesManager:
                 self._close_module(module)
                 return None
 
-        # Replace membership so an active phase keeps its starting list.
+        # Replace membership so an active phase keeps its starting list. The name is checked
+        # again under the lock, since another thread may have added one of it during setup.
         with self._membership_lock:
-            self._set_modules([*self.modules, module])
+            duplicate = bool(module.name) and any(existing.name == module.name for existing in self.modules)
+            if not duplicate:
+                self._set_modules([*self.modules, module])
+        if duplicate:
+            if self.clear_module_diagnostic_subscriptions:
+                self.clear_module_diagnostic_subscriptions(module)
+            self._report_duplicate(module)
+            self._close_module(module)
+            return None
 
         def remove() -> None:
             self.remove(module)
@@ -268,6 +269,17 @@ class ModulesManager:
                 },
                 None,
             )
+
+    def _report_duplicate(self, module: FeaturevisorModule) -> None:
+        self._report(
+            {
+                "level": "error",
+                "code": "duplicate_module",
+                "message": "Duplicate module name",
+                "moduleName": module.name,
+            },
+            None,
+        )
 
     def _report(self, diagnostic: dict[str, Any], module: FeaturevisorModule | None = None) -> None:
         if self.report_diagnostic:

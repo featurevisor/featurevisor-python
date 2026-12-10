@@ -111,7 +111,10 @@ class Featurevisor:
         # Merges into the context and sticky values, and the state version, from several
         # threads at once lose no update. Never held while application code runs.
         self._state_lock = Lock()
+        # Replaced whole under a lock on every change, so a report reads one list without
+        # copying it, and subscribing and unsubscribing from several threads lose nothing.
         self.module_diagnostic_subscriptions: list[dict[str, Any]] = []
+        self._subscriptions_lock = Lock()
         self.evaluation_diagnostics = _EvaluationDiagnostics(
             self.report_diagnostic,
             self._diagnostic_is_observed,
@@ -266,7 +269,8 @@ class Featurevisor:
                 return
             self.closed = True
         self.modules_manager.close_all()
-        self.module_diagnostic_subscriptions = []
+        with self._subscriptions_lock:
+            self.module_diagnostic_subscriptions = []
         self.datafile.close()
         self.emitter.clear_all()
 
@@ -863,12 +867,14 @@ class Featurevisor:
                 "handler": handler,
                 "level": options.get("level") or options.get("logLevel") or "info",
             }
-            self.module_diagnostic_subscriptions.append(subscription)
+            with self._subscriptions_lock:
+                self.module_diagnostic_subscriptions = [*self.module_diagnostic_subscriptions, subscription]
 
             def unsubscribe() -> None:
-                self.module_diagnostic_subscriptions = [
-                    item for item in self.module_diagnostic_subscriptions if item["id"] != subscription["id"]
-                ]
+                with self._subscriptions_lock:
+                    self.module_diagnostic_subscriptions = [
+                        item for item in self.module_diagnostic_subscriptions if item["id"] != subscription["id"]
+                    ]
 
             return unsubscribe
 
@@ -1126,9 +1132,10 @@ class Featurevisor:
         return _value_or_nothing_is_matched(actual, operator, readers[other](source[other]), "", get_regex)
 
     def clear_module_diagnostic_subscriptions(self, module: FeaturevisorModule) -> None:
-        self.module_diagnostic_subscriptions = [
-            item for item in self.module_diagnostic_subscriptions if item["moduleId"] != module.id
-        ]
+        with self._subscriptions_lock:
+            self.module_diagnostic_subscriptions = [
+                item for item in self.module_diagnostic_subscriptions if item["moduleId"] != module.id
+            ]
 
     def report_diagnostic(self, diagnostic: dict[str, Any], source_module: FeaturevisorModule | None = None) -> None:
         level = (diagnostic or {}).get("level") or "info"
@@ -1146,7 +1153,7 @@ class Featurevisor:
                 del diagnostic[key]
         diagnostic["details"] = details
 
-        for subscription in list(self.module_diagnostic_subscriptions):
+        for subscription in self.module_diagnostic_subscriptions:
             if source_module and subscription["moduleId"] == source_module.id:
                 continue
             if self._should_report_diagnostic(diagnostic["level"], subscription["level"]):
