@@ -69,7 +69,7 @@ class PackageConditionsConformanceTests(unittest.TestCase):
         def match(conditions, key: str, names: list[str]) -> bool:
             # Readers in the order given, as a dict keeps it.
             readers = {name: read for name in names}
-            return api["evaluate"](
+            return api["read"](
                 {"type": "schema", "key": key, "context": case.get("context", {})},
                 lambda scope: scope.match_conditions(conditions, readers),
             )

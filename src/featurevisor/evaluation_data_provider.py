@@ -58,6 +58,10 @@ class _InstanceEvaluationDataProvider:
         self._attribute_selectors: dict[int, tuple[Any, Any]] = {}
         self.conditions_are_matched: Any = None
         self.dependency_index: DatafileDependencyIndex | None = None
+        # The modules whose observeEvaluation raised while evaluating this datafile, each
+        # reported once. A new datafile is a new provider, so they report again for it,
+        # and nothing a set_datafile clears can drop a failure recorded against it.
+        self.failed_observers: dict[str, object] = {}
 
     def _entity(self, kind: str, key: str, definitions):
         identity = (kind, key)

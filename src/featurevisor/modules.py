@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import uuid
 from typing import Any, Callable
 
@@ -21,7 +22,10 @@ class PackageEvaluationScope:
 
     def match_conditions(self, conditions: Any, readers: dict[str, Callable[[str], Any]] | None = None) -> bool:
         """Answers conditions as the module API's match_conditions does, with
-        readers for leaves only the package knows, such as "input"."""
+        readers for leaves only the package knows, such as "input". In read, a
+        condition that cannot be answered reports evaluation_error and does not
+        match. In evaluate, it raises, and so does every later one, so the
+        evaluation answers error."""
         return self._match(conditions, readers)
 
     matchConditions = match_conditions
@@ -37,6 +41,7 @@ class FeaturevisorModule:
         self.bucket_value = options.get("bucketValue") or options.get("bucket_value")
         self.before_evaluation = options.get("beforeEvaluation") or options.get("before_evaluation")
         self.after_evaluation = options.get("afterEvaluation") or options.get("after_evaluation")
+        self.observe_evaluation = options.get("observeEvaluation") or options.get("observe_evaluation")
         self.close = options.get("close")
 
     def call_setup(self, api: dict[str, Any]) -> None:
@@ -78,8 +83,14 @@ class ModulesManager:
         clear_module_diagnostic_subscriptions: Callable[[FeaturevisorModule], None] | None = None,
     ) -> None:
         self.modules: list[FeaturevisorModule] = []
+        # The modules with observe_evaluation, replaced whole beside the module list, so a
+        # getter checks one length and an observe phase reads its membership when it starts.
+        self.observers: list[FeaturevisorModule] = []
         self.has_before_evaluation = self.has_after_evaluation = False
         self.has_bucket_key = self.has_bucket_value = False
+        # Membership changes read the list and replace it, so two threads adding at once
+        # must not lose one. Evaluations read the list without it.
+        self._membership_lock = threading.Lock()
         self.report_diagnostic = report_diagnostic
         self.module_api_factory = module_api_factory
         self.clear_module_diagnostic_subscriptions = clear_module_diagnostic_subscriptions
@@ -95,11 +106,13 @@ class ModulesManager:
         if not modules:
             self.has_before_evaluation = self.has_after_evaluation = False
             self.has_bucket_key = self.has_bucket_value = False
+            self.observers = []
             return
         self.has_before_evaluation = any(module.before_evaluation for module in modules)
         self.has_after_evaluation = any(module.after_evaluation for module in modules)
         self.has_bucket_key = any(module.bucket_key for module in modules)
         self.has_bucket_value = any(module.bucket_value for module in modules)
+        self.observers = [module for module in modules if module.observe_evaluation]
 
     def add(self, module: dict[str, Any] | FeaturevisorModule):
         module = FeaturevisorModule(module) if isinstance(module, dict) else module
@@ -138,7 +151,8 @@ class ModulesManager:
                 return None
 
         # Replace membership so an active phase keeps its starting list.
-        self._set_modules([*self.modules, module])
+        with self._membership_lock:
+            self._set_modules([*self.modules, module])
 
         def remove() -> None:
             self.remove(module)
@@ -148,13 +162,14 @@ class ModulesManager:
     def remove(self, name_or_module: str | FeaturevisorModule) -> None:
         removed: list[FeaturevisorModule] = []
         kept: list[FeaturevisorModule] = []
-        for module in self.modules:
-            matches = module is name_or_module or module.name == name_or_module
-            if matches:
-                removed.append(module)
-            else:
-                kept.append(module)
-        self._set_modules(kept)
+        with self._membership_lock:
+            for module in self.modules:
+                matches = module is name_or_module or module.name == name_or_module
+                if matches:
+                    removed.append(module)
+                else:
+                    kept.append(module)
+            self._set_modules(kept)
 
         for module in removed:
             if self.clear_module_diagnostic_subscriptions:
@@ -189,15 +204,48 @@ class ModulesManager:
     def run_after_evaluation_modules(self, evaluation: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
         current = evaluation
         for module in self.modules:
-            current = module.call_after_evaluation(current, options)
+            if not module.after_evaluation:
+                continue
+            current = module.after_evaluation(current, options)
+            # An evaluation fails in any phase rather than reaching the caller as nothing.
+            if not isinstance(current, dict):
+                raise TypeError(f"afterEvaluation of {module.name or 'a module'} returned no evaluation")
         return current
+
+    def observe(self, evaluation: dict[str, Any], context: Any, source: str, failed: dict[str, object]) -> None:
+        """Hands an evaluation the caller gets to every module that observes, with where it
+        came from and the context after every beforeEvaluation, reading the observers when
+        the phase starts. What an observer returns is ignored. One that raises changes
+        nothing, the modules after it still observe, and it is reported once per module in
+        `failed`, the record of the datafile the evaluation read."""
+        options = {"source": source, "context": context}
+        for module in self.observers:
+            hook = module.observe_evaluation
+            if hook is None:
+                continue
+            try:
+                hook(evaluation, options)
+            except Exception as error:
+                # Of two threads failing at once, only the one whose claim is kept reports it.
+                claim = object()
+                if failed.setdefault(module.id, claim) is not claim:
+                    continue
+                self._report({
+                    "level": "error",
+                    "code": "module_observer_error",
+                    "message": "observeEvaluation failed",
+                    "moduleName": module.name,
+                    "originalError": error,
+                    "details": {"type": evaluation.get("type"), "key": evaluation.get("key")},
+                }, None)
 
     def close_all(self) -> None:
         for module in self.modules:
             if self.clear_module_diagnostic_subscriptions:
                 self.clear_module_diagnostic_subscriptions(module)
             self._close_module(module)
-        self._set_modules([])
+        with self._membership_lock:
+            self._set_modules([])
 
     def _close_module(self, module: FeaturevisorModule) -> None:
         try:

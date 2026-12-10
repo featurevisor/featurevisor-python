@@ -26,17 +26,26 @@ def _fingerprint(value: Any, active: set[int] | None = None) -> Any:
     if isinstance(value, bool):
         return ("boolean", value)
     if isinstance(value, (int, float)):
-        if isinstance(value, float) and not math.isfinite(value):
-            return _UNSUPPORTED
-        if isinstance(value, float) and value == 0 and math.copysign(1.0, value) < 0:
-            return ("number", "negative-zero")
+        if isinstance(value, float):
+            # NaN is the one value not equal to itself, so it and the infinities are keyed
+            # by text, and -0.0, which equals 0.0, apart from it, so such a context keeps
+            # its memo. -0.0 costs at most one more evaluation, never a wrong answer.
+            if not math.isfinite(value):
+                return ("number", "nan" if value != value else "infinity" if value > 0 else "-infinity")
+            if value == 0 and math.copysign(1.0, value) < 0:
+                return ("number", "negative-zero")
         # Modules can distinguish Python integers from floats even when the
         # comparison operators deliberately treat their numeric values equally.
         return ("float" if isinstance(value, float) else "integer", value)
     if isinstance(value, str):
         return ("string", value)
     if isinstance(value, (dt.datetime, dt.date)):
-        return (type(value).__name__, value.isoformat())
+        # Aware and naive alike: an aware one's text carries its offset, after its fold.
+        # A time zone that cannot answer leaves the memo off rather than failing the read.
+        try:
+            return (type(value).__name__, value.isoformat())
+        except (OverflowError, ValueError, TypeError):
+            return _UNSUPPORTED
     if not isinstance(value, (dict, list, tuple)):
         return _UNSUPPORTED
     active = set() if active is None else active

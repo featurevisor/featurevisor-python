@@ -34,7 +34,13 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
     session: EvaluationSession = options.get("_evaluationSession") or EvaluationSession()
     options = {**options, "_evaluationSession": session}
     refresh_evaluation_state(options)
+    modules_manager = options["modulesManager"]
     cache_key = None
+    # What the evaluation is named by: the options as asked, then those after every
+    # beforeEvaluation once the whole phase has returned, so a failure is named as a
+    # success would be, and a phase that raised leaves none of its changes.
+    named = options
+    result: dict[str, Any]
     try:
         with session.frame(options):
             session.retain(options)
@@ -42,7 +48,6 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
             cached = session.get(cache_key)
             if cached is not None:
                 return cached
-            modules_manager = options["modulesManager"]
             module_options = None
             current_options = options
             if modules_manager.has_before_evaluation:
@@ -52,6 +57,7 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
                 module_options = modules_manager.run_before_evaluation_modules(module_options, session.retain)
                 current_options = {**module_options, **private}
                 session.retain(current_options)
+                named = current_options
             session.update(current_options)
             refresh_evaluation_state(current_options)
             evaluation = evaluate(current_options)
@@ -77,18 +83,20 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
                     module_options = {key: value for key, value in options.items()
                                       if key != "_evaluationSession" and not key.startswith("__featurevisor_")}
                 evaluation = modules_manager.run_after_evaluation_modules(evaluation, module_options)
+            result = evaluation
             if cache_key == session.key(options):
                 snapshot = session.put(cache_key, evaluation)
                 if snapshot is not None:
-                    return snapshot
-            return evaluation
+                    result = snapshot
     except Exception as exc:
         if isinstance(exc, RecursionError):
             exc = RequirementInputError("Host recursion limit exceeded during dependency evaluation")
+        feature_key = named.get("featureKey")
         evaluation = {
-            "type": options["type"],
-            "featureKey": options["featureKey"],
-            "variableKey": options.get("variableKey"),
+            "type": named.get("type"),
+            "key": feature_key,
+            "featureKey": feature_key,
+            "variableKey": named.get("variableKey"),
             "reason": EvaluationReason.ERROR,
             "error": exc,
         }
@@ -98,7 +106,29 @@ def evaluate_with_modules(options: dict[str, Any]) -> dict[str, Any]:
             options["diagnostics"].error("Error during evaluation", evaluation)
         if cache_key == session.key(options):
             session.put(cache_key, evaluation)
-        return evaluation
+        result = evaluation
+    # Observed once the evaluation's frame of the session has ended, what the caller gets
+    # in full, though a dependency's caller reads only the memo's snapshot of it.
+    if modules_manager.observers:
+        observe_evaluation(modules_manager, evaluation, named.get("context"), options.get("dependencyOf"),
+                           options.get("__featurevisor_bulk"), options["datafile"])
+    return result
+
+
+def observe_evaluation(modules_manager, evaluation: dict[str, Any], context: Any, dependency_of: Any, bulk: Any,
+                       provider) -> None:
+    """Hands an evaluation to the modules that observe it, with where it came from, taken
+    from the options the call began with, which no module returns: dependency when another
+    evaluation asked for it, bulk for the reads a bulk getter makes itself, and application
+    otherwise. A dependency that failed is not handed on: the evaluation that asked for it
+    fails with it, and is observed."""
+    if dependency_of is not None:
+        if isinstance(evaluation.get("error"), RequirementInputError):
+            return
+        source = "dependency"
+    else:
+        source = "bulk" if bulk else "application"
+    modules_manager.observe(evaluation, context, source, provider.failed_observers)
 
 
 def _find_override_index(overrides: list[dict[str, Any]], context: dict[str, Any], datafile, options: dict[str, Any]) -> int:
@@ -126,13 +156,14 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
             if isinstance(flag.get("error"), RequirementInputError):
                 raise flag["error"]
             if flag.get("enabled") is False:
-                evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.DISABLED}
+                evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.DISABLED}
                 feature = datafile.get_feature(feature_key)
                 if type_ == "variable" and feature and variable_key and feature.get("variablesSchema", {}).get(variable_key):
                     variable_schema = feature["variablesSchema"][variable_key]
                     if "disabledValue" in variable_schema:
                         evaluation = {
                             "type": type_,
+                            "key": feature_key,
                             "featureKey": feature_key,
                             "reason": EvaluationReason.VARIABLE_DISABLED,
                             "variableKey": variable_key,
@@ -143,6 +174,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                     elif variable_schema.get("useDefaultWhenDisabled"):
                         evaluation = {
                             "type": type_,
+                            "key": feature_key,
                             "featureKey": feature_key,
                             "reason": EvaluationReason.VARIABLE_DEFAULT,
                             "variableKey": variable_key,
@@ -153,6 +185,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                 if type_ == "variation" and feature and "disabledVariationValue" in feature:
                     evaluation = {
                         "type": type_,
+                        "key": feature_key,
                         "featureKey": feature_key,
                         "reason": EvaluationReason.VARIATION_DISABLED,
                         "variationValue": feature["disabledVariationValue"],
@@ -164,16 +197,17 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
         if sticky and sticky.get(feature_key):
             item = sticky[feature_key]
             if type_ == "flag" and "enabled" in item:
-                evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.STICKY, "stickyFeature": item, "enabled": item["enabled"]}
+                evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.STICKY, "stickyFeature": item, "enabled": item["enabled"]}
                 diagnostics.debug("using sticky enabled", evaluation)
                 return evaluation
             if type_ == "variation" and "variation" in item:
-                evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.STICKY, "variationValue": item["variation"]}
+                evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.STICKY, "variationValue": item["variation"]}
                 diagnostics.debug("using sticky variation", evaluation)
                 return evaluation
             if variable_key and variable_key in item.get("variables", {}):
                 evaluation = {
                     "type": type_,
+                    "key": feature_key,
                     "featureKey": feature_key,
                     "reason": EvaluationReason.STICKY,
                     "variableKey": variable_key,
@@ -184,7 +218,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
 
         feature = datafile.get_feature(feature_key)
         if not feature:
-            evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.FEATURE_NOT_FOUND}
+            evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.FEATURE_NOT_FOUND}
             diagnostics.warn("feature not found", evaluation)
             return evaluation
         if type_ == "flag" and feature.get("deprecated"):
@@ -194,14 +228,14 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
         if variable_key:
             variable_schema = feature.get("variablesSchema", {}).get(variable_key)
             if not variable_schema:
-                evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.VARIABLE_NOT_FOUND, "variableKey": variable_key}
+                evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.VARIABLE_NOT_FOUND, "variableKey": variable_key}
                 diagnostics.warn("variable schema not found", evaluation)
                 return evaluation
             if variable_schema.get("deprecated"):
                 diagnostics.warn("variable is deprecated", {"featureKey": feature_key, "variableKey": variable_key})
 
         if type_ == "variation" and not feature.get("variations"):
-            evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.NO_VARIATIONS}
+            evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.NO_VARIATIONS}
             diagnostics.warn("no variations", evaluation)
             return evaluation
 
@@ -210,18 +244,19 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
         force_index = force_result.get("forceIndex")
         if force:
             if type_ == "flag" and "enabled" in force:
-                evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.FORCED, "forceIndex": force_index, "force": force, "enabled": force["enabled"]}
+                evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.FORCED, "forceIndex": force_index, "force": force, "enabled": force["enabled"]}
                 diagnostics.debug("forced enabled found", evaluation)
                 return evaluation
             if type_ == "variation" and force.get("variation") is not None and feature.get("variations"):
                 variation = next((item for item in feature["variations"] if item["value"] == force["variation"]), None)
                 if variation:
-                    evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.FORCED, "forceIndex": force_index, "force": force, "variation": variation}
+                    evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.FORCED, "forceIndex": force_index, "force": force, "variation": variation}
                     diagnostics.debug("forced variation found", evaluation)
                     return evaluation
             if variable_key and variable_key in force.get("variables", {}):
                 evaluation = {
                     "type": type_,
+                    "key": feature_key,
                     "featureKey": feature_key,
                     "reason": EvaluationReason.FORCED,
                     "forceIndex": force_index,
@@ -235,7 +270,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
 
         if type_ == "flag" and "conditions" in feature and not datafile.conditions_are_matched(feature["conditions"], options):
             evaluation = {
-                "type": type_, "featureKey": feature_key,
+                "type": type_, "key": feature_key, "featureKey": feature_key,
                 "reason": EvaluationReason.CONDITIONS_UNMET,
                 "conditions": feature["conditions"], "enabled": False,
             }
@@ -260,6 +295,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
             if matched_traffic["percentage"] == 0:
                 evaluation = {
                     "type": type_,
+                    "key": feature_key,
                     "featureKey": feature_key,
                     "reason": EvaluationReason.RULE,
                     "bucketKey": bucket_key,
@@ -274,6 +310,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                 if "enabled" in matched_traffic:
                     evaluation = {
                         "type": type_,
+                        "key": feature_key,
                         "featureKey": feature_key,
                         "reason": EvaluationReason.RULE,
                         "bucketKey": bucket_key,
@@ -287,6 +324,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                 if bucket_value <= matched_traffic["percentage"]:
                     evaluation = {
                         "type": type_,
+                        "key": feature_key,
                         "featureKey": feature_key,
                         "reason": EvaluationReason.RULE,
                         "bucketKey": bucket_key,
@@ -303,6 +341,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                     if variation:
                         evaluation = {
                             "type": type_,
+                            "key": feature_key,
                             "featureKey": feature_key,
                             "reason": EvaluationReason.RULE,
                             "bucketKey": bucket_key,
@@ -318,6 +357,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                     if variation:
                         evaluation = {
                             "type": type_,
+                            "key": feature_key,
                             "featureKey": feature_key,
                             "reason": EvaluationReason.ALLOCATED,
                             "bucketKey": bucket_key,
@@ -338,6 +378,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                         override = overrides[override_index]
                         evaluation = {
                             "type": type_,
+                            "key": feature_key,
                             "featureKey": feature_key,
                             "reason": EvaluationReason.VARIABLE_OVERRIDE_RULE,
                             "bucketKey": bucket_key,
@@ -356,6 +397,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                 if variable_key in matched_traffic.get("variables", {}):
                     evaluation = {
                         "type": type_,
+                        "key": feature_key,
                         "featureKey": feature_key,
                         "reason": EvaluationReason.RULE,
                         "bucketKey": bucket_key,
@@ -385,6 +427,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                         override = overrides[override_index]
                         evaluation = {
                             "type": type_,
+                            "key": feature_key,
                             "featureKey": feature_key,
                             "reason": EvaluationReason.VARIABLE_OVERRIDE_VARIATION,
                             "bucketKey": bucket_key,
@@ -403,6 +446,7 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                 if variation and variable_key in variation.get("variables", {}):
                     evaluation = {
                         "type": type_,
+                        "key": feature_key,
                         "featureKey": feature_key,
                         "reason": EvaluationReason.ALLOCATED,
                         "bucketKey": bucket_key,
@@ -417,13 +461,14 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                     return evaluation
 
         if type_ == "variation":
-            evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.NO_MATCH, "bucketKey": bucket_key, "bucketValue": bucket_value}
+            evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.NO_MATCH, "bucketKey": bucket_key, "bucketValue": bucket_value}
             diagnostics.debug("no matched variation", evaluation)
             return evaluation
         if type_ == "variable":
             if variable_schema:
                 evaluation = {
                     "type": type_,
+                    "key": feature_key,
                     "featureKey": feature_key,
                     "reason": EvaluationReason.VARIABLE_DEFAULT,
                     "bucketKey": bucket_key,
@@ -434,16 +479,16 @@ def evaluate(options: dict[str, Any]) -> dict[str, Any]:
                 }
                 diagnostics.debug("using default value", evaluation)
                 return evaluation
-            evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.VARIABLE_NOT_FOUND, "variableKey": variable_key, "bucketKey": bucket_key, "bucketValue": bucket_value}
+            evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.VARIABLE_NOT_FOUND, "variableKey": variable_key, "bucketKey": bucket_key, "bucketValue": bucket_value}
             diagnostics.debug("variable not found", evaluation)
             return evaluation
-        evaluation = {"type": type_, "featureKey": feature_key, "reason": EvaluationReason.NO_MATCH, "bucketKey": bucket_key, "bucketValue": bucket_value, "enabled": False}
+        evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "reason": EvaluationReason.NO_MATCH, "bucketKey": bucket_key, "bucketValue": bucket_value, "enabled": False}
         diagnostics.debug("nothing matched", evaluation)
         return evaluation
     except Exception as exc:
         if isinstance(exc, RecursionError):
             exc = RequirementInputError("Host recursion limit exceeded during dependency evaluation")
-        evaluation = {"type": type_, "featureKey": feature_key, "variableKey": variable_key, "reason": EvaluationReason.ERROR, "error": exc}
+        evaluation = {"type": type_, "key": feature_key, "featureKey": feature_key, "variableKey": variable_key, "reason": EvaluationReason.ERROR, "error": exc}
         # evaluate_with_modules raises dependency failures again and reports them once.
         if not isinstance(exc, RequirementInputError):
             diagnostics.error("Error during evaluation", evaluation)

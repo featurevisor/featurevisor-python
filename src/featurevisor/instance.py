@@ -8,7 +8,7 @@ from .child import FeaturevisorChildInstance
 from ._evaluation_session import DependencySnapshot, EvaluationSession, RequirementInputError, dependency_of, refresh_evaluation_state
 from .evaluation_data_provider import _InstanceEvaluationDataProvider
 from .emitter import Emitter
-from .evaluate import evaluate_with_modules
+from .evaluate import EvaluationReason, evaluate_with_modules, observe_evaluation
 from .events import get_changed_context_keys, get_params_for_datafile_set_event, get_params_for_sticky_features_set_event, get_params_for_sticky_variables_set_event
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
@@ -66,6 +66,12 @@ def _value_at_path(value: Any, path: Any) -> Any:
             # so the comparison never fails the evaluation.
             value = MISSING
     return value
+
+
+def _bulk_options(options: dict[str, Any] | None) -> dict[str, Any]:
+    """The options a bulk getter reads with: the caller's, marked as its own reads, which
+    observers see as bulk. The mark goes down the call, so a child's bulk reads carry it."""
+    return {**options, "__featurevisor_bulk": True} if options else {"__featurevisor_bulk": True}
 
 
 def _reader_names(readers: dict[str, Any]) -> str:
@@ -321,6 +327,11 @@ class Featurevisor:
             dependencies["defaultVariationValue"] = options["defaultVariationValue"]
         if "defaultVariableValue" in options:
             dependencies["defaultVariableValue"] = options["defaultVariableValue"]
+        # A bulk getter's own reads, which observers see as bulk. It goes down the call,
+        # never on the instance, so another thread's read, or one an observer makes
+        # meanwhile, is the application's own.
+        if options.get("__featurevisor_bulk"):
+            dependencies["__featurevisor_bulk"] = True
         return dependencies
 
     def evaluate_flag(self, feature_key: str, context: dict[str, Any] | None = None, options: dict[str, Any] | None = None):
@@ -575,13 +586,24 @@ class Featurevisor:
         identity = {"type": "variable", "variableKey": variable_key}
         try:
             with session.frame(identity):
-                return self._evaluate_global_variable_impl(variable_key, context, options, session)
+                result, evaluation, observed_context = self._evaluate_global_variable_impl(variable_key, context, options, session)
         except (RequirementInputError, RecursionError) as exc:
             if isinstance(exc, RecursionError):
                 exc = RequirementInputError("Host recursion limit exceeded during dependency evaluation")
-            return {**identity, "reason": "error", "error": exc}
+            result = evaluation = {"type": "variable", "key": variable_key, "variableKey": variable_key,
+                                   "reason": "error", "error": exc}
+            observed_context = context if options.get("__featurevisor_context_is_effective") else self.get_context(context)
+        # Observed once the evaluation's frame of the session has ended, as a feature's is.
+        if evaluation is not None and self.modules_manager.observers:
+            observe_evaluation(self.modules_manager, evaluation, observed_context, options.get("__dependency_of"),
+                               options.get("__featurevisor_bulk"), self.datafile)
+        return result
 
-    def _evaluate_global_variable_impl(self, variable_key: str, context: dict[str, Any], options: dict[str, Any], session: EvaluationSession):
+    def _evaluate_global_variable_impl(self, variable_key: str, context: dict[str, Any], options: dict[str, Any],
+                                       session: EvaluationSession) -> tuple[dict[str, Any], dict[str, Any] | None, Any]:
+        """The global variable's evaluation, as (what the caller reads, what observers see, the
+        context it used). A dependency's caller reads the memo's snapshot, and a memo hit is
+        observed by nobody, since the read it repeats was."""
         options = {
             **options,
             "__featurevisor_child_sticky_source": options.get("__featurevisor_child_sticky_source") or
@@ -631,7 +653,7 @@ class Featurevisor:
         }) if "dependencyOf" in evaluation_options else None
         cached = session.get(cache_key)
         if cached is not None:
-            return cached
+            return cached, None, None
         input_options = evaluation_options
         try:
             had_modules = self.modules_manager.has_before_evaluation
@@ -647,7 +669,7 @@ class Featurevisor:
                               "__featurevisor_context_is_effective": True}
             variable = self.datafile.get_global_variable(resolved_key)
             evaluation: dict[str, Any] = {
-                "type": "variable", "variableKey": resolved_key, "reason": "variable_not_found"
+                "type": "variable", "key": resolved_key, "variableKey": resolved_key, "reason": "variable_not_found"
             }
             dependencies = {
                 **self._get_evaluation_dependencies(resolved_context, {
@@ -743,12 +765,15 @@ class Featurevisor:
             if cache_key is not None and cache_key == post_key:
                 snapshot = session.put(cache_key, evaluation)
                 if snapshot is not None:
-                    return snapshot
-            return evaluation
+                    return snapshot, evaluation, resolved_context
+            return evaluation, evaluation, resolved_context
         except Exception as exc:
             if isinstance(exc, RecursionError):
                 exc = RequirementInputError("Host recursion limit exceeded during dependency evaluation")
-            evaluation = {"type": "variable", "variableKey": evaluation_options["variableKey"], "reason": "error", "error": exc}
+            # Named as a successful evaluation would be, after every beforeEvaluation, or as
+            # asked when that phase raised and so left none of its changes.
+            failed_key = evaluation_options.get("variableKey")
+            evaluation = {"type": "variable", "key": failed_key, "variableKey": failed_key, "reason": "error", "error": exc}
             if evaluation_options.get("dependencyOf") is None or not isinstance(exc, RequirementInputError):
                 self.report_diagnostic({"level": "error", "code": "evaluation_error", "message": "Global variable evaluation failed", "originalError": exc, "details": evaluation})
             post_key = session.key({**input_options, "datafile": self.datafile,
@@ -756,7 +781,7 @@ class Featurevisor:
                                     "stickyFeatures": sticky_features, "stickyVariables": sticky_variables}) if cache_key is not None else None
             if cache_key is not None and cache_key == post_key:
                 session.put(cache_key, evaluation)
-            return evaluation
+            return evaluation, evaluation, evaluation_options.get("context")
 
     def _compose_variable(self, compose, dependencies):
         if isinstance(compose, str) and compose:
@@ -786,25 +811,29 @@ class Featurevisor:
 
     def get_feature_evaluations(self, context: dict[str, Any] | None = None, feature_keys: list[str] | None = None, options: dict[str, Any] | None = None) -> dict[str, Any]:
         result: dict[str, Any] = {}
+        # Only an observer reads how an evaluation was reached.
+        read = _bulk_options(options) if self.modules_manager.observers else options
         keys = feature_keys or self.datafile.get_feature_keys()
         for feature_key in keys:
-            evaluated: dict[str, Any] = {"enabled": self.is_enabled(feature_key, context or {}, options)}
+            evaluated: dict[str, Any] = {"enabled": self.is_enabled(feature_key, context or {}, read)}
             if self.datafile.has_variations(feature_key):
-                variation = self.get_variation(feature_key, context or {}, options)
+                variation = self.get_variation(feature_key, context or {}, read)
                 if variation is not None:
                     evaluated["variation"] = variation
             variable_keys = self.datafile.get_variable_keys(feature_key)
             if variable_keys:
                 evaluated["variables"] = {
-                    variable_key: self.get_variable(feature_key, variable_key, context or {}, options)
+                    variable_key: self.get_variable(feature_key, variable_key, context or {}, read)
                     for variable_key in variable_keys
                 }
             result[feature_key] = evaluated
         return result
 
     def get_variable_evaluations(self, context: dict[str, Any] | None = None, variable_keys: list[str] | None = None, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        # Only an observer reads how an evaluation was reached.
+        read = _bulk_options(options) if self.modules_manager.observers else (options or {})
         keys = variable_keys or self.datafile.get_variable_keys()
-        return {key: self.get_variable(key, context or {}, options or {}) for key in keys}
+        return {key: self.get_variable(key, context or {}, read) for key in keys}
 
     def create_module_api(self, module: FeaturevisorModule) -> dict[str, Any]:
         def on_diagnostic(handler, options: dict[str, Any] | None = None):
@@ -837,7 +866,8 @@ class Featurevisor:
             "get_entry_keys": self._get_entry_keys,
             "matchConditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
             "match_conditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
-            "evaluate": lambda request, callback: self._evaluate_package(request, callback, module),
+            "evaluate": lambda request, callback: self._evaluate_package(request, callback, module, True),
+            "read": lambda request, callback: self._evaluate_package(request, callback, module),
         }
 
     def _get_entry(self, section: str, key: str) -> Any:
@@ -869,51 +899,111 @@ class Featurevisor:
             }, module)
             return False
 
-    def _evaluate_package(self, request, callback, module: FeaturevisorModule):
-        """A package's own entry, evaluated as a getter evaluates a feature: the
-        request's context is merged over the instance's, and every module's
-        beforeEvaluation runs in registration order with options whose "type" is
-        the request's, such as "schema", and whose "key" is its key. The callback
-        reads with the context that results, and every condition it matches
-        answers in this one dependency session, with the entry as the requester
-        of feature and variable leaves. A module that raises reports
-        evaluation_error, and the evaluation goes on with the options before the
-        modules. The callback's result is returned as it is."""
+    def _evaluate_package(self, request, callback, module: FeaturevisorModule, strict: bool = False):
+        """A package's own entry, evaluated as a getter evaluates a feature, for the
+        module API's read and, strict, its evaluate. The request's context is merged
+        over the instance's, and every module's beforeEvaluation runs in registration
+        order with options whose "type" is the request's, such as "schema", and whose
+        "key" is its key. The callback reads with the context that results, and every
+        condition it matches answers in this one dependency session, with the entry as
+        the requester of feature and variable leaves.
+
+        read returns the callback's result as it is. A module that raises reports
+        evaluation_error and the evaluation goes on with the options before the
+        modules, and a condition that fails only fails itself.
+
+        evaluate keeps the first failure, a module's in any phase, the callback's own
+        or a condition's: every later condition raises it, and the answer is error
+        whatever the callback returns. Otherwise the callback answers {"reason",
+        "details"}, and the evaluation, a new dict named by the request, goes through
+        afterEvaluation. Either way it is observed and returned."""
         type_ = request.get("type")
         key = request.get("key")
         identity = {"type": type_, **({"key": key} if key is not None else {})}
         details = dict(identity)
         dependencies = self._get_evaluation_dependencies(request.get("context") or {})
         session = dependencies["_evaluationSession"]
+        modules_manager = self.modules_manager
+        # The first failure of an answering evaluation, kept so nothing after it can answer in part.
+        failure: Exception | None = None
+        module_options: dict[str, Any] | None = None
         # One session for every condition the package answers in this evaluation.
         with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity):
             session.retain(dependencies)
             evaluated = {**dependencies, "type": type_, "key": key}
-            if self.modules_manager.has_before_evaluation:
+            if modules_manager.has_before_evaluation:
                 private = {name: value for name, value in evaluated.items()
                            if name == "_evaluationSession" or name.startswith("__featurevisor_")}
                 public = {name: value for name, value in evaluated.items() if name not in private}
                 try:
-                    evaluated = {**self.modules_manager.run_before_evaluation_modules(public, session.retain), **private}
+                    module_options = modules_manager.run_before_evaluation_modules(public, session.retain)
+                    evaluated = {**module_options, **private}
                     session.retain(evaluated)
                 except Exception as error:
-                    self.report_diagnostic({
-                        "level": "error", "code": "evaluation_error", "message": "beforeEvaluation failed",
-                        "originalError": error, "details": details,
-                    }, module)
+                    # The phase applies whole or not at all, so the evaluation goes on as asked.
+                    module_options = None
+                    if strict:
+                        failure = error
+                    else:
+                        self.report_diagnostic({
+                            "level": "error", "code": "evaluation_error", "message": "beforeEvaluation failed",
+                            "originalError": error, "details": details,
+                        }, module)
             refresh_evaluation_state(evaluated)
 
             def match(conditions, readers=None) -> bool:
+                nonlocal failure
+                if failure is not None:
+                    raise failure
                 try:
                     return self._package_conditions_are_matched(conditions, evaluated, readers or {}, type_, key)
                 except Exception as error:
+                    if strict:
+                        failure = error
+                        raise
                     self.report_diagnostic({
                         "level": "error", "code": "evaluation_error", "message": "matchConditions failed",
                         "originalError": error, "details": details,
                     }, module)
                     return False
 
-            return callback(PackageEvaluationScope(evaluated["context"], match))
+            if not strict:
+                return callback(PackageEvaluationScope(evaluated["context"], match))
+
+            evaluation: dict[str, Any]
+            try:
+                answer = callback(PackageEvaluationScope(evaluated["context"], match)) if failure is None else None
+                # A failure, a module's or a condition's, fails the answer whatever the callback did with it.
+                if failure is not None:
+                    raise failure
+                reason = answer.get("reason") if isinstance(answer, dict) else None
+                if not isinstance(reason, str):
+                    raise TypeError(
+                        f'The callback of evaluate for {type_} "{key}" answered no reason. Answer '
+                        '{"reason": ..., "details": ...}, or use read for a result that is not an answer.')
+                # An error is raised, so it has an error, one diagnostic, and no afterEvaluation.
+                if reason == "error":
+                    raise ValueError(f'The callback of evaluate for {type_} "{key}" answered error. Raise the error instead.')
+                answered = answer.get("details", MISSING)  # type: ignore[union-attr]
+                evaluation = ({"type": type_, "key": key, "reason": reason} if answered is MISSING
+                              else {"type": type_, "key": key, "reason": reason, "details": answered})
+                if modules_manager.has_after_evaluation:
+                    if module_options is None:
+                        module_options = {name: value for name, value in evaluated.items()
+                                          if name != "_evaluationSession" and not name.startswith("__featurevisor_")}
+                    evaluation = modules_manager.run_after_evaluation_modules(evaluation, module_options)
+            except Exception as error:
+                evaluation = {"type": type_, "key": key, "reason": EvaluationReason.ERROR,
+                              "error": failure if failure is not None else error}
+                # Every subscriber hears of it, the calling module's own too.
+                self.report_diagnostic({
+                    "level": "error", "code": "evaluation_error", "message": "Package evaluation failed",
+                    "originalError": evaluation["error"], "details": details,
+                })
+        # Observed once the evaluation's session has ended, with the context after every beforeEvaluation.
+        if modules_manager.observers:
+            observe_evaluation(modules_manager, evaluation, evaluated.get("context"), None, None, self.datafile)
+        return evaluation
 
     def _package_conditions_are_matched(self, conditions, dependencies, readers, type_, key) -> bool:
         """A package's conditions, such as a schema mutation's, answered by the

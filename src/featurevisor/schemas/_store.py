@@ -61,9 +61,16 @@ class Store(Resolver):
             remove = f.add_module(FeaturevisorModule({"setup": api.update}))
         self._holds_name = takes_name
         self._remove = remove
-        if "get_entry" not in api or "evaluate" not in api:
+        if "get_entry" not in api:
             self.close()
-            raise RuntimeError("featurevisor.schemas needs a featurevisor whose modules can read datafile sections.")
+            raise RuntimeError("featurevisor.schemas needs a featurevisor whose modules can read datafile sections, "
+                               "4.1.0 or later.")
+        # The module API's evaluate answers since the evaluation contract, which renamed the
+        # earlier evaluate to read, so a featurevisor from before has no read.
+        if "read" not in api:
+            self.close()
+            raise RuntimeError("featurevisor.schemas needs a featurevisor whose modules answer package evaluations, "
+                               "4.3.0 or later.")
         self.api = api
         # A new datafile starts the compiled maps again, whether or not its revision changed.
         self._stops.append(f.on("datafile_set", lambda _details: self._rotate()))
@@ -156,7 +163,7 @@ class Store(Resolver):
         """Runs the callback in the schema's package evaluation, so modules see it as they
         see a getter, and its conditions read the context they leave. Conditions read
         through the SDK, so a segment means in a schema what it means in a flag."""
-        return self.api["evaluate"](
+        return self.api["read"](
             {"type": "schema", "key": schema, "context": context or {}},
             lambda scope: callback(scope.context, lambda conditions, reader: scope.match_conditions(conditions, {"input": reader})),
         )
