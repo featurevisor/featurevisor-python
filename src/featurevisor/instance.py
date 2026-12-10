@@ -596,18 +596,21 @@ class Featurevisor:
         session: EvaluationSession = options.get("__featurevisor_session") or EvaluationSession()
         options = {**options, "__featurevisor_session": session}
         identity = {"type": "variable", "variableKey": variable_key}
+        # What observers see and the context it used, only kept when there are observers.
+        observed: list[Any] | None = [] if self.modules_manager.observers else None
         try:
             with session.frame(identity):
-                result, evaluation, observed_context = self._evaluate_global_variable_impl(variable_key, context, options, session)
+                result = self._evaluate_global_variable_impl(variable_key, context, options, session, observed)
         except (RequirementInputError, RecursionError) as exc:
             if isinstance(exc, RecursionError):
                 exc = RequirementInputError("Host recursion limit exceeded during dependency evaluation")
-            result = evaluation = {"type": "variable", "key": variable_key, "variableKey": variable_key,
-                                   "reason": "error", "error": exc}
-            observed_context = context if options.get("__featurevisor_context_is_effective") else self.get_context(context)
+            result = {"type": "variable", "key": variable_key, "variableKey": variable_key, "reason": "error", "error": exc}
+            if observed is not None:
+                observed[:] = [result, context if options.get("__featurevisor_context_is_effective") else self.get_context(context)]
         # Observed once the evaluation's frame of the session has ended, as a feature's is, with where
         # it came from. A dependency that failed is not handed on: what asked for it fails with it.
-        if evaluation is not None and self.modules_manager.observers:
+        if observed:
+            evaluation, observed_context = observed
             if "__dependency_of" not in options:
                 self.modules_manager.observe(evaluation, observed_context,
                                              "bulk" if "__featurevisor_bulk" in options else "application",
@@ -617,10 +620,10 @@ class Featurevisor:
         return result
 
     def _evaluate_global_variable_impl(self, variable_key: str, context: dict[str, Any], options: dict[str, Any],
-                                       session: EvaluationSession) -> tuple[dict[str, Any], dict[str, Any] | None, Any]:
-        """The global variable's evaluation, as (what the caller reads, what observers see, the
-        context it used). A dependency's caller reads the memo's snapshot, and a memo hit is
-        observed by nobody, since the read it repeats was."""
+                                       session: EvaluationSession, observed: list[Any] | None) -> dict[str, Any]:
+        """The global variable's evaluation. A dependency's caller reads the memo's snapshot.
+        When there are observers, `observed` receives what they see and the context it used,
+        and a memo hit leaves it empty, since the read it repeats was observed."""
         options = {
             **options,
             "__featurevisor_child_sticky_source": options.get("__featurevisor_child_sticky_source") or
@@ -670,7 +673,7 @@ class Featurevisor:
         }) if "dependencyOf" in evaluation_options else None
         cached = session.get(cache_key)
         if cached is not None:
-            return cached, None, None
+            return cached
         input_options = evaluation_options
         try:
             had_modules = self.modules_manager.has_before_evaluation
@@ -698,8 +701,11 @@ class Featurevisor:
             }
             sticky = dependencies.get("stickyVariables") or {}
 
+            # The common answers are built whole, since a dict grown past its first table is
+            # copied into a larger one, which key, the field before them, would otherwise cost.
             if resolved_key in sticky:
-                evaluation.update(reason="sticky", variable=variable, variableValue=sticky[resolved_key])
+                evaluation = {"type": "variable", "key": resolved_key, "variableKey": resolved_key, "reason": "sticky",
+                              "variable": variable, "variableValue": sticky[resolved_key]}
             elif variable:
                 composed = "compose" in variable
                 if "conditions" in variable and not self._conditions_are_matched(variable["conditions"], dependencies):
@@ -738,22 +744,23 @@ class Featurevisor:
                             raise ValueError("Invalid variable override program jump")
                         index = next_index
                     if matched_override is not None:
-                        evaluation.update(
-                            reason="variable_override_rule",
-                            variable=variable,
-                            variableValue=accumulated_value if program is not None else matched_override.get("value"),
-                            variableOverrideIndex=matched_index,
-                        )
+                        evaluation = {"type": "variable", "key": resolved_key, "variableKey": resolved_key,
+                                      "reason": "variable_override_rule", "variable": variable,
+                                      "variableValue": accumulated_value if program is not None else matched_override.get("value"),
+                                      "variableOverrideIndex": matched_index}
                         if "key" in matched_override:
                             evaluation["variableOverrideKey"] = matched_override["key"]
                         if "keyPath" in matched_override:
                             evaluation["variableOverridePath"] = matched_override["keyPath"]
                         if program is not None:
                             evaluation["variableOverridePaths"] = applied_paths
+                    elif composed or "defaultValue" in variable:
+                        evaluation = {"type": "variable", "key": resolved_key, "variableKey": resolved_key,
+                                      "reason": "variable_composed" if composed else "variable_default",
+                                      "variable": variable, "variableValue": source_value}
                     else:
-                        evaluation.update(reason="variable_composed" if composed else "variable_default", variable=variable)
-                        if composed or "defaultValue" in variable:
-                            evaluation["variableValue"] = source_value
+                        evaluation = {"type": "variable", "key": resolved_key, "variableKey": resolved_key,
+                                      "reason": "variable_default", "variable": variable}
                     if isinstance(variable.get("compose"), list) and isinstance(evaluation.get("variableValue"), dict):
                         evaluation["variableValue"] = dict(evaluation["variableValue"])
                 if variable.get("deprecated"):
@@ -779,11 +786,10 @@ class Featurevisor:
             post_key = session.key({**input_options, "datafile": self.datafile,
                                     "modulesManager": self.modules_manager,
                                     "stickyFeatures": sticky_features, "stickyVariables": sticky_variables}) if cache_key is not None else None
-            if cache_key is not None and cache_key == post_key:
-                snapshot = session.put(cache_key, evaluation)
-                if snapshot is not None:
-                    return snapshot, evaluation, resolved_context
-            return evaluation, evaluation, resolved_context
+            snapshot = session.put(cache_key, evaluation) if cache_key is not None and cache_key == post_key else None
+            if observed is not None:
+                observed[:] = [evaluation, resolved_context]
+            return snapshot if snapshot is not None else evaluation
         except Exception as exc:
             if isinstance(exc, RecursionError):
                 exc = RequirementInputError("Host recursion limit exceeded during dependency evaluation")
@@ -798,7 +804,9 @@ class Featurevisor:
                                     "stickyFeatures": sticky_features, "stickyVariables": sticky_variables}) if cache_key is not None else None
             if cache_key is not None and cache_key == post_key:
                 session.put(cache_key, evaluation)
-            return evaluation, evaluation, evaluation_options.get("context")
+            if observed is not None:
+                observed[:] = [evaluation, evaluation_options.get("context")]
+            return evaluation
 
     def _compose_variable(self, compose, dependencies):
         if isinstance(compose, str) and compose:
