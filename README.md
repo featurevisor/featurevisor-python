@@ -719,27 +719,27 @@ else:
     ...  # send or store result.value
 ```
 
-- `s.validate(key, value)` returns a `ValidationResult` with the `value` and its `issues`. It never coerces, fills defaults or strips keys the schema allows. `result.to_dict()` is [Standard Schema's](https://standardschema.dev) shape that every SDK writes, `{"value": ...}` when it passes and `{"issues": [...]}` when it fails.
+- `s.validate(key, value)` returns a `SchemaResult` with the `value` and its `issues`. It never coerces, fills defaults or strips keys the schema allows. `result.to_dict()` is [Standard Schema's](https://standardschema.dev) shape that every SDK writes, `{"value": ...}` when it passes and `{"issues": [...]}` when it fails.
 - `value` is [what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked), the value as the rules [read it](https://featurevisor.com/docs/schemas/#read-what-people-enter): without what is empty or left out, and with text trimmed. With nothing to leave out or trim, it is the value you gave, a dataclass or a pydantic model included, and what you gave never changes. A result that failed holds the value you gave, to show again as it was typed.
 - `s.is_valid(key, value)` returns a boolean, where you need no value back.
-- `s.parse(key, value)` returns that same `value`, or raises a `SchemaValidationError`, for a server or a script that wants a value or a stop. Python keeps the dictionaries and lists the package works with, so a typed value is yours to build from them.
+- `s.parse(key, value)` returns that same `value`, or raises a `SchemaError`, for a server or a script that wants a value or a stop. Python keeps the dictionaries and lists the package works with, so a typed value is yours to build from them.
 - All three take a context as a third argument, by position or as `context=`, merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/mutations/#read-the-context) a schema's rules read.
 - A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `type` `schema` and the schema's `key`. Context a module adds reaches every condition, as it does for flags. Its `reason` is `valid`, `invalid` or `schema_not_found`, and its `details` hold `valid`, the schema's `hash` and each issue by its `path`, `code` and `mutation`, never a value or a message. The result follows what `afterEvaluation` returns: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`. A condition that fails, such as one reading a dependency cycle, fails the value closed too. Describing a field, its constraints and choices, is a read that nothing observes.
 - `s.keys()` lists the schemas the datafile has, in name order by code point, and `s.has(key)` says whether it has one.
 
 A key the datafile does not have [fails closed](#when-validation-fails-closed): every value fails, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key until the next datafile. A target that forgot to deliver a schema is noticed rather than letting everything through.
 
-A `SchemaValidationError` has the schema's key in `schema`, its `issues`, and `flatten()`, the issues by field, so one handler answers every bad request:
+A `SchemaError` has the schema's key in `schema`, its `issues`, and `flattened`, the issues by field, so one handler answers every bad request:
 
 ```python
-from featurevisor.schemas import SchemaValidationError
+from featurevisor.schemas import SchemaError
 
 @app.post("/sign-up")
 def sign_up_endpoint(body: dict):
     try:
         value = s.parse("signUp", body)
-    except SchemaValidationError as error:
-        raise HTTPException(status_code=400, detail=error.flatten().to_dict())
+    except SchemaError as error:
+        raise HTTPException(status_code=400, detail=error.flattened.to_dict())
 
     return create_account(value)
 ```
@@ -780,7 +780,7 @@ Validation reports every issue it finds, so a form can mark every field at once.
 
 A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about. `IssueCode` holds the codes as constants, such as `IssueCode.REQUIRED` and `IssueCode.MIN_LENGTH`, which are the strings themselves.
 
-`flatten_issues` groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library. `result.flatten()` does it for a result, and `to_dict()` writes the JSON, `formErrors` and `fieldErrors`:
+`flatten_issues` groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library. `result.flattened` does it for a result, and `to_dict()` writes the JSON, `formErrors` and `fieldErrors`:
 
 ```python
 from featurevisor.schemas import flatten_issues
@@ -857,7 +857,7 @@ Form libraries validate an empty field by passing no value, and Python has none 
 
 Before the datafile has arrived, or when its target does not deliver the schema, `hash` is `None`, so a form can wait for it.
 
-A few members are this SDK's own conveniences, which the JavaScript package does not have: `issue.field`, `result.flatten()`, `constraints.attributes()`, `option.title` and `info.read(path)` in a [check in code](#check-in-code).
+A few members are this SDK's own conveniences, which the JavaScript package does not have: `issue.field`, `result.flattened`, `constraints.attributes()`, `option.title` and `info.read(path)` in a [check in code](#check-in-code).
 
 ### Read constraints and choices
 
@@ -878,7 +878,7 @@ A few members are this SDK's own conveniences, which the JavaScript package does
 # }
 
 sign_up.field("displayName").constraints
-# Constraints(required=True, min_length=2, max_length=40, min=None, max=None, step=None, multiple=False)
+# FieldConstraints(required=True, min_length=2, max_length=40, min=None, max=None, step=None, multiple=False)
 
 sign_up.field("displayName").constraints.attributes()
 # {"required": True, "minlength": 2, "maxlength": 40}, for a template
@@ -1196,7 +1196,7 @@ Unchecked boxes and empty required lists read this way at every depth, even insi
 
 ### Validate on the server
 
-`parse` answers a request with a value or a `SchemaValidationError`, as [Validate a value](#validate-a-value) shows. A form posted to the server is text, so a handler [reads it by the schema's types](#read-form-data) first, then validates what it read. `parse` returns what was checked, without any field the schema leaves out, whatever the request sent.
+`parse` answers a request with a value or a `SchemaError`, as [Validate a value](#validate-a-value) shows. A form posted to the server is text, so a handler [reads it by the schema's types](#read-form-data) first, then validates what it read. `parse` returns what was checked, without any field the schema leaves out, whatever the request sent.
 
 A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree. A schema whose conditions read who is asking, such as `longerNames` reading `plan`, needs the request's context, so pass it as the third argument of `parse`:
 
@@ -1205,8 +1205,8 @@ A rule changed in your project reaches the browser and the server at their next 
 def sign_up_endpoint(body: dict, user: User):
     try:
         value = s.parse("signUp", body, {"plan": user.plan})
-    except SchemaValidationError as error:
-        raise HTTPException(status_code=400, detail=error.flatten().to_dict())
+    except SchemaError as error:
+        raise HTTPException(status_code=400, detail=error.flattened.to_dict())
 
     return create_account(value)
 ```

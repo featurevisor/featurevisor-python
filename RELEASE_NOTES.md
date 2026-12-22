@@ -8,7 +8,7 @@ Changes for anyone upgrading, in the SDK and in the schemas subpackage.
 - A value is read once before any rule sees it, so a field that is `excluded` is not there and never required, a field that says `blank: absent` is not there when it is `None`, `NaN`, empty or all white space, and text that says `trim: true` has none around it. White space is the set JavaScript trims, which differs from Python's at U+0085 and U+FEFF. Rules, conditions, lookups, checks in code and option sources all see what was read, and a check's `info.input` is read the same way.
 - A schema node with a keyword or a `format` this release does not read now fails every value closed with a `refineError` issue and one `schema_keyword_unsupported` diagnostic, where it was ignored before. `format` reads `date`, `date-time` and `semver`, and any other name, such as `email`, is a project's own `pattern`.
 - A `title` that is empty or all white space is no title. An issue about a field with a real `title` is worded in the form's words, such as `Display name must be at least 2 characters long.`, where it named the path and what it found. An untitled field keeps its message. A message function that answers no text passes to the next message.
-- A `Constraints` of an `integer` has `step` of its `multipleOf`, or 1, and `min` and `max` follow exclusive limits and the multiple, where `step` was always 1. A `number` has no `step`.
+- A `FieldConstraints` of an `integer` has `step` of its `multipleOf`, or 1, and `min` and `max` follow exclusive limits and the multiple, where `step` was always 1. A `number` has no `step`.
 - `before` and `after` read a date alone, such as `2026-12-24`, on either side, as midnight UTC. A date alone did not match before, so a condition that relied on that now matches.
 - Text is conditions when it starts with an object, a list or a string after JavaScript's white space, in a package's conditions, a feature, a segment and a segment test. Text that starts with U+0085 is a segment key now, and text that starts with U+FEFF or a no break space is conditions that fail to parse, where Python's own idea of white space decided it.
 - `render_as` of a string with `format: date` is `"date"`.
@@ -17,17 +17,18 @@ Changes for anyone upgrading, in the SDK and in the schemas subpackage.
 - Schema specs name why a datafile lacks the schema in three ways, as the JavaScript runner does: a target that builds schema 2 datafiles, a target that does not deliver the schema, and a datafile without a target whose file could not be read.
 - Issues, flattened issues, constraints, options and progress have `to_dict()` in the JavaScript shape, `formErrors` and `fieldErrors` included, for `json.dumps`. Attribute names stay in snake case.
 - `flatten_issues` and `order_issues` are exported from `featurevisor.schemas` for any list of issues, and a `SchemaIssue` of your own needs only a message, a path and a code, since `params` and `schema` default to empty.
-- `IssueCode` holds the issue codes as constants, and `KINDS` is now `RENDER_AS`, the name JavaScript uses. Values are the same strings.
+- `IssueCode` holds the issue codes as constants, and `RenderAs` the render kinds, which replaces the `KINDS` tuple. Values are the same strings.
 - A key the datafile lacks leaves nothing behind in what a schema works out per key, however many a request names.
 - A view no longer keeps answers computed under an older context labelled with a newer one when `set_context` lands during a read, an issue's `options` and `const` params are copies that share nothing with the datafile, and a path that names a list index more than 1,024 past the end of the list places nothing and validates the field's value on its own.
 - A datafile set with the same revision as the one before reaches every cache, diagnostics are told again for each datafile set, and a `oneOf` of constants through references is decided for the schemas it leads to at each call.
 - A form's `messages` take the shape of a schema's `messages`: a key that holds a message is an issue code and a key that holds a map is a field path, so `"address.city"` written out and `{"address": {"city": ...}}` nested word the same field, and an item is `[]` at any index.
 - `ais_valid` and `aparse` are the async twins of `is_valid` and `parse`, beside `avalidate`.
 - `from_form_data` also reads a raw `application/x-www-form-urlencoded` body as text or bytes, decoded as `URLSearchParams` does, and the multi dict of Django, werkzeug and Starlette, and raises a `TypeError` that says what it takes for anything else.
-- `ValidationResult.to_dict()` is Standard Schema's shape, `{"value": ...}` when it passes and `{"issues": [...]}` when it fails.
+- `SchemaResult.to_dict()` is Standard Schema's shape, `{"value": ...}` when it passes and `{"issues": [...]}` when it fails.
 - `SchemaIssue.of(path, code, message)` builds an issue of your own, and `RenderAs` holds the render kinds as constants beside `IssueCode`.
 - `starting_values` takes its context by position as well as by keyword, as `validate` and `with_input` do.
 - The README's schemas section follows the JavaScript page, in its sections and order, with `signUp` as its one running example and its outputs, the issue code table with its params, the `render_as` table, the translation and server context notes, one table of schema diagnostics and the bounds in one place. The stale second table of contents block is gone.
+- Breaking, in the experimental schemas package only: its public names are JavaScript's. `SchemaValidationError` is `SchemaError`, `ValidationResult` is `SchemaResult`, `Constraints` is `FieldConstraints` and `Progress` is `SchemaProgress`. `flatten()` on a result and on the error is the `flattened` property. The `KINDS` and `RENDER_AS` tuples are gone, and `RenderAs` holds the kinds. The main SDK is unchanged.
 
 New:
 
