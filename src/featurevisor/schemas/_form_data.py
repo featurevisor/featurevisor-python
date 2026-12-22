@@ -18,14 +18,10 @@ from ._variants import resolve_node, variant_for
 _NUMBER = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?", re.ASCII)
 _INTEGER = re.compile(r"[+-]?[0-9]+", re.ASCII)
 _MAX_SAFE_INTEGER = 9007199254740991
-# A name with more steps than any value is read as deep is left out.
 
 FormData = str | bytes | Mapping[str, Sequence[str]] | Iterable[tuple[str, str]]
 """Names with their texts: a raw body, a mapping of names to lists, as urllib.parse.parse_qs gives, or name and
 value pairs in the order a browser posted them, as parse_qsl gives."""
-
-Container = dict[str, Any] | list[Any]
-
 
 _ESCAPE = re.compile(rb"%([0-9A-Fa-f]{2})")
 

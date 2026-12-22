@@ -12,7 +12,7 @@ from ._engine import (Matcher, Resolver, condition_tree, has_mutations, inputs_o
 from ._json import ABSENT, is_held, key_of, same
 from ._keywords import (READ_KEYWORDS, Reader, describe_keywords, inputs_of_source, is_default_read, read_keywords)
 from ._nodes import INLINED, MAX_REFERENCE_DEPTH, child_of, follow_node, reference_of
-from ._paths import MAX_PATH_STEPS, Step, format_steps, join_key, join_paths, parse_path
+from ._paths import ITEMS, MAX_PATH_STEPS, Step, format_steps, join_key, join_paths, parse_path, same_step
 from ._types import SchemaProgress
 from ._variants import variant_for, variants_of
 
@@ -368,11 +368,6 @@ def reads_form_again(node: Any, resolve: Resolver) -> bool:
                      or variants_of(each, resolve) is not None)
 
 
-def holds_mutations(node: Any, resolve: Resolver) -> bool:
-    """Whether a node, or any under it, at any depth and through references, has mutations."""
-    return some_node(node, resolve, lambda each: isinstance(each.get("mutations"), list) and bool(each["mutations"]))
-
-
 def varies(node: Any, resolve: Resolver) -> bool:
     """Whether a node's rules can differ by the value at it, at any depth and through references: through a
     mutation, which reads the value, or variants, which one field of it tells apart."""
@@ -419,10 +414,14 @@ def place(values: Any, steps: Sequence[Step], value: Any) -> Any:
     if step.kind == "key":
         held = values.get(step.key, ABSENT) if isinstance(values, dict) else ABSENT
         placed = place(None if held is ABSENT else held, rest, value)
-        if held is not ABSENT and is_held(placed, held):
+        # Nothing placed is no key at all, so an object holding no other has no values.
+        if is_held(placed, held) and (held is not ABSENT or isinstance(values, dict)):
             return values
         copy = dict(values) if isinstance(values, dict) else {}
-        copy[step.key] = placed
+        if placed is ABSENT:
+            copy.pop(step.key, None)
+        else:
+            copy[step.key] = placed
         return copy
     if step.kind == "index":
         items = values if isinstance(values, list) else []
@@ -734,6 +733,10 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
         if isinstance(current.get("properties"), dict):
             for name in current["properties"]:
                 found[name] = None
+        # An open object can require a key it does not list.
+        if isinstance(current.get("required"), list):
+            for name in current["required"]:
+                found[str(name)] = None
         if isinstance(current.get("oneOf"), list):
             for branch in current["oneOf"]:
                 own_fields(branch, seen, found)
@@ -802,49 +805,22 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
     return {read: list(targets) for read, targets in index.items()}
 
 
-def canonical_read(steps: Sequence[Step]) -> tuple[str, list[int]]:
-    """A path as reads_of writes it, with [] for every index, and the indexes it held in order."""
-    path = ""
-    indexes: list[int] = []
-    for step in steps:
-        if step.kind == "key":
-            path = join_key(path, step.key)
-        elif step.kind == "values":
-            path = join_paths(path, "*")
-        else:
-            path = f"{path}[]"
-            if step.kind == "index":
-                indexes.append(step.index)
-    return path, indexes
+def canonical_read(steps: Sequence[Step]) -> str:
+    """A path as reads_of writes it, with [] for every index."""
+    return format_steps([ITEMS if step.kind == "index" else step for step in steps])
 
 
-def place_indexes(dependent: str, changed: str, indexes: Sequence[int]) -> str:
-    """A dependent's path for a form library, with the indexes of the field that changed where the two share a
-    list, so a row's dependents are that row's: items[].price for items.2.room is items.2.price. A list they do
-    not share keeps []."""
-    steps = parse_path(dependent)
-    changed_steps = parse_path(changed)
-
-    def same(step: Step, other: Step | None) -> bool:
-        return other is not None and step.kind == other.kind and (step.kind != "key" or step.key == other.key)
-
+def place_dependent(dependent: str, read: str, changed: Sequence[Step]) -> str:
+    """A dependent's path for a form library, by the row and the key of the field that changed where the two
+    share a list or an open object, so a row's dependents are that row's: items[].price for items.2.room is
+    items.2.price, and labels.*.note for labels.nl.text is labels.nl.note. What they do not share keeps [] and *.
+    read is what the change was found by, as reads_of writes it."""
+    read_steps = parse_path(read)
     placed: list[Step] = []
-    used = 0
-    unshared = False
-    for at, step in enumerate(steps):
-        if step.kind != "items" or unshared:
-            placed.append(step)
-            continue
-        # The same list in both, reached by the same fields, and an index the change names.
-        shared = used < len(indexes) and all(
-            same(each, changed_steps[position] if position < len(changed_steps) else None)
-            for position, each in enumerate(steps[:at + 1]))
-        if not shared:
-            unshared = True
-            placed.append(step)
-            continue
-        placed.append(Step("index", index=indexes[used]))
-        used += 1
+    shared = True
+    for at, step in enumerate(parse_path(dependent)):
+        shared = shared and at < len(changed) and at < len(read_steps) and same_step(step, read_steps[at])
+        placed.append(changed[at] if shared else step)
     return format_steps(placed)
 
 
@@ -864,13 +840,14 @@ def _is_choice(field: Any, value: Any, resolve: Resolver) -> bool:
 
 def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver, read: Reader | None = None) -> SchemaProgress:
     """The fields required now in a value, by dots with each row's index, with each node's matching mutations
-    applied for the value at it, inside the objects and rows the value holds, and those of them without a value.
-    A field that is not there is absent, as validation reads it."""
+    applied for the value at it, inside the objects, open keys and rows the value holds, and those of them
+    without a value. A field that is not there is absent, as validation reads it."""
     required: list[str] = []
     missing: list[str] = []
 
-    def visit(current: Any, at: str, held: Any, seen: Sequence[str], depth: int) -> None:
-        # A variant that has variants without end is left as it is.
+    # seen is the schemas followed at this place in the value, which going deeper into it starts again, so a
+    # schema that holds itself counts at every depth, as far as validating follows one.
+    def visit(current: Any, at: str, held: Any, depth: int = 0, seen: Sequence[str] = ()) -> None:
         if depth > MAX_REFERENCE_DEPTH:
             return
         resolved = adjust(current, held)
@@ -888,13 +865,13 @@ def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver, read: 
         if branch is None and isinstance(resolved.get("oneOf"), list):
             branch = sole_branch(resolved, held, resolve)
         if branch is not None:
-            visit(branch, at, held, followed, depth + 1)
+            visit(branch, at, held, depth, followed)
             return
         if isinstance(held, list):
             if "items" not in resolved:
                 return
             for index, item in enumerate(held):
-                visit(resolved["items"], join_paths(at, str(index)), item, followed, depth)
+                visit(resolved["items"], join_paths(at, str(index)), item, depth + 1)
             return
         if not isinstance(held, dict):
             return
@@ -919,10 +896,15 @@ def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver, read: 
             # entered for counts what it asks for.
             for name in sorted(properties):
                 if name in held:
-                    visit(properties[name], join_key(at, name), held[name], followed, depth)
+                    visit(properties[name], join_key(at, name), held[name], depth + 1)
                 elif (name in keys and child_of(properties[name], "excluded") is not True
                       and holds_object(properties[name], resolve)):
-                    visit(properties[name], join_key(at, name), {}, followed, depth)
+                    visit(properties[name], join_key(at, name), {}, depth + 1, followed)
+        additional = resolved.get("additionalProperties")
+        if isinstance(additional, dict):
+            # A key that is not text is no JSON, and no path names it.
+            for name in sorted(key for key in held if isinstance(key, str) and key not in (properties or ())):
+                visit(additional, join_key(at, name), held[name], depth + 1)
 
-    visit(node, "", value, [], 0)
+    visit(node, "", value)
     return SchemaProgress(tuple(required), tuple(missing))

@@ -19,6 +19,7 @@ from ._keywords import (Reader, read_input, read_keywords, read_source, resolve_
 from ._messages import Lookup, Scope, Sources, choose_message
 from ._nodes import (INLINED, MAX_REFERENCE_DEPTH, OVERRIDES, NodeCache, annotations_of, child_of,
                      own_scopes, own_title, reference_of, title_of)
+from ._nodes import Resolver as NodeResolver
 from ._paths import PathTree, is_at_or_inside
 from ._types import SchemaIssue
 from ._variants import resolve_node, variant_for, variants_of
@@ -145,6 +146,13 @@ class Position:
         return self
 
     @property
+    def key_of_value(self) -> str | None:
+        """The key of the open object's value at this place, or None for any other place."""
+        if self.value_key is not None:
+            return self.value_key
+        return str(self._key) if self._mstep == "*" else None
+
+    @property
     def path(self) -> list[Any]:
         if self._path is None:
             keys: list[Any] = []
@@ -177,25 +185,19 @@ class Position:
 
 
 Validator = Callable[[Any, Run, Position], None]
+
+
 class Typed(Protocol):
     """A type's rules. The last argument is the node itself, or a copy whose keywords hold what they read."""
 
     def __call__(self, value: Any, run: Run, at: Position, rules: Any) -> None: ...
 
 
-class Resolver(Protocol):
-    """What compiling and validating read of the datafile: its schemas by key, compiled nodes, and what is reported."""
-
-    def node(self, key: str) -> dict[str, Any] | None:
-        """A schema's node without compiling it, for what reads a node while compiling, so a schema that
-        references itself compiles."""
+class Resolver(NodeResolver, Protocol):
+    """What compiling and validating add to reading the datafile: compiled nodes, and what is reported."""
 
     def compile(self, node: Any) -> Validator:
         """A node's validator, compiled once for the node."""
-
-    def memo(self, name: str) -> NodeCache: ...
-
-    def edition(self) -> int: ...
 
     def mutated_rules(self, node: dict[str, Any], mutation_id: str) -> dict[str, Any]: ...
 
@@ -231,7 +233,7 @@ def report(run: Run, at: Position, code: str, params: dict[str, Any], own: str |
     lookup = at.lookup
     # The field's title, so a message can say {title} is required, or for an item without one its list's.
     # An open object's value's key, so a message can name which, never over a key of the issue's own.
-    value_key = at.value_key if at.value_key is not None else (str(at._key) if at._mstep == "*" else None)
+    value_key = at.key_of_value
     if value_key is not None and "key" not in params:
         params = {**params, "key": value_key}
     title = lookup.title if lookup.title is not None else at.list_title
@@ -734,6 +736,12 @@ def _compile_reference(node: dict[str, Any], resolve: Resolver) -> Validator:
     return validate
 
 
+_NULL_TAG = ("null",)
+_BOOL_TAG = "b"
+_NUMBER_TAG = "n"
+_NEVER = object()
+
+
 def _tag(value: Any) -> Any:
     """A plain value as a key that tells a boolean from a number and a number from text, or a list marker for
     one that is not plain or has no equal, such as NaN."""
@@ -748,12 +756,6 @@ def _tag(value: Any) -> Any:
         number = to_double(value)
         return (_NUMBER_TAG, number) if number == number else _NEVER
     return _NEVER
-
-
-_NULL_TAG = ("null",)
-_BOOL_TAG = "b"
-_NUMBER_TAG = "n"
-_NEVER = object()
 
 
 def _plain_set(options: list[Any]) -> tuple[frozenset[str], frozenset[Any]] | None:
@@ -1418,9 +1420,12 @@ def _compile_issues(node: dict[str, Any], rules: Validator, resolve: Resolver) -
             # The entry's own params, read only now that it reports, never over refine or title.
             entry_params = entry.get("params")
             params = _entry_params(entry_params, value, run.read) if isinstance(entry_params, dict) else {}
-            report(run, Position([*at.path, *parts], Lookup([*at.mpath, *parts], scopes, title,
-                                                              entry.get("message"))),
-                   "refine", {**params, "refine": entry.get("key")})
+            target = Position([*at.path, *parts], Lookup([*at.mpath, *parts], scopes, title, entry.get("message")))
+            if not parts:
+                # An entry about the node itself is titled, and names its key, as the node's rules are.
+                target.list_title = at.list_title
+                target.value_key = at.key_of_value
+            report(run, target, "refine", {**params, "refine": entry.get("key")})
 
     return validate
 

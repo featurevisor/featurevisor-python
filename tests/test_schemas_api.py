@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 
 from featurevisor import create_featurevisor
-from featurevisor.schemas import (IssueCode, RenderAs, SchemaIssue, create_schemas, flatten_issues,
+from featurevisor.conditions import MISSING
+from featurevisor.schemas import (IssueCode, Refinement, RenderAs, SchemaIssue, create_schemas, flatten_issues,
                                   order_issues)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -99,10 +100,6 @@ class UnknownKeysTests(unittest.TestCase):
         self.assertEqual({name: len(by_key) for name, by_key in store._facts.items()}, before)
         self.assertLessEqual(len(store._reported), 1024)
         self.assertNotIn("missing-0", s._handles)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 def datafile_of(schemas, revision="1"):
@@ -501,3 +498,172 @@ class RoundTwoTests(unittest.TestCase):
         _f, s = schemas_for(schemas)
         row = s.get("s").with_input({"rows": ["ab", "c"]}).field("rows").field(1)
         self.assertFalse(row.validate("c").valid)
+
+
+class OpenObjectAndRecursionTests(unittest.TestCase):
+    def test_a_key_of_an_open_object_has_that_keys_dependents(self) -> None:
+        def text(minimum):
+            return {"type": "object", "properties": {"text": {"type": "string"}, "note": {"type": "string"}},
+                    "required": [], "mutations": [{
+                        "key": "noted", "conditions": [{"input": "text", "operator": "exists"}],
+                        "operations": [{"op": "set", "path": ["properties", "note", "minLength"], "value": minimum}]}]}
+
+        _f, s = schemas_for({"page": {"hash": "p1", "type": "object", "properties": {
+            "titles": {"type": "object", "properties": {"en": {"type": "string"}}, "additionalProperties": text(2)},
+            "rows": {"type": "array", "items": {"type": "object", "additionalProperties": text(3)}},
+        }, "required": ["titles"]}})
+        handle = s.get("page")
+
+        self.assertEqual(handle.dependents("titles.*.text"), ["titles.*.note"])
+        self.assertEqual(handle.dependents("titles.nl.text"), ["titles.nl.note"])
+        self.assertEqual(handle.dependents('titles["nl.be"].text'), ['titles["nl.be"].note'])
+        self.assertEqual(handle.dependents("rows.1.nl.text"), ["rows.1.nl.note"])
+        self.assertEqual(handle.field("titles").dependents("nl.text"), ["nl.note"])
+        # en is a field of its own, which none of the others' rules are about.
+        self.assertEqual(handle.dependents("titles.en.text"), [])
+
+    def test_a_field_of_an_optional_open_object_decides_whether_a_required_key_is_asked_for(self) -> None:
+        _f, s = schemas_for({"page": {"hash": "p2", "type": "object", "properties": {"titles": {
+            "type": "object", "properties": {"en": {"type": "string"}},
+            "additionalProperties": {"type": "string"}, "required": ["nl"]}}}})
+        handle = s.get("page")
+
+        self.assertTrue(handle.validate({}).valid)
+        self.assertEqual(len(handle.validate({"titles": {"en": "Home"}}).issues), 1)
+        self.assertEqual(handle.dependents("titles.en"), ["titles.nl"])
+        self.assertEqual(handle.dependents("titles.de"), ["titles.en", "titles.nl"])
+
+    def test_progress_counts_inside_an_open_objects_values_after_the_fields_it_lists(self) -> None:
+        label = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+        _f, s = schemas_for({"titles": {"hash": "t1", "type": "object", "properties": {"en": label},
+                                        "additionalProperties": label, "required": ["en", "fr"]}})
+        progress = s.get("titles").with_input({"nl": {"text": "Thuis"}, "de": {}, "en": {}, "nl.be": {}}).progress
+
+        self.assertEqual(progress.required, ("fr", "en.text", "de.text", "nl.text", '["nl.be"].text'))
+        self.assertEqual(progress.missing, ("fr", "en.text", "de.text", '["nl.be"].text'))
+
+    def test_progress_counts_inside_a_schema_that_holds_itself_at_every_depth(self) -> None:
+        _f, s = schemas_for({
+            "comment": {"hash": "c1", "type": "object", "required": ["text"], "properties": {
+                "text": {"type": "string"}, "replies": {"type": "array", "items": {"schema": "comment"}}}},
+            "chain": {"hash": "c2", "type": "object", "required": ["name", "next"],
+                      "properties": {"name": {"type": "string"}, "next": {"schema": "chain"}}},
+        })
+        value = {"text": "Hello", "replies": [{"replies": [{"text": "Hi", "replies": [{}]}]}]}
+
+        self.assertEqual(s.get("comment").with_input(value).progress.missing,
+                         ("replies.0.text", "replies.0.replies.0.replies.0.text"))
+        # One that always requires itself has no end, so what nothing was entered for is not followed.
+        self.assertEqual(s.get("chain").with_input({"next": {"name": "b"}}).progress.missing, ("name",))
+
+
+class NamingTests(unittest.TestCase):
+    def test_rules_entries_and_checks_name_a_lists_item_and_an_open_objects_value_alike(self) -> None:
+        def whole(name):
+            return {"type": "object", "properties": {"by": {"type": "string"}}, "issues": [
+                {"key": "entry", "conditions": [{"input": "by", "operator": "equals", "value": "entry"}],
+                 "message": f"{name}, entry"}]}
+
+        _f, s = schemas_for({"form": {"hash": "f", "type": "object", "properties": {
+            "rows": {"type": "array", "annotations": {"title": "Rows"}, "items": whole("{title}")},
+            "labels": {"type": "object", "additionalProperties": whole("{key}")}}}})
+        handle = s.get("form", refine=[
+            Refinement(key="row", path="rows[]", check=lambda _v, _i: False, message="{title}, check"),
+            Refinement(key="label", path="labels.*", check=lambda _v, _i: False, message="{key}, check"),
+        ], messages={"rows[]": {"type": "{title}, rule"}, "labels.*": {"type": "{key}, rule"}})
+
+        # An issue at a place holds back the checks of it, so each place has one.
+        result = handle.validate({"rows": [1, {"by": "entry"}, {}],
+                                  "labels": {"nl": 1, "a.b": {"by": "entry"}, "de": {}}})
+
+        self.assertEqual([issue.message for issue in result.issues],
+                         ["Rows, rule", "Rows, entry", "nl, rule", "a.b, entry", "Rows, check", "de, check"])
+
+    def test_a_check_words_an_item_by_its_lists_title(self) -> None:
+        text = {"type": "string"}
+        _f, s = schemas_for({"form": {"hash": "f", "type": "object", "properties": {
+            "grid": {"type": "array", "annotations": {"title": "Grid"}, "items": {"type": "array", "items": text}},
+            "tags": {"type": "array", "items": text},
+        }, "mutations": [{"key": "titled", "conditions": "*", "operations": [
+            {"op": "set", "path": ["properties", "tags", "annotations"], "value": {"title": "Tags"}}]}]}})
+        handle = s.get("form", refine=[
+            Refinement(key=path, path=path, check=lambda _v, _i: False, message="{title} is refused")
+            for path in ("grid[][]", "tags[]")])
+        value = {"grid": [["a"]], "tags": ["a"]}
+
+        def said(result):
+            return [issue.message for issue in result.issues]
+
+        self.assertEqual(said(handle.validate(value)), ["Grid is refused", "Tags is refused"])
+        view = handle.with_input(value)
+        self.assertEqual(said(view.field("grid.0.0").validate("a")), ["Grid is refused"])
+        self.assertEqual(said(view.field("tags.0").validate("a")), ["Tags is refused"])
+
+
+class VariantConstantTests(unittest.TestCase):
+    def test_variants_can_be_told_apart_by_schemas_that_hold_their_constants(self) -> None:
+        def branch(method, other):
+            return {"type": "object", "properties": {"method": method, other: {"type": "string"}},
+                    "required": ["method", other]}
+
+        _f, s = schemas_for({
+            "order": {"hash": "f", "type": "object", "properties": {"pay": {"oneOf": [
+                branch({"schema": "card", "messages": {"enum": "Pay by card or bank."}}, "token"),
+                branch({"schema": "bank"}, "iban")]}}},
+            "card": {"hash": "k1", "type": "string", "const": "card"},
+            "bank": {"hash": "k2", "type": "string", "const": "bank", "messages": {"required": "Choose."}},
+        })
+
+        def said(pay):
+            return [(".".join(map(str, issue.path)), issue.message)
+                    for issue in s.validate("order", {"pay": pay}).issues]
+
+        self.assertEqual(said({"method": "card", "token": "t"}), [])
+        self.assertEqual(said({"method": "bank", "iban": "i"}), [])
+        self.assertEqual(said({"method": "bank"}), [("pay.iban", 'Value at "pay.iban" is required.')])
+        self.assertEqual(said({"method": "cash"}), [("pay.method", "Pay by card or bank.")])
+        self.assertEqual([option.value for option in s.get("order").field("pay.method").options], ["card", "bank"])
+
+
+class EmptyObjectTests(unittest.TestCase):
+    def test_a_key_added_to_an_open_object_is_still_there_when_the_form_opens_again(self) -> None:
+        page = {"type": "object", "properties": {"title": {"type": "string", "blank": "absent"}}}
+        _f, s = schemas_for({"form": {"hash": "f", "type": "object", "properties": {
+            "cover": page, "pages": {"type": "object", "additionalProperties": page}}}})
+        saved = {"cover": {"title": ""}, "pages": {"en": {"title": "Hello"}, "nl": {"title": ""}}}
+
+        self.assertEqual(s.get("form").starting_values(saved), {"pages": saved["pages"]})
+        self.assertEqual(s.get("form").starting_values({"pages": {"nl": {}}}), {"pages": {"nl": {}}})
+
+    def test_a_group_nobody_filled_in_asks_for_no_other_and_one_that_is_asked_for_does(self) -> None:
+        def group(name):
+            return {"type": "object", "properties": {name: {"type": "string"}}, "required": [name]}
+
+        _f, s = schemas_for({"form": {"hash": "f", "type": "object", "properties": {
+            "code": {"type": "string", "blank": "absent"},
+            "billing": group("name"), "shipping": group("street"), "contact": group("phone")},
+            "dependentRequired": {"code": ["shipping"], "billing": ["shipping"], "shipping": ["contact"]}}})
+        untouched = {"billing": {}, "shipping": {}, "contact": {}}
+
+        for value in (untouched, {**untouched, "code": " "}):
+            result = s.validate("form", value)
+            self.assertEqual((result.value, result.issues), ({}, ()))
+        self.assertEqual(
+            [(issue.code, ".".join(issue.path))
+             for issue in s.validate("form", {**untouched, "billing": {"name": "Ada"}}).issues],
+            [("required", "shipping.street"), ("required", "contact.phone")])
+
+    def test_a_field_alone_in_an_optional_object_without_values_is_not_required(self) -> None:
+        inner = {"type": "object", "properties": {"y": {"type": "string"}}, "required": ["y"]}
+        _f, s = schemas_for({"form": {"hash": "f", "type": "object", "properties": {"o": inner}}})
+        for value in ({"o": {}}, {}):
+            self.assertEqual(s.get("form").with_input(value).field("o.y").validate(MISSING).issues, ())
+
+    def test_progress_has_a_required_open_key_that_holds_an_empty_object(self) -> None:
+        _f, s = schemas_for({"form": {"hash": "f", "type": "object", "required": ["nl"],
+                                      "additionalProperties": {"type": "object"}}})
+        self.assertEqual(s.get("form").with_input({"nl": {}}).progress.missing, ())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -148,6 +148,7 @@ class SchemaResult:
 
     @property
     def valid(self) -> bool:
+        """Whether there are no issues, which the result itself also says as a boolean."""
         return not self.issues
 
     def __bool__(self) -> bool:
@@ -182,6 +183,7 @@ class SchemaError(ValueError):
 
     @property
     def flattened(self) -> FlattenedIssues:
+        """The issues by field, as a result's are."""
         return flatten_issues(self.issues)
 
 
@@ -324,6 +326,7 @@ class SchemaOption:
 
     @property
     def title(self) -> str | None:
+        """What the choice is called, when the schema or the source says."""
         title = self.fields.get("title")
         return title if isinstance(title, str) else None
 

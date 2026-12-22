@@ -37,15 +37,28 @@ def _reads_differently(node: dict[str, Any]) -> bool:
 def holds_object(field: Any, resolve: Resolver) -> bool:
     """Whether a field holds an object: its own, a schema's it references, one with variants or a nullable one's."""
     node = resolve_node(field, resolve)
-    return bool(node is not None and (
-        is_object_node(node) or variants_of(node, resolve) is not None
-        or is_object_node(non_null_branch(node, resolve))))
+    return node is not None and bool(is_object_node(node) or is_object_node(non_null_branch(node, resolve)))
 
 
 def _has_object_field(node: dict[str, Any], resolve: Resolver) -> bool:
     """Whether a node has a field that holds an object, which is absent when it is left with no values."""
     properties = node.get("properties")
     return isinstance(properties, dict) and any(holds_object(field, resolve) for field in properties.values())
+
+
+def _not_asked_for(node: dict[str, Any], value: dict[str, Any], empty: list[str]) -> list[str]:
+    """Of an object's keys whose own object holds nothing, as a form's untouched group does, those that nothing
+    asks for, which are not there. One that is asked for is there, and so can bring others in turn."""
+    held = {key: each for key, each in value.items() if key not in empty}
+    left = empty
+    while left:
+        required = required_keys(node, held)
+        asked = [key for key in left if key in required]
+        if not asked:
+            break
+        held.update((key, value[key]) for key in asked)
+        left = [key for key in left if key not in required]
+    return left
 
 
 def _holds(value: Any) -> bool:
@@ -163,7 +176,7 @@ class _Reading:
             return value
         properties, additional = node.get("properties"), node.get("additionalProperties")
         copy: dict[str, Any] | None = None
-        required: dict[str, str | None] | None = None
+        empty: list[str] | None = None
         for key, given in value.items():
             key_is_own = isinstance(properties, dict) and key in properties
             field = properties[key] if key_is_own and isinstance(properties, dict) else additional
@@ -186,11 +199,11 @@ class _Reading:
                     read_value = trimmed(given) if kind is str and field.get("trim") is True else given
                 else:
                     read_value = (self._read if "mutations" in field else self._under)(field, given, depth)
-                # An optional object left with no values, as a form's untouched group is, is not there.
-                if (key_is_own and type(read_value) is dict and not read_value and holds_object(field, resolve)
-                        and key not in (required if required is not None else (required := required_keys(node, value)))):
-                    absent = True
-                elif read_value is given or is_same(read_value, given):
+                if key_is_own and type(read_value) is dict and not read_value and holds_object(field, resolve):
+                    if empty is None:
+                        empty = []
+                    empty.append(key)
+                if read_value is given or is_same(read_value, given):
                     continue
             if copy is None:
                 copy = dict(value)
@@ -198,6 +211,13 @@ class _Reading:
                 del copy[key]
             else:
                 copy[key] = read_value
+        if empty is not None:
+            untouched = _not_asked_for(node, value if copy is None else copy, empty)
+            if untouched:
+                if copy is None:
+                    copy = dict(value)
+                for key in untouched:
+                    del copy[key]
         return value if copy is None else copy
 
     def _read(self, node: Any, value: Any, depth: int = 0) -> Any:

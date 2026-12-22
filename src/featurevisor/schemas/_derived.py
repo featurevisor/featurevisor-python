@@ -6,7 +6,7 @@ import math
 from typing import Any, Callable, TypeVar
 
 from ._engine import Resolver, is_const_list, numbers_of, option_entry
-from ._json import ABSENT, is_number, same, truthy
+from ._json import ABSENT, is_integer, is_number, same, truthy
 from ._paths import join_key
 from ._nodes import annotations_of, child_of
 from ._types import FieldConstraints, SchemaOption, make_option
@@ -94,7 +94,7 @@ def _range_of(rules: dict[str, Any]) -> dict[str, Any]:
     def limit(bound: Any, exclusive: Any, round_: Callable[[float], int], towards: int) -> Any:
         limits = [] if bound is None else [bound]
         if exclusive is not None:
-            limits.append(exclusive + towards if integer and _is_whole(exclusive) else exclusive)
+            limits.append(exclusive + towards if integer and is_integer(exclusive) else exclusive)
         if not limits:
             return None
         tightest = max(limits) if towards == 1 else min(limits)
@@ -109,10 +109,6 @@ def _range_of(rules: dict[str, Any]) -> dict[str, Any]:
     if step is not None:
         result["step"] = step
     return result
-
-
-def _is_whole(value: Any) -> bool:
-    return isinstance(value, int) or (isinstance(value, float) and value.is_integer())
 
 
 def constraints_of(node: Any, required: bool, resolve: Resolver) -> FieldConstraints:

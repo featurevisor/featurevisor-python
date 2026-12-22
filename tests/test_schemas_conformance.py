@@ -6,7 +6,8 @@ from pathlib import Path
 
 from featurevisor import create_featurevisor
 from featurevisor.conditions import MISSING
-from featurevisor.schemas import IssueCode, RenderAs, SchemaIssue, create_schemas, flatten_issues, order_issues
+from featurevisor.schemas import (IssueCode, OptionSource, Refinement, RenderAs, SchemaIssue, create_schemas, flatten_issues,
+                                   order_issues)
 from featurevisor.schemas._json import stringify
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -357,6 +358,39 @@ class BuiltDatafileTests(unittest.TestCase):
                     self.assertEqual([canonical(issue.to_dict()) for issue in handle.validate(case["value"]).issues],
                                      [canonical(issue) for issue in step["issues"]])
 
+    def test_runs_checks_in_code_as_javascript_does(self) -> None:
+        section = self.expected["checks"]
+        for index, case in enumerate(section["cases"]):
+            with self.subTest(index=index, schema=case["schema"], value=case["value"]):
+                asked: list = []
+
+                def told(key, answer):
+                    def ask(given, _info):
+                        asked.append([key, given])
+                        return answer
+                    return ask
+
+                s = create_schemas(create_featurevisor({"datafile": section["datafile"], "logLevel": "fatal"}))
+                handle = s.get(case["schema"], refine=[
+                    Refinement(key=each["key"], path=each["path"], reads=each.get("reads", ()),
+                               message=each.get("message"), check=told(each["key"], each["answer"]))
+                    for each in case["refine"]
+                ], option_sources=[
+                    OptionSource(key=each["key"], path=each["path"], reads=each.get("reads", ()),
+                                 message=each.get("message"),
+                                 lookup=told(each["key"], "found" if each["finds"] else None))
+                    for each in case["optionSources"]
+                ])
+                one = handle.with_input(case["input"]) if "input" in case else handle
+                if "field" in case:
+                    one = one.field(case["field"])
+                result = one.validate(case["value"])
+                self.assertEqual([canonical(issue.to_dict()) for issue in result.issues],
+                                 [canonical(issue) for issue in case["issues"]])
+                self.assertEqual(sorted(map(canonical, asked)), sorted(map(canonical, case["asked"])))
+                for path, dependents in case["dependents"].items():
+                    self.assertEqual(handle.dependents(path), dependents, path)
+
     def test_writes_a_path_as_the_reader_reads_it(self) -> None:
         for case in self.expected["paths"]:
             with self.subTest(schema=case["schema"], field=case["field"]):
@@ -368,6 +402,31 @@ def grouped_name_unique(data, name) -> bool:
     return [each for each, _ in data].count(name) == 1
 
 
+def unordered_issues(issues):
+    """Issues as their canonical texts, sorted, since the contract leaves them unordered."""
+    return sorted(canonical(issue) for issue in issues)
+
+
+def recorded_issues(issues):
+    """Issues as schemas-agreement.json records them, without the schema they are of."""
+    return unordered_issues({"message": issue.message, "path": list(issue.path), "code": issue.code,
+                             "params": dict(issue.params),
+                             **({} if issue.mutation is None else {"mutation": issue.mutation})}
+                            for issue in issues)
+
+
+def value_at(value, path):
+    """What a value holds at a field's path, or MISSING."""
+    for step in path.split("."):
+        if isinstance(value, dict):
+            value = value.get(step, MISSING)
+        elif isinstance(value, list) and step.isdigit() and int(step) < len(value):
+            value = value[int(step)]
+        else:
+            return MISSING
+    return value
+
+
 class AgreementTests(unittest.TestCase):
     """conformance/schemas-agreement.json: random schemas and values with the answers of the JavaScript package.
     Point FEATUREVISOR_SCHEMAS_AGREEMENT at a longer file, from scripts/generate-schemas-agreement-conformance.mjs,
@@ -376,41 +435,55 @@ class AgreementTests(unittest.TestCase):
     def test_every_case(self) -> None:
         path = os.environ.get("FEATUREVISOR_SCHEMAS_AGREEMENT") or str(ROOT / "conformance" / "schemas-agreement.json")
         fixture = json.loads(Path(path).read_text())
-        self.assertEqual((fixture["kind"], fixture["schemaVersion"]), ("featurevisor.schemas-agreement", 1))
+        self.assertEqual((fixture["kind"], fixture["schemaVersion"]), ("featurevisor.schemas-agreement", 2))
         self.assertTrue(fixture["cases"])
         for index, case in enumerate(fixture["cases"]):
             f = create_featurevisor({
-                "datafile": {"schemaVersion": "4", "revision": "1", "segments": {}, "features": {}, "variables": {},
-                             "schemas": case["schemas"]}, "logLevel": "fatal"})
+                "datafile": {"schemaVersion": "4", "revision": "1", "segments": fixture["segments"], "features": {},
+                             "variables": fixture["variables"], "schemas": case["schemas"]},
+                "context": case["context"], "logLevel": "fatal"})
             handle = create_schemas(f).get("form")
             self.assertEqual(sorted(handle.reads), sorted(case["reads"]), f"case {index} reads")
             for position, expected in enumerate(case["values"]):
-                where = f"case {index} value {position}\n{json.dumps(case['schemas'])}\n{json.dumps(expected['value'])}"
-                value = copy.deepcopy(expected["value"])
-                result = handle.validate(value)
-                wanted = sorted(canonical({**issue, "schema": "form"}) for issue in expected["issues"])
-                actual = sorted(canonical({"message": issue.message, "path": list(issue.path), "code": issue.code,
-                                           "params": dict(issue.params), "schema": issue.schema,
-                                           **({"mutation": issue.mutation} if issue.mutation else {})})
-                                for issue in result.issues)
-                self.assertEqual(actual, wanted, f"{where}\nissues")
-                if not result.issues:
-                    self.assertEqual(canonical(result.value), canonical(expected["validated"]), f"{where}\nvalidated")
-                self.assertEqual(canonical(value), canonical(expected["value"]), f"{where}\nthe value given")
-                view = handle.with_input(value)
-                self.assertEqual(canonical(view.payload), canonical(expected["payload"]), f"{where}\npayload")
-                self.assertEqual({"required": list(view.progress.required), "missing": list(view.progress.missing)},
-                                 expected["progress"], f"{where}\nprogress")
-                self.assertEqual(canonical(handle.starting_values(value)), canonical(expected["startingValues"]),
-                                 f"{where}\nstarting values")
-                for path, field_expected in expected["fields"].items():
-                    field = view.field(path)
-                    found = described(field)
-                    for name in ("constraints", "options", "renderAs", "excluded"):
-                        self.assertEqual(canonical(found[name]), canonical(field_expected[name]),
-                                         f"{where}\nfield {path} {name}")
-                    self.assertEqual(sorted(view.dependents(path)), sorted(field_expected["dependents"]),
-                                     f"{where}\nfield {path} dependents")
+                self.check_value(handle, expected, (f"case {index} value {position}\n{json.dumps(case['schemas'])}\n"
+                                                    f"{json.dumps(case['context'])}\n{json.dumps(expected['value'])}"))
+
+    def check_value(self, handle, expected, where) -> None:
+        def same(actual, wanted, what):
+            self.assertEqual(canonical(actual), canonical(wanted), f"{where}\n{what}")
+
+        value = copy.deepcopy(expected["value"])
+        view = handle.with_input(value)
+        result = handle.validate(value)
+        self.assertEqual(recorded_issues(result.issues), unordered_issues(expected["issues"]), f"{where}\nissues")
+        if result.issues:
+            flat, wanted = flatten_issues(result.issues).to_dict(), expected["flat"]
+            self.assertEqual(sorted(flat["formErrors"]), sorted(wanted["formErrors"]), f"{where}\nform errors")
+            same({name: sorted(found) for name, found in flat["fieldErrors"].items()},
+                 {name: sorted(found) for name, found in wanted["fieldErrors"].items()}, "field errors")
+            places = [list(issue.path) for issue in order_issues(result.issues, view)]
+            same([place for at, place in enumerate(places) if at == 0 or place != places[at - 1]],
+                 expected["ordered"], "ordered")
+        else:
+            same(result.value, expected["validated"], "validated")
+        same(value, expected["value"], "the value given")
+        same(view.payload, expected["payload"], "payload")
+        same(view.progress.to_dict(), expected["progress"], "progress")
+        same(handle.starting_values(value), expected["startingValues"], "starting values")
+        same(handle.from_form_data([tuple(pair) for pair in expected["post"]]), expected["posted"], "posted")
+        for path, wanted in expected["fields"].items():
+            field = view.field(path)
+            found = described(field)
+            answers = {name: found[name] for name in ("annotations", "constraints", "options", "renderAs", "excluded")}
+            # The fixture holds only what says something.
+            answers = {name: each for name, each in answers.items()
+                       if each is not None and each is not False and each != {} and each != []}
+            same(answers, {name: each for name, each in wanted.items() if name not in ("dependents", "issues")},
+                 f"field {path}")
+            self.assertEqual(sorted(handle.dependents(path)), sorted(wanted.get("dependents", [])),
+                             f"{where}\nfield {path} dependents")
+            self.assertEqual(recorded_issues(field.validate(value_at(value, path)).issues),
+                             unordered_issues(wanted.get("issues", [])), f"{where}\nfield {path} issues")
 
 
 if __name__ == "__main__":

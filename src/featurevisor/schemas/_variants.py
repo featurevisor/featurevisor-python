@@ -114,7 +114,11 @@ def _choice_of(node: dict[str, Any], variants: Variants, resolve: Resolver) -> A
         if said:
             options[constant if isinstance(constant, str) else stringify(constant)] = said
     own = shared if isinstance(shared, dict) else {}
-    choice = _assign(child_of(_fields_of(variants.branches[0][0]), variants.key), own, {
+    # Followed, since a reference left in would lead to the first branch's constant for every branch.
+    first = _fields_of(variants.branches[0][0]).get(variants.key)
+    rules = follow_node(first, resolve)
+    messages = _assign(child_of(rules, "messages"), child_of(first, "messages"))
+    choice = _assign(rules, {"messages": messages}, own, {
         "enum": [constant for _branch, constant in variants.branches],
         "annotations": _assign({"options": options}, own.get("annotations")),
     })
@@ -199,13 +203,11 @@ def variant_for(node: dict[str, Any], value: Any, resolve: Resolver) -> dict[str
 
 
 def variant_with(node: dict[str, Any], key: str, resolve: Resolver) -> dict[str, Any] | None:
-    """The first variant that has a field, for a path in a schema that no value has chosen a variant of."""
+    """The first variant that has a field the variants do not share, for a path no value has chosen one for."""
     entry = _known_of(node, resolve)
     if entry is None or entry.found is None:
         return None
-    shared = key == entry.found.key or key in _fields_of(node)
-    index = -1 if shared else next(
-        (at for at, (branch, _constant) in enumerate(entry.found.branches) if key in _fields_of(branch)), -1)
+    index = next((at for at, (branch, _constant) in enumerate(entry.found.branches) if key in _fields_of(branch)), -1)
     return _settled_at(node, entry, index, resolve)
 
 

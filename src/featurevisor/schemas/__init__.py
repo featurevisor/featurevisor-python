@@ -78,9 +78,11 @@ class Schemas:
             return handle
 
     def validate(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> SchemaResult:
+        """Validates a value against a schema, as its handle's validate does."""
         return self.get(key).validate(value, context)
 
     def is_valid(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> bool:
+        """Whether validate finds no issue."""
         return self.get(key).is_valid(value, context)
 
     def parse(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> Any:

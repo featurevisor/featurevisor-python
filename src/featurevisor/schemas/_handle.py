@@ -19,10 +19,10 @@ from ._messages import Lookup, Sources, form_messages
 from ._nodes import MAX_REFERENCE_DEPTH, annotations_of, child_of, title_of
 from ._paths import (ITEMS, MAX_PATH_STEPS, PathTree, Step, format_steps, is_at_or_inside, matches_steps, parse_path, reads_as_key, starts_with, steps_of)
 from ._reading import reading_of
-from ._store import Location, Scope, Walk, locate
+from ._store import Location, Scope, Store, Walk, locate, with_open_keys
 from ._types import (CheckInfo, FieldConstraints, MessageInfo, OptionSource, SchemaProgress, SchemaIssue, SchemaOption,
                      SchemaError, SchemaResult, make_option)
-from ._views import (Adjust, Adjusted, adjust_once, adjuster, canonical_read, context_only, dependents_of, place, place_indexes, places,
+from ._views import (Adjust, Adjusted, adjust_once, adjuster, canonical_read, context_only, dependents_of, place, place_dependent, places,
                      progress_of, reads_of, references_of, resolve_tree)
 
 if TYPE_CHECKING:
@@ -236,6 +236,29 @@ def _read_alone(node: Any, value: Any, steps: Sequence[Step], reading: Any) -> A
 _NO_ISSUES: tuple[dict[str, Any], ...] = ()
 
 
+def _list_title_of(store: Store, node: Any, steps: Sequence[Step], walk: Walk | None) -> str | None:
+    """The title an item without one of its own takes: its list's, or the nearest list's with one where lists
+    nest."""
+    # Each try walks the path again, so a path longer than any form holds, such as a request makes up, takes none.
+    if len(steps) > MAX_PATH_STEPS:
+        return None
+    for end in range(len(steps) - 1, -1, -1):
+        if steps[end].kind not in ("index", "items"):
+            break
+        above = locate(store, node, steps[:end], walk=walk)
+        title = title_of(above.node, store) if above is not None else None
+        if title is not None:
+            return title
+    return None
+
+
+def _open_key_of(steps: Sequence[Step], mpath: Sequence[str]) -> str | None:
+    """The key of the open object's value that steps lead to, which its issues carry, and None elsewhere."""
+    if steps and steps[-1].kind == "key" and mpath and mpath[-1] == "*":
+        return steps[-1].key
+    return None
+
+
 def _validation_answer(run: Run, root: tuple[dict[str, Any], Validator] | None) -> dict[str, Any]:
     """What a validation of the schema's rules answers for modules: its reason, and in its
     details whether it is valid, the schema's hash, and each issue by its path, its code and
@@ -296,7 +319,6 @@ class SchemaHandle:
         self._view = view
         self._lock = threading.Lock()
         self._handles: dict[str, SchemaHandle] = {}
-        self._located: tuple[Any, _Located] | None = None
         self._memo: _Memo | None = None
         self._parsed_checks: list[_Check] | None = None
 
@@ -433,6 +455,7 @@ class SchemaHandle:
         return SchemaResult(None if read is ABSENT else read, tuple(issues))
 
     def is_valid(self, value: Any, context: Mapping[str, Any] | None = None) -> bool:
+        """Whether validate finds no issue."""
         return self.validate(value, context).valid
 
     def parse(self, value: Any, context: Mapping[str, Any] | None = None) -> Any:
@@ -614,17 +637,6 @@ class SchemaHandle:
         # A path that names one place in a view has been read there. Any other is read alone.
         placed = placeable and all(step.kind in ("key", "index") for step in inside)
         read = value if reading is None else (found.value if placed else _read_alone(node, value, steps, reading))
-        # An item without a title of its own takes its list's, the nearest list's where lists nest.
-        list_title: str | None = None
-        # Each try walks the path again, so a path longer than any form holds, such as a request makes up, takes
-        # no list's title.
-        for end in range(len(steps) - 1 if len(steps) <= MAX_PATH_STEPS else -1, -1, -1):
-            if steps[end].kind not in ("index", "items"):
-                break
-            above = locate(store, root[0], steps[:end], walk=walk)
-            list_title = title_of(above.node, store) if above is not None else None
-            if list_title is not None:
-                break
         # The entries of the objects around a field judge the view's whole input, as validating it would.
         whole: _Whole | None = None
         if placed and inside and holds_entries:
@@ -638,7 +650,7 @@ class SchemaHandle:
         required = found.required and not (placed and len(inside) > 1 and found.around is ABSENT)
         return _Located(store.compile(node), node, Lookup(found.mpath, found.scopes), required,
                         found.dependent_on, found.around, found.excluded, read,
-                        values if self._in_root_view() else read, list_title, whole)
+                        values if self._in_root_view() else read, _list_title_of(store, root[0], steps, walk), whole)
 
     def _apply_rules(self, value: Any, run: Run, root: tuple[dict[str, Any], Validator] | None) -> _Located | None:
         located = self._locate_field(value, run, root)
@@ -660,18 +672,16 @@ class SchemaHandle:
                 # A key an open object requires is worded by its own key, as validating the whole value words it,
                 # while its value's rules are worded by "*".
                 mpath = located.lookup.mpath
-                last = self._steps[-1]
-                if last.kind == "key" and mpath and mpath[-1] == "*":
-                    where = missing_field([], [*mpath[:-1], last.key], located.lookup.scopes, None, store)
+                open_key = _open_key_of(self._steps, mpath)
+                if open_key is not None:
+                    where = missing_field([], [*mpath[:-1], open_key], located.lookup.scopes, None, store)
                 else:
                     where = missing_field([], mpath, located.lookup.scopes, located.node, store)
                 report(run, where, "required", missing_params(self.name, located.dependent_on))
         else:
             position = Position([], located.lookup, located.around)
             position.list_title = located.list_title
-            last_step = self._steps[-1] if self._steps else None
-            if last_step is not None and last_step.kind == "key" and located.lookup.mpath[-1:] == ["*"]:
-                position.value_key = last_step.key
+            position.value_key = _open_key_of(self._steps, located.lookup.mpath)
             located.validate(located.value, run, position)
         if located is not None and not located.excluded and located.whole is not None:
             _entries_around(located.whole, run)
@@ -770,19 +780,16 @@ class SchemaHandle:
                       given: Mapping[str, Any] | None = None) -> list[SchemaIssue]:
         # The field as the value's mutations leave it, as the rules' issues name it, so one a mutation adds has
         # its title.
-        found = locate(self._store, located.node, steps_of(path), located.lookup.mpath, located.lookup.scopes,
-                       Walk(located.value, 0, adjuster(run.match, self._store.mutated_rules, False, run.matched)))
-        # An item without a title of its own takes its list's, as the rules' issues do.
-        last = path[-1] if path else None
-        if isinstance(last, int):
-            above = locate(self._store, located.node, steps_of(path[:-1]), located.lookup.mpath, located.lookup.scopes)
-            list_title = title_of(above.node, self._store) if above is not None else None
-            if list_title is None and len(path) == 1:
-                list_title = located.list_title
-        else:
-            list_title = located.list_title if not path else None
+        steps = steps_of(path)
+        walk = Walk(located.value, 0, adjuster(run.match, self._store.mutated_rules, False, run.matched))
+        found = locate(self._store, located.node, steps, located.lookup.mpath, located.lookup.scopes, walk)
+        list_title = _list_title_of(self._store, located.node, steps, walk)
+        if list_title is None and all(isinstance(part, int) for part in path):
+            list_title = located.list_title
+        value_key = None
         if found is not None:
             lookup = Lookup(found.mpath, found.scopes, title_of(found.node, self._store) or list_title)
+            value_key = _open_key_of([*self._steps, *steps], found.mpath)
         else:
             lookup = Lookup([*located.lookup.mpath, *(str(part) for part in path)], list(located.lookup.scopes))
         params: dict[str, Any] = {"optionSource": check.key}
@@ -790,7 +797,9 @@ class SchemaHandle:
             params = {**{name: each for name, each in (given or {}).items() if name not in ("refine", "title")},
                       "refine": check.key}
         reporting = Run(run.schema, run.sources, run.translate, run.match)
-        report(reporting, Position(path, lookup), code, params, None if code == "refineError" else check.message)
+        position = Position(path, lookup)
+        position.value_key = value_key
+        report(reporting, position, code, params, None if code == "refineError" else check.message)
         translate_issues(reporting)
         return reporting.issues
 
@@ -931,9 +940,9 @@ class SchemaHandle:
             return []
         found: list[tuple[str, str]] = []
         for owner in [*(self._options.get("option_sources") or ()), *(self._options.get("refine") or ())]:
-            target, _indexes = canonical_read(parse_path(owner.path))
+            target = canonical_read(parse_path(owner.path))
             for read in owner.reads:
-                found.append((canonical_read(parse_path(read))[0], target))
+                found.append((canonical_read(parse_path(read)), target))
         return found
 
     @property
@@ -956,15 +965,16 @@ class SchemaHandle:
         """The fields, relative to this handle, whose rules read the field at path, so a form validates them
         again when it changes: where a mutation's or an issue entry's conditions read it, the fields that
         mutation changes and the field that entry reports at, matching now or not. A row's path, such as
-        items.2.room, gives that row's fields, items.2.price."""
+        items.2.room, gives that row's fields, items.2.price, and a key of an open object that key's."""
         own = parse_path(path)
         # No form holds a field so deep, so a path a request makes up costs nothing.
         if len(own) > MAX_PATH_STEPS:
             return []
         index = self._derive("dependents", lambda _described: dependents_of(self._written(), self._store), None,
                              describes=False)
-        read, indexes = canonical_read(own)
-        found = [place_indexes(dependent, read, indexes) for dependent in (index.get(read, []) if index is not None else [])]
+        general = with_open_keys(own, self._written(), self._store)
+        read = canonical_read(general)
+        found = [place_dependent(dependent, read, own) for dependent in (index.get(read, []) if index is not None else [])]
         # What a check in code or an option source reads makes its field one to validate again. A check reads
         # every row its reads name, so its field stays every row's, and one that reads its own field across
         # rows, such as a unique email, makes the other rows' fields dependents.
@@ -987,16 +997,16 @@ class SchemaHandle:
         # dependent too, the nearest first and never the whole value. Only the prefixes are looked up.
         around: list[str] = []
         for length in range(len(own) - 1, 0, -1):
-            key = canonical_read(own[:length])[0]
+            key = canonical_read(general[:length])
             if index is not None:
-                around.extend(place_indexes(dependent, key, indexes) for dependent in index.get(key, []))
+                around.extend(place_dependent(dependent, key, own) for dependent in index.get(key, []))
             around.extend(target for each, target in checks
                           if each == key and (target != key or "[]" in target))
         inner: list[str] = []
         if index is not None:
             for key, dependents in index.items():
                 if within(key):
-                    inner.extend(place_indexes(dependent, key, indexes) for dependent in dependents)
+                    inner.extend(place_dependent(dependent, key, own) for dependent in dependents)
         inner.extend(target for each, target in checks if within(each) and (target != each or "[]" in target))
         return list(dict.fromkeys(
             [*found, *(each for each in around if outside(each)), *(each for each in inner if outside(each))]))
@@ -1114,9 +1124,9 @@ class SchemaHandle:
         # An object nothing was saved for starts only where the object around it requires it.
         constraints = self.field_constraints
 
-        def keep(key: str, value: Any) -> None:
+        def keep(key: str, value: Any, listed: bool = True) -> None:
             found = constraints.get(key)
-            is_optional = not (found is not None and found.required)
+            is_optional = listed and not (found is not None and found.required)
             child = self._child(key)
             # An optional object saved with no value once read, as a form keeps an untouched group, starts as
             # one nothing was saved for, as validating reads it as absent.
@@ -1128,12 +1138,13 @@ class SchemaHandle:
         keys = self._field_keys
         for key in keys:
             keep(key, given.get(key, ABSENT) if isinstance(given, dict) else ABSENT)
-        # Any other key is one the schema allows, or one it would refuse the whole form for.
+        # Any other key is one the schema allows, or one it would refuse the whole form for. Somebody added it, so
+        # it stays whatever it holds.
         if isinstance(given, dict) and self._derive("open", lambda described: allows_other_keys(
                 described.node, self._store) if described is not None else False, False):
             for key, value in given.items():
                 if key not in keys:
-                    keep(key, value)
+                    keep(key, value, listed=False)
         return values if isinstance(given, dict) or (not optional and values) else ABSENT
 
     @property

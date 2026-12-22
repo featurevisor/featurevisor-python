@@ -827,7 +827,7 @@ sign_up.validate(value)
 # the same result as s.validate("signUp", value)
 ```
 
-A handle is stable and reads the current datafile whenever it is used, so keep one for the life of the application. `s.get` makes a new one on each call, which costs the field handles it had kept.
+A handle is stable and reads the current datafile whenever it is used, so keep one for the life of the application. Asking `s.get` again for a key gives the same handle, and one with `messages`, `refine` or `option_sources` is made again each time.
 
 | Member                                      | What it is                                                                                                         |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -845,10 +845,10 @@ A handle is stable and reads the current datafile whenever it is used, so keep o
 | `excluded`                                  | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                             |
 | `payload`                                   | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                   |
 | `progress`                                  | The fields required now, and those [without a value](#show-what-is-left)                                           |
-| `reads`                                     | The fields its rules' conditions read                                                                              |
+| `reads`                                     | The fields its rules and checks in code read                                                                       |
 | `dependents(path)`                          | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                 |
 | `version`                                   | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time)                |
-| `subscribe(listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                               |
+| `subscribe(listener)`                       | A call when `version` [changes](#listen-for-changes)                                                               |
 | `hash`                                      | Text the build writes, which changes with the schema or what its conditions read                                   |
 | `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                |
 
@@ -968,7 +968,7 @@ It checks nothing and changes nothing you give it. Values you saved come back as
 
 ### Follow the values typed so far
 
-A handle's constraints and choices describe the schema's own rules, with the mutations that always apply. `with_input(input)` gives the same handle with an input, such as a form's values, and the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied. A tax ID then shows as required once a business account is chosen, before anything is sent:
+Without an input, a handle's constraints and choices apply only the mutations whose conditions read none, answered with the instance's context. `with_input(input)` gives the same handle with an input, such as a form's values, and the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied. A tax ID then shows as required once a business account is chosen, before anything is sent:
 
 ```python
 values = {
@@ -980,7 +980,7 @@ sign_up.field("taxId").constraints.required  # False
 sign_up.with_input(values).field("taxId").constraints.required  # True
 ```
 
-Every member follows the input, at every depth: `constraints`, `options`, `render_as`, `annotations`, `fields` and `field`. Make one where you render rather than keeping one, and never change the input it was given, since it answers for the input as it is now. A view follows the instance's context too, so after `f.set_context({"plan": "paid"})` its `constraints` give the display name a `max_length` of 80, from the `longerNames` mutation. `with_input(values, context)` takes another context over it. On a field of a view, `with_input` keeps the view's whole input and replaces only that field's value, so the mutations of the objects around it still read the rest, and a field's handle from a view validates its value in its place with the `issues` entries of the objects around it that are about the field or inside it, judged on the whole input, with paths that start at the field. A field's handle with no view around it has no input to judge them on, and nothing around it makes the field excluded, so it is judged rather than let through. A handle outside a view applies the mutations whose conditions read no input, such as a rollout's or a country's, answered with the instance's context, while those that read the input apply only in a view. `reads` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `["accountType", "country", "confirmEmail", "email", "displayName", "invites[].admin"]`.
+Every member follows the input, at every depth: `constraints`, `options`, `render_as`, `annotations`, `fields` and `field`. Make one where you render rather than keeping one, and never change the input it was given, since it answers for the input as it is now. A view follows the instance's context too, so after `f.set_context({"plan": "paid"})` its `constraints` give the display name a `max_length` of 80, from the `longerNames` mutation. `with_input(values, context)` takes another context over it. On a field of a view, `with_input` keeps the view's whole input and replaces only that field's value, so the mutations of the objects around it still read the rest, and a field's handle from a view validates its value in its place with the `issues` entries of the objects around it that are about the field or inside it, judged on the whole input, with paths that start at the field. A field's handle with no view around it has no input to judge them on, and nothing around it makes the field excluded, so it is judged rather than let through. `reads` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `["accountType", "country", "confirmEmail", "email", "displayName", "invites[].admin"]`.
 
 ### Leave out what does not apply
 
@@ -1022,7 +1022,7 @@ progress.missing
 # ("email", "confirmEmail", "country", "taxId")
 ```
 
-`progress` counts the fields that take a value, and never an object: a required object's own required fields count instead, whether it holds a value yet or not. A field is missing when it has no value, when its value is a choice a lookup took away, when it is a list with nothing in it, or when its value, or every item of a list of choices, is no longer one of its choices. `progress.to_dict()` writes both as lists. An object's keys come in the order `required` lists them, then those `dependentRequired` brings, and then what the fields hold, by field name in order of code points, rows by index.
+`progress` counts the fields that take a value, and never an object: a required object's own required fields count instead, whether it holds a value yet or not. A field is missing when it has no value, when its value is a choice a lookup took away, when it is a list with nothing in it, or when its value, or every item of a list of choices, is no longer one of its choices. `progress.to_dict()` writes both as lists. An object's keys come in the order `required` lists them, then those `dependentRequired` brings, and then what the fields hold, by field name in order of code points, rows by index, and an open object's other keys by name. A schema that holds itself counts at every depth the values reach.
 
 ### Validate again at the right time
 
@@ -1033,6 +1033,8 @@ sign_up.dependents("accountType")  # ["taxId"]
 sign_up.dependents("email")  # ["confirmEmail", "displayName"]
 sign_up.dependents("invites.2.admin")  # ["invites.2.name"]
 ```
+
+A row's field gives that row's fields, and a key of an object that takes any key gives that key's, so `labels.nl.text` answers `labels.nl.note`.
 
 `subscribe` calls back whenever `version` changes, a change of the context or the sticky values its rules read included. A field inside an optional object has that object's own fields among its dependents, since it decides whether they are asked for. An object its parent always requires is there whatever its fields hold, so its fields do not list each other, unless a mutation can change what the parent requires, or the object can be null. On the schema's handle, the fields a [check in code](#check-in-code) or an option source names in its `reads` are in `reads` too, and each has the field the check or source is for among its dependents, with a row's index placed.
 
@@ -1095,7 +1097,7 @@ s = create_schemas(
         "required": "errors.required",
         "pattern": "errors.pattern",
     },
-    translate=lambda issue, info: t(issue.message, **issue.params, locale=info.context["locale"]),
+    translate=lambda issue, info: t(issue.message, issue.params, locale=info.context.get("locale")),
 )
 ```
 
@@ -1274,7 +1276,7 @@ A rule that cannot be applied fails the values it applies to with a `refineError
 | `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know, or a mutation's or an issue entry's conditions hold a construct this SDK does not read, under `keyword` `conditions` with the `construct` in words |
 | `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `debug`                                                                                                                                                                  |
 
-Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit.
+Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit. `schema_pattern_unsupported` holds only the `pattern` and is reported once for each pattern.
 
 A request cannot make validation do unbounded work. A schema follows at most 128 references inside one another, so a tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. A field path of more than 256 steps is validated alone and has no dependents. A form name has at most 256 steps, and an index in it must be below the number of entries. A field path in a view that names a row more than 1,024 past the end of a list is validated alone. A handle keeps at most 1,024 field handles, and an instance remembers at most 1,024 reports of missing keys.
 

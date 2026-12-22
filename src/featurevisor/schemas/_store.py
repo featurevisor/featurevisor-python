@@ -18,10 +18,10 @@ from ._keywords import Reader
 from ._messages import Scope as MessageScope
 from ._nodes import MAX_REFERENCE_DEPTH, NodeCache, annotations_of, child_of, reference_of
 from ._patterns import compile_pattern
-from ._paths import Step
+from ._paths import VALUES, Step
 from ._reading import reads_input
 from ._variants import Unchosen, variant_for, variant_with
-from ._views import reads_form_again, outside_reads_of, context_mutates, holds_entries, Adjust, always_changes, follows_context, holds_mutations, reads_values, varies
+from ._views import reads_form_again, outside_reads_of, context_mutates, holds_entries, Adjust, always_changes, follows_context, reads_values, varies
 
 SECTION = "schemas"
 NAME = "@featurevisor/schemas"
@@ -67,12 +67,12 @@ class Store:
         self._revision: str | None = None
         self._seen: int | None = None
         self._editions = threading.Lock()
-        # What was reported for the datafile of this revision, dropped for a new one.
-        # Moves on every datafile set, whatever its revision says, which fixtures often keep the same.
+        # Moves on every datafile set, whatever its revision says, since two can share one.
         self.generation = 0
         # What each schema reads from outside its value, and the version each last made of it.
         self._outside: dict[str, tuple[Any, int, Any]] = {}
         self._fingerprints: dict[str, tuple[str, Any, str]] = {}
+        # What was reported for the current datafile, so each is told once.
         self._reported: set[str] = set()
         self._stops: list[Callable[[], None]] = []
         api: dict[str, Any] = {}
@@ -94,8 +94,7 @@ class Store:
             self.close()
             raise RuntimeError("featurevisor.schemas needs a featurevisor whose modules can read datafile sections, "
                                "4.1.0 or later.")
-        # Validations answer through every module phase since the evaluation contract, which
-        # renamed the earlier evaluate to read, so a featurevisor from before has no read.
+        # Validations answer through every module phase, which a featurevisor has when it has read.
         if "read" not in api:
             self.close()
             raise RuntimeError("featurevisor.schemas needs a featurevisor whose modules answer package evaluations, "
@@ -201,7 +200,7 @@ class Store:
         if now != self._seen:
             with self._editions:
                 entries = [self.api["get_entry"](SECTION, key) for key in self.api["get_entry_keys"](SECTION)]
-                revision = self.api["getRevision"]()
+                revision = self.api["get_revision"]()
                 if (revision != self._revision or len(entries) != len(self._entries)
                         or any(one is not other for one, other in zip(entries, self._entries))):
                     self._entries, self._revision = entries, revision
@@ -254,10 +253,6 @@ class Store:
     def reads_form_again(self, key: str) -> bool:
         """Whether a schema has mutations or variants, so its form data is read again under what it read."""
         return self._fact("formAgain", key, reads_form_again)
-
-    def holds_mutations(self, key: str) -> bool:
-        """Whether a schema has mutations anywhere, which a form read from posted text is read again under."""
-        return self._fact("mutations", key, holds_mutations)
 
     def varies(self, key: str) -> bool:
         """Whether what a schema says of a value can differ from one value to the next, such as one row of a list
@@ -595,3 +590,13 @@ def locate(resolve: Any, root: Any, steps: Sequence[Step], mpath: Sequence[str] 
             value = (value[step.index] if step.kind == "index" and isinstance(value, list) and step.index < len(value)
                      else ABSENT)
     return Location(node, mpath, scopes, value, required, dependent_on, around, excluded, open_, read_only)
+
+
+def with_open_keys(steps: Sequence[Step], root: Any, resolve: Any) -> Sequence[Step]:
+    """A path's steps with * for each key an open object does not list, as the paths of what rules read name
+    one. A path the schema does not describe is as it was."""
+    found = locate(resolve, root, steps)
+    if found is None or "*" not in found.mpath:
+        return steps
+    return [VALUES if at == "*" and step.kind == "key" and step.key != "*" else step
+            for step, at in zip(steps, found.mpath)]
