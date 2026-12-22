@@ -238,7 +238,8 @@ class ReleaseReviewTests(unittest.TestCase):
             f.set_datafile(datafile("1", schemas), True)
             s.validate("s", {"n": 1})
         store = s._store
-        self.assertLessEqual(len(store._compiled) + len(store._compiled_before), 8)
+        compiled = store._memos["compiled"]
+        self.assertLessEqual(len(compiled._now) + len(compiled._before), 8)
 
     def test_small_floats_are_written_as_javascript_writes_them(self) -> None:
         self.assertEqual(number_text(1.2345e-5), "0.000012345")

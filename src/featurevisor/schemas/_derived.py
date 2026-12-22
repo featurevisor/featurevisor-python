@@ -2,23 +2,36 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, TypeVar
 
-from ._engine import Resolver, annotations_of, is_const_list, option_entry, resolve_node
-from ._json import is_number, same
+from ._engine import Resolver, is_const_list, numbers_of, option_entry
+from ._json import ABSENT, is_number, same, truthy
+from ._nodes import annotations_of, child_of
 from ._types import Constraints, SchemaOption, make_option
-
+from ._variants import resolve_node
 
 T = TypeVar("T")
 
 
-def non_null_branch(node: dict[str, Any], resolve: Resolver) -> dict[str, Any] | None:
+def non_null_branch(node: dict[str, Any], resolve: Resolver, value: Any = ABSENT) -> dict[str, Any] | None:
     """The branch a nullable field's rules come from: a oneOf whose other branches only allow null."""
     if not isinstance(node.get("oneOf"), list):
         return node
-    branches = [branch for branch in (resolve_node(each, resolve) for each in node["oneOf"])
+    branches = [branch for branch in (resolve_node(each, resolve, value) for each in node["oneOf"])
                 if branch is not None and not ("const" in branch and branch["const"] is None)]
     return branches[0] if len(branches) == 1 else None
+
+
+def nullable_of(node: dict[str, Any], resolve: Resolver, value: Any = ABSENT) -> dict[str, Any] | None:
+    """The branch that holds the rules of a nullable node, or None for a node that is not one."""
+    return non_null_branch(node, resolve, value) if isinstance(node.get("oneOf"), list) else None
+
+
+def _rules_of(node: Any, resolve: Resolver) -> dict[str, Any] | None:
+    """The node a field's rules are read from: what it references, and a nullable one's other branch."""
+    resolved = resolve_node(node, resolve)
+    return non_null_branch(resolved, resolve) if resolved is not None else None
 
 
 def is_object_node(node: dict[str, Any] | None) -> bool:
@@ -27,25 +40,31 @@ def is_object_node(node: dict[str, Any] | None) -> bool:
     return node.get("type") == "object" or ("type" not in node and isinstance(node.get("properties"), dict))
 
 
-def takes_null(node: Any, resolve: Resolver, depth: int = 0) -> bool:
+def takes_null(node: Any, resolve: Resolver, seen: set[int] | None = None) -> bool:
     """Whether a node takes null: a const null, an enum listing it, or a oneOf branch that does."""
     resolved = resolve_node(node, resolve)
-    if resolved is None or depth > 64:
+    seen = set() if seen is None else seen
+    if resolved is None or id(resolved) in seen:
         return False
+    seen.add(id(resolved))
     if "const" in resolved:
         return resolved["const"] is None
     if isinstance(resolved.get("enum"), list):
         return None in resolved["enum"]
-    return isinstance(resolved.get("oneOf"), list) and any(takes_null(branch, resolve, depth + 1) for branch in resolved["oneOf"])
+    return isinstance(resolved.get("oneOf"), list) and any(
+        takes_null(branch, resolve, seen) for branch in resolved["oneOf"])
 
 
 def _is_boolean_choice(values: list[Any] | None) -> bool:
+    """Whether a choice is between booleans, such as const true for accepting terms."""
     return values is not None and any(isinstance(value, bool) for value in values) and all(
         isinstance(value, bool) or value is None for value in values)
 
 
 def _empty_fails(rules: dict[str, Any], resolve: Resolver) -> bool:
-    """Whether an input left empty fails a field's rules, as required tells a browser."""
+    """Whether an input left empty fails a field's rules, as required tells a browser. An unchecked box reads as
+    false and a required list with nothing chosen as [], so each passes unless its rules say otherwise. A
+    nullable field, which reads it as None, never reaches here."""
     if rules.get("type") == "boolean":
         return False
     if rules.get("type") == "array":
@@ -54,7 +73,47 @@ def _empty_fails(rules: dict[str, Any], resolve: Resolver) -> bool:
     return not _is_boolean_choice(values) or not any(value is False for value in values or [])
 
 
+def _range_of(rules: dict[str, Any]) -> dict[str, Any]:
+    """A number's min, max and step. An integer above an exclusive bound starts at the next one, and a multiple
+    at the next multiple, since a browser counts steps from min. A decimal has no next value, so its exclusive
+    bound stays."""
+    minimum, maximum, exclusive_minimum, exclusive_maximum, multiple_of = numbers_of(rules)
+    integer = rules.get("type") == "integer"
+    result: dict[str, Any] = {}
+    if exclusive_minimum is None and exclusive_maximum is None and not multiple_of and not integer:
+        if minimum is not None:
+            result["min"] = minimum
+        if maximum is not None:
+            result["max"] = maximum
+        return result
+    step = (multiple_of or 1) if integer else None
+
+    def limit(bound: Any, exclusive: Any, round_: Callable[[float], int], towards: int) -> Any:
+        limits = [] if bound is None else [bound]
+        if exclusive is not None:
+            limits.append(exclusive + towards if integer and _is_whole(exclusive) else exclusive)
+        if not limits:
+            return None
+        tightest = max(limits) if towards == 1 else min(limits)
+        return tightest if step is None else round_(tightest / step) * step
+
+    low = limit(minimum, exclusive_minimum, math.ceil, 1)
+    high = limit(maximum, exclusive_maximum, math.floor, -1)
+    if low is not None:
+        result["min"] = low
+    if high is not None:
+        result["max"] = high
+    if step is not None:
+        result["step"] = step
+    return result
+
+
+def _is_whole(value: Any) -> bool:
+    return isinstance(value, int) or (isinstance(value, float) and value.is_integer())
+
+
 def constraints_of(node: Any, required: bool, resolve: Resolver) -> Constraints:
+    """The HTML validation attributes a node's rules imply, with required from the object it sits in."""
     resolved = resolve_node(node, resolve)
     rules = non_null_branch(resolved, resolve) if resolved is not None else None
     is_required = required and not takes_null(resolved, resolve) and (rules is None or _empty_fails(rules, resolve))
@@ -63,13 +122,11 @@ def constraints_of(node: Any, required: bool, resolve: Resolver) -> Constraints:
     kind = rules.get("type")
     if kind == "string":
         return Constraints(required=is_required,
-                           min_length=int(rules["minLength"]) if is_number(rules.get("minLength")) else None,
-                           max_length=int(rules["maxLength"]) if is_number(rules.get("maxLength")) else None)
+                           min_length=rules["minLength"] if is_number(rules.get("minLength")) else None,
+                           max_length=rules["maxLength"] if is_number(rules.get("maxLength")) else None)
     if kind in ("integer", "number"):
-        return Constraints(required=is_required,
-                           min=rules["minimum"] if is_number(rules.get("minimum")) else None,
-                           max=rules["maximum"] if is_number(rules.get("maximum")) else None,
-                           step=1 if kind == "integer" else None)
+        found = _range_of(rules)
+        return Constraints(required=is_required, min=found.get("min"), max=found.get("max"), step=found.get("step"))
     return Constraints(required=is_required, multiple=kind == "array")
 
 
@@ -81,26 +138,26 @@ def _by_path(node: Any, resolve: Resolver, read: Callable[[Any, bool], T | None]
     # while one used by two fields, such as an address, is walked for each.
     chain: list[int] = []
 
-    def collect(current: dict[str, Any], prefix: str, depth: int) -> None:
-        properties = current.get("properties")
-        if not isinstance(properties, dict) or depth > 64 or id(current) in chain:
+    def collect(current: dict[str, Any], prefix: str) -> None:
+        if id(current) in chain:
             return
         chain.append(id(current))
+        properties = current.get("properties") if isinstance(current.get("properties"), dict) else {}
         listed = current.get("required")
         required: list[Any] = listed if isinstance(listed, list) else []
-        for key, child in properties.items():
+        for key, child in properties.items():  # type: ignore[union-attr]
             path = prefix + key
             found = read(child, key in required)
             if found is not None:
                 result[path] = found
-            resolved = resolve_node(child, resolve)
-            if is_object_node(resolved):
-                collect(resolved, path + ".", depth + 1)  # type: ignore[arg-type]
+            rules = _rules_of(child, resolve)
+            if rules is not None and is_object_node(rules):
+                collect(rules, path + ".")
         chain.pop()
 
-    resolved = resolve_node(node, resolve)
-    if is_object_node(resolved):
-        collect(resolved, "", 0)  # type: ignore[arg-type]
+    rules = _rules_of(node, resolve)
+    if rules is not None and is_object_node(rules):
+        collect(rules, "")
     return result
 
 
@@ -109,12 +166,12 @@ def field_constraints_of(node: Any, resolve: Resolver) -> dict[str, Constraints]
     return _by_path(node, resolve, lambda child, required: constraints_of(child, required, resolve))
 
 
-def _choices_of(node: Any, resolve: Resolver, branch: bool = False, depth: int = 0,
+def _choices_of(node: Any, resolve: Resolver, branch: bool = False,
                 chain: tuple[int, ...] = ()) -> list[SchemaOption] | None:
     """A node's choices in the order its rules list them, each as its value with what the schema says about it.
-    `chain` holds the nodes on the way, so a loop stops while two branches naming one schema both count."""
+    chain holds the nodes on the way, so a loop stops while two branches naming one schema both count."""
     resolved = resolve_node(node, resolve)
-    if resolved is None or depth > 64 or id(resolved) in chain:
+    if resolved is None or id(resolved) in chain:
         return None
     chain = (*chain, id(resolved))
     if isinstance(resolved.get("enum"), list):
@@ -126,7 +183,7 @@ def _choices_of(node: Any, resolve: Resolver, branch: bool = False, depth: int =
         listed = is_const_list(resolved, resolve)
         choices: list[SchemaOption] = []
         for each in resolved["oneOf"]:
-            found = _choices_of(each, resolve, listed, depth + 1, chain)
+            found = _choices_of(each, resolve, listed, chain)
             if found is None:
                 return None
             for option in found:
@@ -134,7 +191,7 @@ def _choices_of(node: Any, resolve: Resolver, branch: bool = False, depth: int =
                     choices.append(option)
         return choices
     if resolved.get("type") == "array" and "items" in resolved:
-        return _choices_of(resolved["items"], resolve, False, depth + 1, chain)
+        return _choices_of(resolved["items"], resolve, False, chain)
     return None
 
 
@@ -155,24 +212,33 @@ def field_options_of(node: Any, resolve: Resolver) -> dict[str, list[SchemaOptio
 def field_keys_of(node: Any, resolve: Resolver) -> list[str]:
     """The keys of an object's fields, the ones its order lists first, then the rest in name order,
     by code point, as every SDK orders them."""
-    resolved = resolve_node(node, resolve)
+    resolved = _rules_of(node, resolve)
     properties = resolved.get("properties") if resolved else None
     if not isinstance(properties, dict):
         return []
-    keys = list(properties)
     order = (annotations_of(node, resolve) or {}).get("order")
+    if order is None:
+        order = child_of(resolved.get("annotations"), "order")  # type: ignore[union-attr]
     first: list[str] = []
     for key in order if isinstance(order, list) else []:
-        if key in properties and key not in first:
+        if isinstance(key, str) and key in properties and key not in first:
             first.append(key)
-    return first + sorted(key for key in keys if key not in first)
+    return first + sorted(key for key in properties if key not in first)
 
 
-def render_as_of(node: Any, resolve: Resolver, depth: int = 0, chain: tuple[int, ...] = ()) -> str | None:
-    """What a node's rules make a field, or None for a oneOf of shapes. `chain` holds the nodes on the way,
-    so a schema that comes back to itself, such as a list of such lists, stops."""
+def allows_other_keys(node: Any, resolve: Resolver) -> bool:
+    """Whether an object takes keys its properties do not list: any, for one without properties."""
+    resolved = _rules_of(node, resolve)
+    if resolved is None:
+        return False
+    return truthy(resolved.get("additionalProperties")) or not isinstance(resolved.get("properties"), dict)
+
+
+def render_as_of(node: Any, resolve: Resolver, chain: tuple[int, ...] = ()) -> str | None:
+    """What a node's rules make a field, or None for a oneOf of shapes. chain holds the nodes on the way, so a
+    schema that comes back to itself, such as a list of such lists, stops."""
     resolved = resolve_node(node, resolve)
-    if resolved is None or depth > 64 or id(resolved) in chain:
+    if resolved is None or id(resolved) in chain:
         return None
     chain = (*chain, id(resolved))
     if isinstance(resolved.get("enum"), list) or "const" in resolved or is_const_list(resolved, resolve):
@@ -180,12 +246,12 @@ def render_as_of(node: Any, resolve: Resolver, depth: int = 0, chain: tuple[int,
     if isinstance(resolved.get("oneOf"), list):
         # A nullable field is what its other branch is.
         rules = non_null_branch(resolved, resolve)
-        return render_as_of(rules, resolve, depth + 1, chain) if rules is not None else None
+        return render_as_of(rules, resolve, chain) if rules is not None else None
     kind = resolved.get("type")
     if kind == "string":
-        return {"date-time": "date-time", "semver": "version"}.get(resolved.get("format"), "text")  # type: ignore[arg-type]
+        return {"date": "date", "date-time": "date-time", "semver": "version"}.get(resolved.get("format"), "text")  # type: ignore[arg-type]
     if kind == "array":
-        return "multiselect" if render_as_of(resolved.get("items"), resolve, depth + 1, chain) == "select" else "list"
+        return "multiselect" if render_as_of(resolved.get("items"), resolve, chain) == "select" else "list"
     if kind in ("integer", "number"):
         return "number"
     if kind == "boolean":

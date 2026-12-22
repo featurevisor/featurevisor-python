@@ -1,0 +1,220 @@
+"""Reads a value once, before any rule sees it: what is excluded or blank is not there, and text is trimmed."""
+
+from __future__ import annotations
+
+from typing import Any, Sequence
+
+from ._engine import Resolver, sole_branch
+from ._json import ABSENT, is_same, key_of, trimmed
+from ._nodes import MAX_REFERENCE_DEPTH, child_of, reference_of
+from ._variants import of_variant, resolve_node, stray_fields, variant_for, variants_of
+from ._views import Adjust, some_node, writes_of
+
+
+def _is_blank(value: Any) -> bool:
+    """Whether a value says nothing was entered: None, NaN, or text that is empty or all white space."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return trimmed(value) == ""
+    return isinstance(value, float) and value != value
+
+
+def _is_excluded(node: Any) -> bool:
+    """Whether a node is left out of its object, whatever its value is."""
+    return isinstance(node, dict) and node.get("excluded") is True
+
+
+def _reads_differently(node: dict[str, Any]) -> bool:
+    """Whether a node's own keywords change how a value is read."""
+    return "excluded" in node or node.get("blank") == "absent" or node.get("trim") is True
+
+
+def _holds(value: Any) -> bool:
+    if isinstance(value, list):
+        return any(_holds(item) for item in value)
+    return isinstance(value, dict) and (_reads_differently(value) or any(_holds(item) for item in value.values()))
+
+
+def reads_input(node: Any, resolve: Resolver) -> bool:
+    """Whether a value is read otherwise than as given anywhere under a node, or can be once a mutation matches,
+    so a schema that never does costs nothing more."""
+    return some_node(node, resolve, lambda each: (
+        _reads_differently(each) or variants_of(each, resolve) is not None
+        or any(_holds(written.part) for _mutation, _operation, written in writes_of(each, resolve))))
+
+
+class _Reading:
+    """Reads a value as a schema's rules see it, which is also what a form sends:
+
+    - a field that is excluded is not there,
+    - a field whose node says blank: absent is not there when it holds None, NaN, or text that is empty or all
+      white space,
+    - text whose node says trim: true has no white space around it,
+    - a field of a variant that the value does not say it is is not there.
+
+    Only a field can be absent, so the value itself and a list's items never are. What nothing changes is shared
+    with the value given, which is never changed. Under a oneOf, a value is read as the one branch that takes its
+    kind says, and is left as given where several take it, until judging it says which one did, for settled.
+
+    A node's mutations match the value as it is read, and can change how it is read, so the two are settled
+    together: each round reads the value given under the mutations that matched the round before, until the
+    same ones match. Lint refuses a field whose exclusion depends on itself, which is all that could keep them
+    from settling, and one round per mutation is then enough."""
+
+    def __init__(self, adjust: Adjust, resolve: Resolver) -> None:
+        self._adjust = adjust
+        self._resolve = resolve
+        # A value that nests through references is read once for each schema it meets, however many rounds the
+        # nodes around it take. Each entry keeps the value and the node it is named by.
+        self._known: dict[int, tuple[Any, dict[int, tuple[Any, Any]]]] = {}
+        # By the oneOf and the value, the branch that took it and how that branch read it.
+        self._taken: dict[int, tuple[Any, dict[Any, tuple[Any, Any, Any]]]] = {}
+        self._differs = False
+        self._settling = False
+
+    def _under(self, node: Any, value: Any, depth: int) -> Any:
+        """The value as a node's rules read it, after the mutations that match it are applied to the node. A
+        child is read in this frame where it has no mutations of its own to settle, so a value nested as deep
+        as validating follows it does not run out of Python's stack."""
+        if not isinstance(node, dict):
+            return value
+        resolve = self._resolve
+        reference = node.get("schema")
+        if isinstance(reference, str):
+            target = reference_of(node, resolve)
+            # Validating fails closed at the same depth, so nothing past it needs reading.
+            if target is None or depth >= MAX_REFERENCE_DEPTH:
+                return value
+            read = self._read if "mutations" in target else self._under
+            if not isinstance(value, (dict, list)):
+                return read(target, value, depth + 1)
+            entry = self._known.get(id(value))
+            if entry is None:
+                entry = self._known[id(value)] = (value, {})
+            found = entry[1].get(id(target))
+            if found is None:
+                found = entry[1][id(target)] = (target, read(target, value, depth + 1))
+            return found[1]
+        variant = variant_for(node, value, resolve)
+        if variant is not None:
+            if depth >= MAX_REFERENCE_DEPTH:
+                return value
+            # Fields of a variant the value is not are left over from another choice, as an excluded one is.
+            stray = stray_fields(node, value, resolve)
+            own = value
+            if stray:
+                own = dict(value)
+                for key in stray:
+                    del own[key]
+            return self._read(variant, own, depth + 1)
+        if isinstance(node.get("oneOf"), list):
+            branch = sole_branch(node, value, resolve)
+            if branch is not None:
+                return self._read(branch, value, depth)
+            if self._settling:
+                taken = self._taken.get(id(node))
+                took = taken[1].get(key_of(value)) if taken is not None and taken[0] is node else None
+                if took is not None:
+                    return self._read(took[1], took[2], depth)
+            return value
+        if isinstance(value, str):
+            return trimmed(value) if node.get("trim") is True else value
+        if isinstance(value, list):
+            items = node.get("items")
+            if not isinstance(items, dict):
+                return value
+            read = self._read if "mutations" in items else self._under
+            read_items: list[Any] = []
+            same_items = True
+            for item in value:
+                found = read(items, item, depth)
+                same_items = same_items and is_same(found, item)
+                read_items.append(found)
+            return value if same_items else read_items
+        if not isinstance(value, dict):
+            return value
+        properties, additional = node.get("properties"), node.get("additionalProperties")
+        copy: dict[str, Any] | None = None
+        for key, given in value.items():
+            field = properties[key] if isinstance(properties, dict) and key in properties else additional
+            if not isinstance(field, dict):
+                continue
+            absent = _is_excluded(field) or (
+                _is_blank(given) and child_of(resolve_node(field, resolve), "blank") == "absent")
+            found = None
+            if not absent:
+                found = given if given is None else (self._read if "mutations" in field else self._under)(
+                    field, given, depth)
+                if is_same(found, given):
+                    continue
+            if copy is None:
+                copy = dict(value)
+            if absent:
+                del copy[key]
+            else:
+                copy[key] = found
+        return value if copy is None else copy
+
+    def _read(self, node: Any, value: Any, depth: int = 0) -> Any:
+        if value is None or value is ABSENT:
+            return value
+        # It was read before it was judged, so the mutations that match it now are those that did.
+        if self._settling:
+            return self._under(self._adjust(node, value), value, depth)
+        rounds = len(node["mutations"]) if isinstance(node, dict) and isinstance(node.get("mutations"), list) else 0
+        rules = self._adjust(node, value)
+        for _ in range(rounds):
+            found = self._under(rules, value, depth)
+            if is_same(found, value):
+                return found
+            following = self._adjust(node, found)
+            if following is rules:
+                return found
+            rules = following
+        return self._under(rules, value, depth)
+
+    def read(self, node: Any, value: Any) -> Any:
+        return self._read(node, value)
+
+    def excludes(self, node: Any, path: Sequence[str], value: Any) -> bool:
+        resolve = self._resolve
+        current, at = node, value
+        for part in path:
+            rules = self._adjust(current, at)
+            depth = 0
+            while isinstance(rules, dict) and isinstance(rules.get("schema"), str) and depth < MAX_REFERENCE_DEPTH:
+                rules = self._adjust(reference_of(rules, resolve), at)
+                depth += 1
+            properties = child_of(resolve_node(rules, resolve, at), "properties")
+            current = child_of(properties, part)
+            # Neither an excluded field applies, nor one of a variant the value does not say it is.
+            if _is_excluded(current):
+                return True
+            if current is ABSENT and isinstance(rules, dict) and of_variant(rules, part, resolve):
+                return True
+            at = child_of(at, part)
+        return False
+
+    def took(self, node: Any, value: Any, branch: Any, read: Any) -> None:
+        entry = self._taken.get(id(node))
+        if entry is None:
+            entry = self._taken[id(node)] = (node, {})
+        entry[1][key_of(value)] = (value, branch, read)
+        self._differs = self._differs or not is_same(read, value)
+
+    def settled(self, node: Any, value: Any) -> Any:
+        if not self._differs:
+            return value
+        self._known = {}
+        self._settling = True
+        try:
+            return self._read(node, value)
+        finally:
+            self._settling = False
+            self._known = {}
+
+
+def reading_of(adjust: Adjust, resolve: Resolver) -> _Reading:
+    """How a validation or a view reads values, with what applies a node's matching mutations."""
+    return _Reading(adjust, resolve)

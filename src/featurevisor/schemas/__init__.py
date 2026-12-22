@@ -20,8 +20,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 from ._handle import SchemaHandle
 from ._store import Store
-from ._types import (KINDS, CheckInfo, Constraints, FlattenedIssues, Message, MessageInfo, OptionSource, Refinement,
-                     SchemaIssue, SchemaOption, SchemaValidationError, ValidationResult)
+from ._types import (KINDS, CheckInfo, Constraints, FlattenedIssues, Message, MessageInfo, OptionSource, Progress,
+                     Refinement, SchemaIssue, SchemaOption, SchemaValidationError, ValidationResult, order_issues)
 
 __all__ = [
     "CheckInfo",
@@ -31,6 +31,7 @@ __all__ = [
     "Message",
     "MessageInfo",
     "OptionSource",
+    "Progress",
     "Refinement",
     "SchemaHandle",
     "SchemaIssue",
@@ -39,6 +40,7 @@ __all__ = [
     "Schemas",
     "ValidationResult",
     "create_schemas",
+    "order_issues",
 ]
 
 

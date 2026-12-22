@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Mapping, Sequence, Union
+from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeVar, Union
 
 from ._paths import parse_path
+
+T = TypeVar("T")
+_LAST = 9007199254740991
 
 Message = Union[str, Callable[[Mapping[str, Any], "MessageInfo"], str]]
 """A template such as "Use at least {minLength} characters", or a function of the params and info."""
@@ -57,12 +60,50 @@ def flatten_issues(issues: Sequence[SchemaIssue]) -> FlattenedIssues:
     return FlattenedIssues(form, fields)
 
 
+def order_issues(issues: Sequence[T], handle: Any) -> list[T]:
+    """Issues in the order a person reads the form, for an error summary or for focusing the first field with an
+    issue: issues about the whole value first, then by the handle's fields in their order, depth first, rows by
+    index, with a key the schema does not describe after those it does. Give it the handle with_input makes for
+    the value, when mutations or a choice bring some of the fields. Issues at one place keep the order they came
+    in. Validation itself promises no order, since each platform walks a value in its own."""
+    names: dict[int, tuple[Any, list[str]]] = {}
+
+    def names_of(at: Any) -> list[str]:
+        known = names.get(id(at))
+        if known is None:
+            known = names[id(at)] = (at, [each.name for each in at.fields])
+        return known[1]
+
+    def rank_of(issue: Any) -> list[int]:
+        rank: list[int] = []
+        at = handle
+        for step in issue.path:
+            if isinstance(step, int):
+                rank.append(step)
+                at = at.field(str(step)) if at is not None else None
+                continue
+            listed = names_of(at) if at is not None else []
+            position = listed.index(step) if step in listed else -1
+            if position == -1:
+                # Past every field the schema describes, and nothing below it is ordered.
+                rank.append(_LAST)
+                at = None
+            else:
+                rank.append(position)
+                at = at.fields[position]
+        return rank
+
+    return [issue for _rank, _index, issue in sorted(
+        ((rank_of(issue), index, issue) for index, issue in enumerate(issues)), key=lambda item: item[:2])]
+
+
 @dataclass(frozen=True)
 class ValidationResult:
     """What validating a value found."""
 
     value: Any
-    """The value as it was given, whether or not it passed."""
+    """The value as the rules read it, whether or not it passed: without the fields that are excluded or blank and
+    with text trimmed where the schema says, and the value as it was given where they read all of it as it is."""
     issues: tuple[SchemaIssue, ...] = ()
     """Empty when the value passes."""
 
@@ -210,10 +251,22 @@ class SchemaOption:
 
 
 def make_option(value: Any, entry: Mapping[str, Any] | None) -> SchemaOption:
-    fields = dict(entry or {})
+    """An option for a value with what is said about it. The value comes first, as a console shows it, and again
+    last, so an entry never replaces it."""
+    fields: dict[str, Any] = {"value": value}
+    fields.update(entry or {})
     fields["value"] = value
     return SchemaOption(value, fields)
 
 
-KINDS = ("text", "date-time", "version", "number", "boolean", "select", "multiselect", "object", "list")
+@dataclass(frozen=True)
+class Progress:
+    """What a form has yet to fill: every field required now, by dots with each row's index, such as
+    "guests.1.email", and those of them without a value."""
+
+    required: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
+
+
+KINDS = ("text", "date", "date-time", "version", "number", "boolean", "select", "multiselect", "object", "list")
 """What a field's rules can make it, for choosing an input."""

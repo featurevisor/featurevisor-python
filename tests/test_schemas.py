@@ -98,7 +98,7 @@ class SchemasTests(unittest.TestCase):
         with self.assertRaises(SchemaValidationError) as raised:
             s.parse("signUp", {"password": "x"})
         self.assertEqual(raised.exception.schema, "signUp")
-        self.assertEqual(str(raised.exception), 'signUp: 2 issues. Value at "username" is required.')
+        self.assertEqual(str(raised.exception), 'signUp: 2 issues. Username is required.')
         self.assertEqual(raised.exception.flatten().field_errors["password"],
                          ['Value at "password" must be at least 8 characters long (got 1).'])
 
@@ -243,8 +243,8 @@ class SchemasTests(unittest.TestCase):
     def test_an_application_message_that_is_not_text_or_a_function_is_passed_over(self) -> None:
         s = create_schemas(self.f, messages={"required": 5, "minLength": None})  # type: ignore[dict-item]
         messages = sorted(issue.message for issue in s.validate("signUp", {"password": "x"}).issues)
-        self.assertEqual(messages, ["Value at \"password\" must be at least 8 characters long (got 1).",
-                                    "Value at \"username\" is required."])
+        self.assertEqual(messages, ["Username is required.",
+                                    "Value at \"password\" must be at least 8 characters long (got 1)."])
         form = s.get("signUp", messages={"password": {"minLength": 5}})  # type: ignore[dict-item]
         self.assertEqual(form.validate({"username": "ada", "password": "x"}).issues[0].code, "minLength")
 
@@ -269,7 +269,7 @@ class SchemasTests(unittest.TestCase):
             view = handle.with_input({"username": f"user-{index}"})
             view.field("username").validate("ada")
             view.validate(VALID)
-            counts.append(len(store._compiled))
+            counts.append(len(store._memos["compiled"]._now))
         self.assertEqual(counts[0], counts[-1])
 
     def test_a_field_named_like_a_built_in_member_is_kept_when_flattening(self) -> None:
@@ -303,8 +303,8 @@ class SchemasTests(unittest.TestCase):
         self.f.set_datafile(datafile("4", {}))
         s.validate("spaced", "a b")
         entry = store.entry("signUp")
-        self.assertNotIn(id(entry), store._compiled)
-        self.assertNotIn(id(entry), store._compiled_before)
+        self.assertNotIn(id(entry), store._memos["compiled"]._now)
+        self.assertNotIn(id(entry), store._memos["compiled"]._before)
 
     def test_validates_from_many_threads_at_once(self) -> None:
         sign_up = create_schemas(self.f).get("signUp")

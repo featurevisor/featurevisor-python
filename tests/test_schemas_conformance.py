@@ -1,4 +1,6 @@
+import copy
 import json
+import os
 import unittest
 from pathlib import Path
 
@@ -29,12 +31,41 @@ def portable(issue):
     return canonical(fields)
 
 
+def constraints_of(value):
+    names = (("required", value.required or None), ("minLength", value.min_length), ("maxLength", value.max_length),
+             ("min", value.min), ("max", value.max), ("step", value.step), ("multiple", value.multiple or None))
+    return {name: item for name, item in names if item is not None}
+
+
+def described(handle):
+    """What a handle says of itself, as the fixture records it."""
+    if handle.render_as == "object":
+        constraints = {key: constraints_of(value) for key, value in handle.field_constraints.items()}
+        options = {key: [dict(option.fields) for option in found] for key, found in handle.field_options.items()}
+    else:
+        constraints = constraints_of(handle.constraints)
+        options = [dict(option.fields) for option in handle.options]
+    progress = handle.progress
+    return {
+        "path": handle.path, "fieldKeys": [field.name for field in handle.fields], "constraints": constraints,
+        "options": options, "renderAs": handle.render_as, "reads": handle.reads, "annotations": handle.annotations,
+        "hash": handle.hash, "dependents": {read: handle.dependents(read) for read in handle.reads},
+        "progress": {"required": list(progress.required), "missing": list(progress.missing)},
+        "excluded": handle.excluded, "startingValues": handle.starting_values(), "payload": handle.payload,
+    }
+
+
+def sorted_lists(value):
+    """Lists in a handle's answer that the contract leaves unordered, sorted, and the rest as they are."""
+    return {**value, "dependents": {read: sorted(found) for read, found in value["dependents"].items()}}
+
+
 class SchemasValidationConformanceTests(unittest.TestCase):
     """Runs conformance/schemas-validation.json, the cases every schemas package passes."""
 
     def test_fixture_version(self) -> None:
         self.assertEqual(FIXTURE["kind"], "featurevisor.schemas-validation")
-        self.assertEqual(FIXTURE["schemaVersion"], 2)
+        self.assertEqual(FIXTURE["schemaVersion"], 3)
         self.assertTrue(FIXTURE["cases"])
 
     def test_every_case(self) -> None:
@@ -43,7 +74,7 @@ class SchemasValidationConformanceTests(unittest.TestCase):
                 diagnostics: list[str] = []
                 f = create_featurevisor({
                     "datafile": {"schemaVersion": "4", "revision": "1", "segments": case.get("segments", {}),
-                                 "features": {}, "variables": {}, "schemas": case["schemas"]},
+                                 "features": {}, "variables": case.get("variables", {}), "schemas": case["schemas"]},
                     # Errors reach onDiagnostic only at their own level or below.
                     "context": case.get("context", {}), "logLevel": "error",
                     "onDiagnostic": lambda diagnostic: diagnostics.append(diagnostic["code"]),
@@ -51,10 +82,21 @@ class SchemasValidationConformanceTests(unittest.TestCase):
                 s = create_schemas(f)
                 expected = sorted(canonical({key: issue[key] for key in ("code", "path", "params", "mutation") if key in issue})
                                   for issue in case["issues"])
+                given = copy.deepcopy(case["value"])
+                handle = s.get(case["schema"])
                 # Twice, so a compiled schema answers as a fresh one does.
                 for _ in range(2):
-                    actual = sorted(portable(issue) for issue in s.validate(case["schema"], case["value"]).issues)
-                    self.assertEqual(actual, expected)
+                    result = s.validate(case["schema"], given)
+                    self.assertEqual(sorted(portable(issue) for issue in result.issues), expected)
+                    if not expected:
+                        # What validating answers with is the value as the rules read it, and parse is the same.
+                        wanted = case.get("validated", case.get("payload", case["value"]))
+                        self.assertEqual(canonical(result.value), canonical(wanted))
+                        self.assertEqual(canonical(s.parse(case["schema"], given)), canonical(wanted))
+                    if "payload" in case:
+                        self.assertEqual(canonical(handle.with_input(given).payload), canonical(case["payload"]))
+                # The value given is never changed.
+                self.assertEqual(canonical(given), canonical(case["value"]))
                 # The error diagnostics the case reports, each once, when it gives them.
                 if "diagnostics" in case:
                     self.assertEqual(sorted(diagnostics), sorted(case["diagnostics"]))
@@ -89,34 +131,116 @@ class BuiltDatafileTests(unittest.TestCase):
         s = self.schemas()
         sign_up = s.get("signUp")
         business = sign_up.with_input({"accountType": "business"})
+        bank = s.get("payment").with_input({"method": "bank", "amount": 5000, "cardToken": "a"})
+        membership = s.get("membership").with_input({
+            "accountType": "personal", "companyName": "Acme", "nickname": "", "seats": None, "password": "",
+            "billing": {"city": 5}, "guests": [{"email": " "}]})
+        member_business = s.get("membership").with_input({
+            "accountType": "business", "companyName": " Acme ", "nickname": "  ", "billing": {"country": "nl"},
+            "guests": [{"email": " "}]})
+        booking = s.get("booking")
+        booking_street = booking.with_input({"street": "Markt", "guests": [{"idType": "passport"}, {}]})
+        order = s.get("order")
+        dutch_order = order.with_input({"country": "nl", "payment": "giftCard"},
+                                       {"country": "nl", "depositLimit": 500})
         handles = {
             "signUp": sign_up, "accountType": sign_up.field("accountType"), "displayName": sign_up.field("displayName"),
-            "taxId": sign_up.field("taxId"), "businessTaxId": business.field("taxId"), "business": business,
+            "taxId": sign_up.field("taxId"), "businessTaxId": business.field("taxId"),
             "newsletter": sign_up.field("newsletter"), "businessNewsletter": business.field("newsletter"),
-            "checkout": s.get("checkout"), "register": s.get("register"), "profile": s.get("profile"),
+            "business": business, "checkout": s.get("checkout"), "register": s.get("register"),
+            "profile": s.get("profile"), "delivery": s.get("delivery"),
+            "deliveryExpress": s.get("delivery").with_input({"country": "nl", "express": True}),
+            "payment": s.get("payment"), "paymentIban": s.get("payment").field("iban"), "paymentBank": bank,
+            "paymentBankMethod": bank.field("method"), "household": s.get("household"),
+            "householdHoliday": s.get("household").field("holiday"),
+            "householdMoving": s.get("household").with_input({"moving": True}),
+            "membership": membership, "membershipCompany": membership.field("companyName"),
+            "membershipBusiness": member_business, "membershipBusinessCompany": member_business.field("companyName"),
+            "membershipGuest": member_business.field("guests.0"), "booking": booking,
+            "bookingCheckIn": booking.field("checkIn"), "bookingStreet": booking_street,
+            "bookingStreetCity": booking_street.field("city"), "bookingStreetGuest": booking_street.field("guests.0"),
+            "subscription": s.get("subscription"), "subscriptionReader": s.get("subscription").field("readers[]"),
+            "subscriptionNotify": s.get("subscription").field("notify"), "order": order, "dutchOrder": dutch_order,
+            "dutchOrderKind": dutch_order.field("documentKind"),
         }
-
-        def constraints(value):
-            names = (("required", value.required or None), ("minLength", value.min_length), ("maxLength", value.max_length),
-                     ("min", value.min), ("max", value.max), ("step", value.step), ("multiple", value.multiple or None))
-            return {name: item for name, item in names if item is not None}
-
+        self.assertEqual(sorted(handles), sorted(self.expected["members"]))
         for name, handle in handles.items():
             with self.subTest(handle=name):
                 wanted = self.expected["members"][name]
-                self.assertEqual(handle.path, wanted["path"])
-                self.assertEqual([field.name for field in handle.fields], wanted["fieldKeys"])
-                self.assertEqual(handle.render_as, wanted["renderAs"])
-                self.assertEqual(handle.reads, wanted["reads"])
-                self.assertEqual(canonical(handle.annotations), canonical(wanted["annotations"]))
-                if handle.render_as == "object":
-                    actual_constraints = {key: constraints(value) for key, value in handle.field_constraints.items()}
-                    actual_options = {key: [dict(option.fields) for option in options] for key, options in handle.field_options.items()}
-                else:
-                    actual_constraints = constraints(handle.constraints)
-                    actual_options = [dict(option.fields) for option in handle.options]
-                self.assertEqual(canonical(actual_constraints), canonical(wanted["constraints"]))
-                self.assertEqual(canonical(actual_options), canonical(wanted["options"]))
+                actual = sorted_lists(described(handle))
+                self.assertEqual(canonical(actual), canonical(sorted_lists(wanted)))
+
+    def test_starts_as_javascript_does(self) -> None:
+        for case in self.expected["starts"]:
+            with self.subTest(schema=case["schema"], saved=case.get("saved")):
+                saved = copy.deepcopy(case.get("saved"))
+                handle = self.schemas().get(case["schema"])
+                actual = handle.starting_values(saved, context=case["context"])
+                self.assertEqual(canonical(actual), canonical(case["startingValues"]))
+                # What was saved is as it was, and what comes back shares nothing with the datafile.
+                self.assertEqual(canonical(saved), canonical(case.get("saved")))
+
+    def test_reads_form_data_as_javascript_does(self) -> None:
+        for case in self.expected["forms"]:
+            with self.subTest(schema=case["schema"], data=case["data"]):
+                handle = self.schemas().get(case["schema"])
+                self.assertEqual(canonical(handle.from_form_data([tuple(pair) for pair in case["data"]])),
+                                 canonical(case["value"]))
+                # A mapping of names to lists, as parse_qs gives, reads the same where the names' order matters to none.
+                grouped: dict[str, list[str]] = {}
+                for name, text in case["data"]:
+                    grouped.setdefault(name, []).append(text)
+                if all(grouped_name_unique(case["data"], name) for name in grouped):
+                    self.assertEqual(canonical(handle.from_form_data(grouped)), canonical(case["value"]))
+
+
+def grouped_name_unique(data, name) -> bool:
+    return [each for each, _ in data].count(name) == 1
+
+
+class AgreementTests(unittest.TestCase):
+    """conformance/schemas-agreement.json: random schemas and values with the answers of the JavaScript package.
+    Point FEATUREVISOR_SCHEMAS_AGREEMENT at a longer file, from scripts/generate-schemas-agreement-conformance.mjs,
+    to run it instead."""
+
+    def test_every_case(self) -> None:
+        path = os.environ.get("FEATUREVISOR_SCHEMAS_AGREEMENT") or str(ROOT / "conformance" / "schemas-agreement.json")
+        fixture = json.loads(Path(path).read_text())
+        self.assertEqual((fixture["kind"], fixture["schemaVersion"]), ("featurevisor.schemas-agreement", 1))
+        self.assertTrue(fixture["cases"])
+        for index, case in enumerate(fixture["cases"]):
+            f = create_featurevisor({
+                "datafile": {"schemaVersion": "4", "revision": "1", "segments": {}, "features": {}, "variables": {},
+                             "schemas": case["schemas"]}, "logLevel": "fatal"})
+            handle = create_schemas(f).get("form")
+            self.assertEqual(sorted(handle.reads), sorted(case["reads"]), f"case {index} reads")
+            for position, expected in enumerate(case["values"]):
+                where = f"case {index} value {position}\n{json.dumps(case['schemas'])}\n{json.dumps(expected['value'])}"
+                value = copy.deepcopy(expected["value"])
+                result = handle.validate(value)
+                wanted = sorted(canonical({**issue, "schema": "form"}) for issue in expected["issues"])
+                actual = sorted(canonical({"message": issue.message, "path": list(issue.path), "code": issue.code,
+                                           "params": dict(issue.params), "schema": issue.schema,
+                                           **({"mutation": issue.mutation} if issue.mutation else {})})
+                                for issue in result.issues)
+                self.assertEqual(actual, wanted, f"{where}\nissues")
+                if not result.issues:
+                    self.assertEqual(canonical(result.value), canonical(expected["validated"]), f"{where}\nvalidated")
+                self.assertEqual(canonical(value), canonical(expected["value"]), f"{where}\nthe value given")
+                view = handle.with_input(value)
+                self.assertEqual(canonical(view.payload), canonical(expected["payload"]), f"{where}\npayload")
+                self.assertEqual({"required": list(view.progress.required), "missing": list(view.progress.missing)},
+                                 expected["progress"], f"{where}\nprogress")
+                self.assertEqual(canonical(handle.starting_values(value)), canonical(expected["startingValues"]),
+                                 f"{where}\nstarting values")
+                for path, field_expected in expected["fields"].items():
+                    field = view.field(path)
+                    found = described(field)
+                    for name in ("constraints", "options", "renderAs", "excluded"):
+                        self.assertEqual(canonical(found[name]), canonical(field_expected[name]),
+                                         f"{where}\nfield {path} {name}")
+                    self.assertEqual(sorted(view.dependents(path)), sorted(field_expected["dependents"]),
+                                     f"{where}\nfield {path} dependents")
 
 
 if __name__ == "__main__":

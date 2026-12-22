@@ -13,6 +13,12 @@ from ..conditions import MISSING
 
 ABSENT = MISSING
 
+# White space as JavaScript's trim and \s read it, which no host's own strip does alike.
+WHITE_SPACE = "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+
+# How deep a value is followed where the schema does not say how far it goes.
+MAX_VALUE_DEPTH = 1024
+
 # How deep `plain` converts, and `_is_plain` looks.
 _MAX_DEPTH = 256
 
@@ -45,21 +51,44 @@ def is_primitive(value: Any) -> bool:
     return value is None or isinstance(value, (str, bool)) or is_finite_number(value)
 
 
-def same(first: Any, second: Any) -> bool:
-    """Deep equality of JSON values: lists item by item, objects key by key in any order, numbers as doubles."""
+def _same_scalar(first: Any, second: Any) -> bool:
     if first is None or second is None:
         return first is None and second is None
     if isinstance(first, bool) or isinstance(second, bool):
         return isinstance(first, bool) and isinstance(second, bool) and first == second
     if is_number(first) and is_number(second):
         return to_double(first) == to_double(second)
-    if isinstance(first, str) and isinstance(second, str):
-        return first == second
-    if isinstance(first, list) and isinstance(second, list):
-        return len(first) == len(second) and all(same(a, b) for a, b in zip(first, second))
-    if isinstance(first, dict) and isinstance(second, dict):
-        return len(first) == len(second) and all(key in second and same(value, second[key]) for key, value in first.items())
-    return False
+    return isinstance(first, str) and isinstance(second, str) and first == second
+
+
+def same(first: Any, second: Any) -> bool:
+    """Deep equality of JSON values: lists item by item, objects key by key in any order, numbers as doubles.
+    Two values nested deeper than MAX_VALUE_DEPTH are the same, so a hostile one cannot run the stack out."""
+    first_container = isinstance(first, (list, dict))
+    if not first_container and not isinstance(second, (list, dict)):
+        return _same_scalar(first, second)
+    if not first_container:
+        return False
+    stack = [(first, second, 0)]
+    while stack:
+        one, other, depth = stack.pop()
+        if isinstance(one, list):
+            if not isinstance(other, list) or len(one) != len(other):
+                return False
+            pairs: Any = zip(one, other)
+        elif isinstance(one, dict):
+            if not isinstance(other, dict) or len(one) != len(other):
+                return False
+            if any(key not in other for key in one):
+                return False
+            pairs = ((value, other[key]) for key, value in one.items())
+        else:
+            if isinstance(other, (list, dict)) or not _same_scalar(one, other):
+                return False
+            continue
+        if depth < MAX_VALUE_DEPTH:
+            stack.extend((a, b, depth + 1) for a, b in pairs)
+    return True
 
 
 def kind_of(value: Any) -> str:
@@ -179,3 +208,71 @@ def stringify(value: Any) -> str:
     if isinstance(value, dict):
         return "{" + ",".join(json.dumps(str(key), ensure_ascii=False) + ":" + stringify(item) for key, item in value.items()) + "}"
     return json.dumps(str(value), ensure_ascii=False)
+
+
+def trimmed(text: str) -> str:
+    return text.strip(WHITE_SPACE)
+
+
+def truthy(value: Any) -> bool:
+    """JavaScript's truth of a value: an empty map or list is true, as an absent one is not."""
+    if value is ABSENT or value is None:
+        return False
+    return True if isinstance(value, (dict, list)) else bool(value)
+
+
+def is_same(first: Any, second: Any) -> bool:
+    """Whether a value read is the value given: the same container, or an equal scalar of the same type."""
+    if first is second:
+        return True
+    if isinstance(first, (dict, list)) or type(first) is not type(second):
+        return False
+    return first == second or (first != first and second != second)
+
+
+def key_of(value: Any) -> Any:
+    """What names a value in a cache: a container by where it lives, any other value by itself."""
+    return id(value) if isinstance(value, (dict, list)) else (type(value), value)
+
+
+def text_of(value: Any) -> str:
+    """A value as text that two values share when `same` calls them the same, so a repeat in a long list is
+    found in one pass over it. A value nested deeper than MAX_VALUE_DEPTH reads alike, so a hostile one cannot
+    run the stack out, and the walk keeps its own."""
+    parts: list[str] = []
+    stack: list[Any] = [(value, 0)]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            parts.append(item)
+            continue
+        current, depth = item
+        if depth > MAX_VALUE_DEPTH:
+            parts.append("\u2026")
+        elif isinstance(current, list):
+            parts.append("[")
+            stack.append("]")
+            for index in range(len(current) - 1, -1, -1):
+                stack.append((current[index], depth + 1))
+                if index:
+                    stack.append(",")
+        elif isinstance(current, dict):
+            parts.append("{")
+            stack.append("}")
+            keys = sorted(current)
+            for index in range(len(keys) - 1, -1, -1):
+                stack.append((current[keys[index]], depth + 1))
+                stack.append(json.dumps(keys[index], ensure_ascii=False) + ":")
+                if index:
+                    stack.append(",")
+        elif isinstance(current, str):
+            parts.append(json.dumps(current, ensure_ascii=False))
+        elif isinstance(current, bool):
+            parts.append("true" if current else "false")
+        elif current is None:
+            parts.append("null")
+        elif is_number(current):
+            parts.append(number_text(to_double(current)))
+        else:
+            parts.append(repr(current))
+    return "".join(parts)
