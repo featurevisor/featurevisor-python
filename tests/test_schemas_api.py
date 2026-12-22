@@ -103,3 +103,148 @@ class UnknownKeysTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def datafile_of(schemas, revision="1"):
+    return {"schemaVersion": "4", "revision": revision, "segments": {}, "features": {}, "variables": {}, "schemas": schemas}
+
+
+def schemas_for(schemas, **options):
+    f = create_featurevisor({"datafile": datafile_of(schemas), "logLevel": "fatal", **options})
+    return f, create_schemas(f)
+
+
+class DeepReviewTests(unittest.TestCase):
+    def test_a_context_that_changes_during_a_read_is_not_kept_as_newer(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"city": {"type": "string", "enum": ["a", "b"]}},
+                         "mutations": [{"key": "nl", "conditions": [{"attribute": "country", "operator": "equals", "value": "nl"}],
+                                        "operations": [{"op": "set", "path": ["properties", "city", "enum"],
+                                                        "value": ["x", "y"]}]}]}}
+        f, s = schemas_for(schemas, context={"country": "de"})
+        handle = s.get("s")
+        view = handle.with_input({})
+        store = s._store
+        original = type(store).read
+        fired = []
+
+        def read(self, schema, context, callback):
+            def late(scope):
+                # Another thread sets the context after the read took its own and before the answer is kept.
+                if not fired:
+                    fired.append(1)
+                    f.set_context({"country": "nl"})
+                return callback(scope)
+            return original(self, schema, context, late)
+
+        type(store).read = read  # type: ignore[method-assign]
+        try:
+            first = [option.value for option in view.field("city").options]
+        finally:
+            type(store).read = original  # type: ignore[method-assign]
+        self.assertEqual(first, ["a", "b"])
+        self.assertEqual([option.value for option in view.field("city").options], ["x", "y"])
+        self.assertEqual([option.value for option in handle.with_input({}).field("city").options], ["x", "y"])
+
+    def test_issue_params_share_nothing_with_the_datafile(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {
+            "pick": {"enum": [{"a": [1]}, "z"]}, "fixed": {"const": {"k": [1]}}}}}
+        _f, s = schemas_for(schemas)
+        handle = s.get("s")
+        issues = handle.validate({"pick": "q", "fixed": 1}).issues
+        by_code = {issue.code: issue for issue in issues}
+        by_code["enum"].params["options"][0]["a"].append(99)
+        by_code["enum"].params["options"].append("hack")
+        by_code["const"].params["const"]["k"].append(99)
+        self.assertTrue(handle.validate({"pick": {"a": [1]}, "fixed": {"k": [1]}}).valid)
+        self.assertFalse(handle.validate({"pick": "hack"}).valid)
+
+    def test_a_context_that_listens_before_it_is_marked(self) -> None:
+        f, s = schemas_for({"s": {"hash": "h", "type": "object"}})
+        store = s._store
+        first = store.context_version()
+        f.set_context({"a": 1})
+        self.assertGreater(store.context_version(), first)
+
+    def test_a_frame_that_failed_to_enter_is_never_left(self) -> None:
+        from featurevisor import _evaluation_session as sessions
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"a": {"type": "string"}},
+                         "mutations": [{"key": "m", "conditions": [{"input": "a", "operator": "equals", "value": "x"}],
+                                        "operations": [{"op": "set", "path": ["properties", "a", "minLength"], "value": 2}]}]}}
+        _f, s = schemas_for(schemas)
+        left = []
+        enter, leave = sessions._Frame.__enter__, sessions._Frame.__exit__
+
+        def broken(self):
+            raise sessions.RequirementInputError("Circular evaluation requirement")
+
+        def recorded(self, *exc):
+            left.append(1)
+            return leave(self, *exc)
+
+        sessions._Frame.__enter__ = broken  # type: ignore[method-assign]
+        sessions._Frame.__exit__ = recorded  # type: ignore[method-assign]
+        try:
+            result = s.get("s").validate({"a": "x"})
+        finally:
+            sessions._Frame.__enter__ = enter  # type: ignore[method-assign]
+            sessions._Frame.__exit__ = leave  # type: ignore[method-assign]
+        self.assertEqual(left, [])
+        self.assertEqual([issue.code for issue in result.issues], ["refineError"])
+
+    def test_the_context_is_merged_once_per_evaluation(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"a": {"type": "string"}},
+                         "mutations": [{"key": "m", "conditions": [{"input": "a", "operator": "equals", "value": "x"}],
+                                        "operations": [{"op": "set", "path": ["properties", "a", "minLength"], "value": 2}]}]}}
+        f, s = schemas_for(schemas)
+        handle = s.get("s")
+        handle.validate({"a": "x"}, {"b": 1})
+        calls = []
+        original = f.get_context
+        f.get_context = lambda context=None: (calls.append(1), original(context))[1]  # type: ignore[method-assign]
+        try:
+            handle.validate({"a": "x"}, {"b": 1})
+        finally:
+            f.get_context = original  # type: ignore[method-assign]
+        self.assertEqual(len(calls), 1)
+
+
+class SameRevisionTests(unittest.TestCase):
+    def test_a_datafile_with_the_same_revision_reaches_every_cache(self) -> None:
+        shared = {"hash": "a", "type": "object", "properties": {"x": {"schema": "b"}}}
+        f, s = schemas_for({"a": shared, "b": {"hash": "b1", "type": "string", "enum": ["p", "q"]}})
+        field = s.get("a").field("x")
+        self.assertEqual([option.value for option in field.options], ["p", "q"])
+        f.set_datafile(datafile_of({"a": shared, "b": {"hash": "b2", "type": "string", "enum": ["r"]}}))
+        self.assertEqual([option.value for option in field.options], ["r"])
+        self.assertTrue(s.get("a").validate({"x": "r"}).valid)
+
+    def test_a_diagnostic_is_told_again_for_each_datafile(self) -> None:
+        f, s = schemas_for({"s": {"hash": "h", "type": "object"}})
+        store = s._store
+        self.assertTrue(store._once("k"))
+        self.assertFalse(store._once("k"))
+        f.set_datafile(datafile_of({"s": {"hash": "h", "type": "object"}}))
+        self.assertTrue(store._once("k"))
+
+    def test_a_list_of_constants_is_decided_for_the_schemas_it_leads_to(self) -> None:
+        one_of = {"hash": "t", "oneOf": [{"schema": "c1"}, {"schema": "c2"}]}
+        f, s = schemas_for({"t": one_of, "c1": {"hash": "1", "const": "a"}, "c2": {"hash": "2", "const": "b"}})
+        self.assertFalse(s.get("t").validate("zzz").valid)
+        self.assertTrue(s.get("t").validate("a").valid)
+        f.set_datafile(datafile_of({"t": one_of, "c1": {"hash": "3", "type": "string"}, "c2": {"hash": "2", "const": "b"}}))
+        self.assertTrue(s.get("t").validate("zzz").valid)
+
+
+class FarIndexTests(unittest.TestCase):
+    def test_an_index_far_past_the_list_grows_nothing(self) -> None:
+        import time
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"items": {"type": "array", "items": {
+            "type": "object", "properties": {"name": {"type": "string", "minLength": 2}}}}}}}
+        _f, s = schemas_for(schemas)
+        view = s.get("s").with_input({"items": [{"name": "ab"}]})
+        started = time.perf_counter()
+        far = view.field("items.900000000.name")
+        self.assertEqual([issue.code for issue in far.validate("x").issues], ["minLength"])
+        self.assertTrue(far.validate("xy").valid)
+        self.assertLess(time.perf_counter() - started, 1.0)
+        self.assertTrue(view.field("items.0.name").validate("ab").valid)

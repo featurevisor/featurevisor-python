@@ -163,7 +163,7 @@ class ReleaseReviewTests(unittest.TestCase):
         asyncio.run(run())
         self.assertEqual([d for d in diagnostics if d["code"] == "schema_check_error"], [])
 
-    def test_dedupe_sets_reset_when_the_revision_changes(self) -> None:
+    def test_dedupe_sets_reset_on_every_datafile_set(self) -> None:
         schemas = {"p": {"type": "string", "pattern": "(?<x>a)"}}
         f, diagnostics = make(schemas)
         s = create_schemas(f)
@@ -172,13 +172,14 @@ class ReleaseReviewTests(unittest.TestCase):
         s.validate("gone", 1)
         s.validate("gone", 1)
         self.assertEqual(sorted(d["code"] for d in diagnostics), ["schema_not_found", "schema_pattern_unsupported"])
+        # A datafile set again with the same revision is a new datafile, as fixtures often keep one revision.
         f.set_datafile(datafile("1", schemas), True)
         s.validate("p", "a")
-        self.assertEqual(len(diagnostics), 2)
+        self.assertEqual(len(diagnostics), 3)
         f.set_datafile(datafile("2", schemas), True)
         s.validate("p", "a")
         s.validate("gone", 1)
-        self.assertEqual(len(diagnostics), 4)
+        self.assertEqual(len(diagnostics), 5)
 
     def test_a_view_follows_context_and_sticky_values(self) -> None:
         schema = {"type": "object", "properties": {"tax": {"type": "string", "minLength": 1}},

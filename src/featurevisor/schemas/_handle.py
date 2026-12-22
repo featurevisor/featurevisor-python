@@ -20,7 +20,7 @@ from ._reading import reading_of
 from ._store import Scope, Walk, locate
 from ._types import (CheckInfo, Constraints, MessageInfo, OptionSource, Progress, SchemaIssue, SchemaOption,
                      SchemaValidationError, ValidationResult, make_option)
-from ._views import (Adjust, Adjusted, adjust_once, adjuster, canonical_read, dependents_of, place, place_indexes,
+from ._views import (Adjust, Adjusted, adjust_once, adjuster, canonical_read, dependents_of, place, place_indexes, places,
                      progress_of, reads_of, references_of, resolve_tree)
 
 if TYPE_CHECKING:
@@ -395,7 +395,7 @@ class SchemaHandle:
         """What a view's handles share, made again once the datafile or the context has changed."""
         store = self._store
         entry = store.entry(self.key)
-        version = (store.context_version(), store.api["get_revision"]())
+        version = (store.context_version(), store.generation)
         shared = view.shared
         if shared is None or shared.entry is not entry or shared.version != version:
             shared = view.shared = _ViewShared(entry, version)
@@ -414,12 +414,13 @@ class SchemaHandle:
             node = found.node
         return reading.read(node, values)
 
-    def _values_of(self, view: _View, root: Any, adjust: Adjust) -> Any:
-        """A view's values as its rules read them, read once for all its handles."""
+    def _values_of(self, view: _View, root: Any, adjust: Adjust, shared: _ViewShared | None = None) -> Any:
+        """A view's values as its rules read them, read once for all its handles. Give the shared state asked
+        for before the read began, so what a read keeps is never labelled newer than the context it read."""
         store = self._store
         if not store.reads_input(self.key):
             return view.values
-        shared = self._shared_of(view)
+        shared = shared if shared is not None else self._shared_of(view)
         if shared.read is None:
             shared.read = (self._read_view(root, view.values, reading_of(adjust, store)),)
         return shared.read[0]
@@ -446,7 +447,7 @@ class SchemaHandle:
             return None
         node = found.node
         # A path that names one place in a view has been read there. Any other is read alone.
-        placed = view is not None and all(step.kind in ("key", "index") for step in inside)
+        placed = view is not None and all(step.kind in ("key", "index") for step in inside) and places(view.values, inside)
         read = value if reading is None else (found.value if placed else _read_alone(node, value, steps, reading))
         return _Located(store.compile(node), node, Lookup(found.mpath, found.scopes), found.required,
                         found.dependent_on, found.around, found.excluded, read,
@@ -614,11 +615,15 @@ class SchemaHandle:
             # What its keywords read follows the context around it, with no condition matched.
             return store.read(self.key, None, lambda scope: described(scope.read)) if reads else described(None)
 
+        # The version is read before the read starts, so a context that changes during it leaves what the read
+        # keeps labelled with the older one, and the next read makes it again.
+        shared = self._shared_of(view)
+
         # A view's mutations match in the schema's evaluation, with the view's context.
         def inside(scope: Scope) -> _Described | None:
-            adjust = adjust_once(adjuster(scope.match, store.mutated_rules), self._shared_of(view).adjusted)
+            adjust = adjust_once(adjuster(scope.match, store.mutated_rules), shared.adjusted)
             walked = locate(store, root[0], self._steps,
-                            walk=Walk(self._values_of(view, root[0], adjust), view.start, adjust))
+                            walk=Walk(self._values_of(view, root[0], adjust, shared), view.start, adjust))
             if walked is None:
                 return None
             return _Described(resolve_tree(walked.node, walked.value, adjust, store, scope.read if reads else None,
@@ -636,7 +641,7 @@ class SchemaHandle:
         entry = store.entry(self.key)
         if entry is None:
             return otherwise
-        revision = store.api["get_revision"]()
+        revision = store.generation
         reads = store.reads_values(self.key)
         # A view's is kept until the context or sticky values change too, since its mutations' conditions read
         # them, and so is that of a schema whose keywords do.
@@ -709,11 +714,13 @@ class SchemaHandle:
         if root is None:
             return _NO_PROGRESS
         view = self._view
+        shared = self._shared_of(view) if view is not None else None
 
         def inside(scope: Scope) -> Progress:
             matching = adjuster(scope.match, store.mutated_rules)
-            adjust = adjust_once(matching, self._shared_of(view).adjusted) if view is not None else matching
-            walk = (Walk(self._values_of(view, root[0], adjust), view.start, adjust) if view is not None else None)
+            adjust = adjust_once(matching, shared.adjusted) if shared is not None else matching
+            walk = (Walk(self._values_of(view, root[0], adjust, shared), view.start, adjust)
+                    if view is not None else None)
             found = locate(store, root[0], self._steps, walk=walk)
             if found is None:
                 return _NO_PROGRESS
@@ -933,13 +940,15 @@ class SchemaHandle:
         view = self._view
         root = store.resolve(self.key)
 
+        # A context of this call's own reads the input for this call alone.
+        alone = (_View(view.values, view.context, view.start) if given else view) if view is not None else None
+        shared = self._shared_of(alone) if alone is not None and root is not None else None
+
         def info(scope: Scope) -> CheckInfo:
-            if view is None or root is None:
+            if view is None or root is None or alone is None:
                 return CheckInfo(None, scope.context)
             adjust = adjuster(scope.match, store.mutated_rules)
-            # A context of this call's own reads the input for this call alone.
-            alone = _View(view.values, view.context, view.start) if given else view
-            return CheckInfo(self._values_of(alone, root[0], adjust), scope.context)
+            return CheckInfo(self._values_of(alone, root[0], adjust, shared), scope.context)
 
         return store.read(self.key, self._context_for(given), info)
 

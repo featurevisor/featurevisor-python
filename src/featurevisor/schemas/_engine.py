@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from functools import partial
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -291,7 +292,7 @@ def _compile_const_list(node: dict[str, Any], resolve: Resolver) -> Validator:
     def validate(value: Any, run: Run, at: Position) -> None:
         options = [(resolve_node(branch, resolve) or {}).get("const") for branch in branches]
         if not any(same(value, option) for option in options):
-            params: dict[str, Any] = {"options": options}
+            params: dict[str, Any] = {"options": deepcopy(options)}
             _put_titles(params, [annotations_of(branch, resolve) for branch in branches])
             report(run, at, "enum", params)
 
@@ -304,14 +305,17 @@ def _too_deep(run: Run, at: Position, resolve: Resolver) -> None:
 
 
 def _compile_one_of(node: dict[str, Any], resolve: Resolver) -> Validator:
-    if is_const_list(node, resolve):
-        return _compile_const_list(node, resolve)
     branch_nodes = node["oneOf"]
+    fixed = all(not (isinstance(branch, dict) and "schema" in branch) for branch in branch_nodes)
+    # What a referenced schema says can change under a node that stays, so a list of constants is decided when
+    # compiling only for branches written in place, and for the others at each call.
+    if fixed and is_const_list(node, resolve):
+        return _compile_const_list(node, resolve)
+    listed_consts = None if fixed else _compile_const_list(node, resolve)
     branches = [compile_node(branch, resolve) for branch in branch_nodes]
     # The nodes the branches resolved to when the kinds were last worked out, and the branch that takes each kind
     # of value when no two branches take the same kind, otherwise None.
     cached: tuple[list[dict[str, Any] | None], dict[str, int] | None] | None = None
-    fixed = all(not (isinstance(branch, dict) and "schema" in branch) for branch in branch_nodes)
 
     def kinds_now() -> dict[str, int] | None:
         """Read each time, since a branch's reference can resolve to another schema, and kept until it does."""
@@ -336,6 +340,9 @@ def _compile_one_of(node: dict[str, Any], resolve: Resolver) -> Validator:
         return cached[1]
 
     def validate(value: Any, run: Run, at: Position) -> None:
+        if listed_consts is not None and is_const_list(node, resolve):
+            listed_consts(value, run, at)
+            return
         # Objects told apart by a field: the one the value names judges it, with the shared fields.
         variant = variant_for(node, value, resolve)
         if variant is not None:
@@ -761,7 +768,7 @@ def _compile_rules(node: dict[str, Any], resolve: Resolver) -> Validator:
 
         def validate_const(value: Any, run: Run, at: Position) -> None:
             if not same(value, constant):
-                report(run, at, "const", {"const": constant})
+                report(run, at, "const", {"const": deepcopy(constant)})
             elif typed is not None:
                 typed(value, run, at)
         return validate_const
@@ -771,7 +778,7 @@ def _compile_rules(node: dict[str, Any], resolve: Resolver) -> Validator:
             if typed is not None:
                 typed(value, run, at)
             return
-        params: dict[str, Any] = {"options": list(options)}
+        params: dict[str, Any] = {"options": deepcopy(options)}
         _put_titles(params, [option_entry(node, option) for option in options])
         report(run, at, "enum", params)
 
@@ -1189,7 +1196,7 @@ def _entry_params(params: dict[str, Any], value: Any, read: Reader | None) -> di
     for name, param in params.items():
         if name in ("refine", "title"):
             continue
-        found = read_source(param, read or _no_read, value) if isinstance(param, dict) else param
+        found = read_source(param, read or _no_read, value) if isinstance(param, dict) else deepcopy(param)
         if found is not ABSENT:
             resolved[name] = found
     return resolved

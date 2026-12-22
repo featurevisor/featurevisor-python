@@ -60,7 +60,8 @@ class Store:
         # Asked on every validation, so it makes no text to look one up.
         self._facts: dict[str, dict[str, bool]] = {}
         # What was reported for the datafile of this revision, dropped for a new one.
-        self._revision: Any = None
+        # Moves on every datafile set, whatever its revision says, which fixtures often keep the same.
+        self.generation = 0
         self._reported: set[str] = set()
         self._context_changes = 0
         self._watching = False
@@ -148,6 +149,8 @@ class Store:
             cache.rotate()
         with self._lock:
             self._facts = {}
+            self.generation += 1
+            self._reported.clear()
 
     def _fact(self, name: str, key: str, work: Callable[[Any, Resolver], bool]) -> bool:
         facts = self._facts
@@ -188,12 +191,13 @@ class Store:
     def context_version(self) -> int:
         """A number that changes when the instance's context or sticky values do, which a view's conditions
         read. It listens from the first call on, so an instance without a view is never watched."""
+        # Listening first and marking after, under the lock, so a caller that finds it marked finds it listening.
         with self._lock:
-            watching, self._watching = self._watching, True
-        if not watching:
-            for event in CONTEXT_EVENTS:
-                self._stops.append(self.f.on(event, lambda _details: self._context_changed()))
-        return self._context_changes
+            if not self._watching:
+                for event in CONTEXT_EVENTS:
+                    self._stops.append(self.f.on(event, lambda _details: self._context_changed()))
+                self._watching = True
+            return self._context_changes
 
     def _context_changed(self) -> None:
         with self._lock:
@@ -277,12 +281,8 @@ class Store:
         return evaluation
 
     def _once(self, key: str) -> bool:
-        """Whether a diagnostic is new for the datafile of this revision, which forgets the earlier ones."""
-        revision = self.api["get_revision"]()
+        """Whether a diagnostic is new since the last datafile was set, which forgets the earlier ones."""
         with self._lock:
-            if revision != self._revision:
-                self._revision = revision
-                self._reported.clear()
             if key in self._reported:
                 return False
             # Keys a request names can be anything, so what is remembered is bounded, and told again past it.

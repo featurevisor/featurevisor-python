@@ -990,11 +990,14 @@ class Featurevisor:
             nonlocal evaluated, frame, dependencies
             if evaluated is None:
                 if dependencies is None:
-                    dependencies = self._get_evaluation_dependencies(given)
-                    dependencies["context"] = context
+                    # The context is the one the callback has, so it is not merged again.
+                    dependencies = self._get_evaluation_dependencies(
+                        context, {"__featurevisor_context_is_effective": True})
                 session = dependencies["_evaluationSession"]
-                frame = session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity)
-                frame.__enter__()
+                entering = session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity)
+                entering.__enter__()
+                # Only a frame that was entered is left.
+                frame = entering
                 session.retain(dependencies)
                 evaluated = {**dependencies, "type": type_, "key": key}
             return evaluated

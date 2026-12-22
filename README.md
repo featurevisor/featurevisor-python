@@ -54,6 +54,7 @@ The Featurevisor Python SDK evaluates flags, variations and variables in Python 
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
   - [Patterns](#patterns)
+  - [Failing closed](#failing-closed)
 - [Close](#close)
 - [OpenFeature](#openfeature)
   - [Installation](#installation)
@@ -68,6 +69,7 @@ The Featurevisor Python SDK evaluates flags, variations and variables in Python 
   - [Messages](#messages)
   - [Checks in code](#checks-in-code)
   - [Patterns](#patterns)
+  - [Failing closed](#failing-closed)
 - [CLI usage](#cli-usage)
   - [Test](#test)
   - [Benchmark](#benchmark)
@@ -795,6 +797,50 @@ A handle is one schema as an object your code holds: it validates, and describes
 sign_up = s.get("signUp")
 ```
 
+The examples from here on use one schema, `signUp`, a sign up form where a business account also gives a VAT number:
+
+```yml {% path="schemas/signUp.yml" %}
+type: object
+
+required:
+  - accountType
+  - displayName
+
+properties:
+  accountType:
+    type: string
+    enum: [personal, business]
+    annotations:
+      title: Account type
+      default: personal
+  displayName:
+    type: string
+    minLength: 2
+    maxLength: 40
+    annotations:
+      title: Display name
+  taxId:
+    type: string
+    annotations:
+      title: VAT number
+  newsletter:
+    type: boolean
+    annotations:
+      title: Send me product news
+      default: true
+
+mutations:
+  - key: business
+    conditions:
+      - input: accountType
+        operator: equals
+        value: business
+    mutate:
+      required:appendUnique: taxId
+```
+
+Where an example names `country`, `invites` or `email` as well, they are fields of the same form in the same way.
+
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
 
 | Member                                      | What it is                                                                                                                 |
@@ -827,7 +873,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 
 ```python
 sign_up.field("displayName").constraints
-# Constraints(required=True, min_length=2, max_length=40)
+# Constraints(required=True, min_length=2, max_length=40, min=None, max=None, step=None, multiple=False)
 
 sign_up.field("displayName").constraints.attributes()
 # {"required": True, "minlength": 2, "maxlength": 40}, for a template
@@ -1038,7 +1084,7 @@ sign_up = s.get("signUp", option_sources=[cities])
 city = sign_up.with_input({"country": "nl"}).field("city")
 
 await city.search("am")
-# [SchemaOption(value="Amsterdam"), SchemaOption(value="Amersfoort")]
+# [SchemaOption(value='Amsterdam', fields={'value': 'Amsterdam'}), SchemaOption(value='Amersfoort', fields={'value': 'Amersfoort'})]
 ```
 
 - `search` returns choices shaped like `options`, or values alone, now or as a coroutine. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `can_search` says whether a field has one.
@@ -1119,7 +1165,25 @@ A datafile whose schema is unchanged calls nothing. `s.close()`, or leaving a `w
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A key or a `format` this release does not read, written for a newer one, fails every value the node applies to with `refineError` and one `schema_keyword_unsupported` diagnostic, and a limit that reads a value nobody has, or one it cannot use, with `schema_read_missing` or `schema_read_invalid`. `format` reads `date`, `date-time` and `semver`, and any other shape of text, such as an email address, is a project's own `pattern`. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and a check or lookup that raises fails it with `refineError` and one `schema_check_error` diagnostic. Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed with `refineError` and a `schema_reference_depth` diagnostic. A loop of references at one value reaches the limit too. Each of these diagnostics is reported once per datafile revision, and again for a new one. The translator `translate` runs last, once mutations have named their issues, so it sees `issue.mutation`. A `with_input` view recomputes its members when the instance's context or sticky values change.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic.
+
+`format` reads `date`, `date-time` and `semver`, and any other shape of text, such as an email address, is a project's own `pattern`.
+
+### Failing closed
+
+A rule that cannot be applied fails the values it applies to with a `refineError` issue, and says why once in a diagnostic, so nothing passes that was never checked:
+
+| What cannot be applied                                              | Diagnostic                                          |
+| ------------------------------------------------------------------- | --------------------------------------------------- |
+| A key or a `format` written for a newer release                     | `schema_keyword_unsupported`                        |
+| A limit that reads a value nobody has, or one it cannot use         | `schema_read_missing` or `schema_read_invalid`      |
+| A mutation whose operations cannot be applied                       | `schema_mutation_error`                             |
+| A check or a lookup that raises                                     | `schema_check_error`                                |
+| References nested more than 128 deep, or a loop at one value        | `schema_reference_depth`                            |
+
+Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. Each diagnostic is reported once for each datafile set, and again for the next one.
+
+The translator `translate` runs last, once mutations have named their issues, so it sees `issue.mutation`. A `with_input` view recomputes its members when the instance's context or sticky values change.
 
 ## Close
 

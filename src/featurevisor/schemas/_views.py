@@ -256,6 +256,23 @@ def follows_context(node: Any, resolve: Resolver) -> bool:
         for listed in (each.get("mutations"), each.get("issues"))))
 
 
+# How far past a list's end a path may place a value.
+PLACE_PAD = 1024
+
+
+def places(values: Any, steps: Sequence[Step]) -> bool:
+    """Whether place puts a value at every step of a path, none being an index too far past its list."""
+    for step in steps:
+        if step.kind == "index":
+            length = len(values) if isinstance(values, list) else 0
+            if step.index >= length + PLACE_PAD:
+                return False
+            values = values[step.index] if isinstance(values, list) and step.index < length else None
+        elif step.kind == "key":
+            values = values.get(step.key) if isinstance(values, dict) else None
+    return True
+
+
 def place(values: Any, steps: Sequence[Step], value: Any) -> Any:
     """A copy of values with a value at a path, so the fields around it read as they will. [] and * name no one place."""
     if not steps:
@@ -267,6 +284,9 @@ def place(values: Any, steps: Sequence[Step], value: Any) -> Any:
         return copy
     if step.kind == "index":
         items = list(values) if isinstance(values, list) else []
+        # An index far past the list, which a request can name, places nothing: no list grows to meet it.
+        if step.index >= len(items) + PLACE_PAD:
+            return values
         while len(items) <= step.index:
             items.append(None)
         items[step.index] = place(items[step.index], rest, value)
