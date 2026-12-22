@@ -274,6 +274,9 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
 
     environment, target = assertion.get("environment"), assertion.get("target")
     expected_constraints = assertion.get("expectedConstraints")
+    expected_excluded = assertion.get("expectedExcluded")
+    # The fields the view of the value leaves out, compared once the value is validated.
+    found_excluded: list[list[Any]] = []
     # What a form reads at each expected field, through with_input, compared once the value is validated.
     found_constraints: list[dict[str, Any]] = []
     if datafile is None:
@@ -292,10 +295,13 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
         schemas = create_schemas(sdk)
         try:
             issues = [_describe_issue(issue) for issue in schemas.validate(schema, assertion.get("value")).issues]
-            if isinstance(expected_constraints, list):
+            if isinstance(expected_constraints, list) or expected_excluded is not None:
                 view = schemas.get(schema).with_input(assertion.get("value"))
-                found_constraints = [_constraints_at(view, expected.get("path") if isinstance(expected, dict) else None)
-                                     for expected in expected_constraints]
+                if isinstance(expected_constraints, list):
+                    found_constraints = [_constraints_at(view, expected.get("path") if isinstance(expected, dict) else None)
+                                         for expected in expected_constraints]
+                if expected_excluded is not None:
+                    found_excluded = _excluded_in(view, assertion.get("value"), [], [])
         finally:
             schemas.close()
             sdk.close()
@@ -328,6 +334,15 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
         if differing:
             fail("The constraints differ from expectedConstraints:\n" + "\n".join(differing), expected_constraints,
                  found_constraints)
+    if datafile is not None and expected_excluded is not None:
+        # Every field listed, and no other, in any order.
+        found_text = [_compact_json(path) for path in found_excluded]
+        expected_text = [_compact_json(path) for path in (expected_excluded if isinstance(expected_excluded, list) else [])]
+        differences = [f"       missing: {path}" for path in expected_text if path not in found_text]
+        differences += [f"       unexpected: {path}" for path in found_text if path not in expected_text]
+        if differences:
+            fail("The excluded fields differ from expectedExcluded:\n" + "\n".join(differences), expected_excluded,
+                 found_excluded)
     return {
         "description": assertion.get("description", ""),
         "duration": int((time.perf_counter() - started) * 1000),
@@ -364,6 +379,29 @@ def _constraints_at(view: Any, path: Any) -> dict[str, Any]:
     return _constraints_named(found) if found is not None else {}
 
 
+def _excluded_in(handle: Any, value: Any, path: list[Any], found: list[list[Any]]) -> list[list[Any]]:
+    """The fields a view leaves out, as expectedExcluded lists them: every field of each object the value holds,
+    the root included, and each key it holds besides, such as one of another variant, and each row of each list
+    it holds. An excluded field is listed, and nothing inside it."""
+    is_object = isinstance(value, dict)
+    if is_object or not path:
+        keys = list(handle._field_keys)
+        if is_object:
+            keys += [key for key in value if key not in keys]
+        for key in keys:
+            child = handle._child(key)
+            own = value.get(key) if is_object else None
+            if child.excluded:
+                found.append([*path, key])
+            elif isinstance(own, (dict, list)):
+                _excluded_in(child, own, [*path, key], found)
+    elif isinstance(value, list) and handle.render_as == "list":
+        for index, row in enumerate(value):
+            if isinstance(row, (dict, list)):
+                _excluded_in(handle.field(str(index)), row, [*path, index], found)
+    return found
+
+
 def _constraints_named(constraints: Any) -> dict[str, Any]:
     named: dict[str, Any] = {}
     if constraints.required:
@@ -374,6 +412,10 @@ def _constraints_named(constraints: Any) -> dict[str, Any]:
             named[name] = value
     if constraints.multiple:
         named["multiple"] = True
+    if constraints.min_items is not None:
+        named["minItems"] = constraints.min_items
+    if constraints.max_items is not None:
+        named["maxItems"] = constraints.max_items
     return named
 
 
@@ -400,7 +442,7 @@ def _constraint_differences(expected: list[Any], found: list[dict[str, Any]]) ->
 
 _UNDEFINED = object()
 # The constraints a spec can expect, in the order a failure lists them.
-_CONSTRAINT_ORDER = ("required", "minLength", "maxLength", "min", "max", "step", "multiple")
+_CONSTRAINT_ORDER = ("required", "minLength", "maxLength", "min", "max", "step", "multiple", "minItems", "maxItems")
 
 
 def _describe_issue(issue: Any) -> dict[str, Any]:

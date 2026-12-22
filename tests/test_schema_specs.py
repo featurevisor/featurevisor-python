@@ -6,7 +6,8 @@ SCHEMAS = {
     "account": {"hash": "a1", "type": "object", "required": ["name"], "properties": {
         "name": {"type": "string", "maxLength": 5, "minLength": {"variable": "shortest", "ifMissing": {"value": 1}}},
         "age": {"type": "integer", "exclusiveMinimum": 17},
-        "tags": {"type": "array", "items": {"type": "string"}},
+        "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3},
+        "passport": {"type": "string", "excluded": True},
         "guests": {"type": "array", "items": {"type": "object", "required": ["email"],
                                               "properties": {"email": {"type": "string"}}}},
     }},
@@ -23,6 +24,23 @@ def run(assertion, file=None):
 
 
 class SchemaSpecTests(unittest.TestCase):
+    def test_a_lists_limits_are_compared(self) -> None:
+        passing = run({"value": {"name": "Ada"}, "expectedConstraints": [{"path": ["tags"], "minItems": 1, "maxItems": 3}]})
+        self.assertTrue(passing["passed"], passing["errors"])
+        failing = run({"value": {"name": "Ada"}, "expectedConstraints": [{"path": ["tags"], "minItems": 2}]})
+        self.assertIn('["tags"] minItems: expected 2, found 1', failing["errors"][0]["message"])
+
+    def test_excluded_fields_are_compared_as_sets_of_paths(self) -> None:
+        passing = run({"value": {"name": "Ada"}, "expectedExcluded": [["passport"]]})
+        self.assertTrue(passing["passed"], passing["errors"])
+        self.assertTrue(run({"value": {}, "expectedExcluded": [["passport"]]})["passed"])
+        failing = run({"value": {"name": "Ada"}, "expectedExcluded": [["guests", 0, "email"]]})
+        self.assertEqual(failing["errors"][0]["message"], "\n".join([
+            "The excluded fields differ from expectedExcluded:",
+            '       missing: ["guests",0,"email"]',
+            '       unexpected: ["passport"]']))
+        self.assertTrue(run({"value": {"name": "Ada"}, "expectedExcluded": [["passport"]]})["passed"])
+
     def test_constraints_are_compared_as_a_form_reads_them(self) -> None:
         result = run({"value": {"name": "Ada"}, "expectedConstraints": [
             {"path": ["name"], "required": True, "maxLength": 5, "minLength": 2},
