@@ -1189,7 +1189,7 @@ A mapping of names to lists, which `urllib.parse.parse_qs` gives, goes in too. A
 | ------------------------------------------------------------ | ---------------------------------------------------------------------- |
 | Names such as `address.city` or `items.0.name`               | Nested dictionaries and lists                                          |
 | A name given several times, or `tags[]`                      | A list, for a list field                                               |
-| An empty string                                              | Missing, or `None` for a nullable field                                |
+| An empty string                                              | Missing, or `None` for a nullable field that is no list                |
 | An `integer` field                                           | The number its text spells with a sign and digits, or the text         |
 | A `number` field                                             | The decimal its text spells, with a point and an exponent, or the text |
 | `55.000` or `1e3` in an `integer` field                      | The text, which the field's type refuses                               |
