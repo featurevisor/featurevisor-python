@@ -1,5 +1,34 @@
 # Release notes
 
+## 4.4.0
+
+Changes for anyone upgrading, in the SDK and in the schemas subpackage.
+
+- A validation's `value`, and what `parse` returns, is now the value as the rules read it, where it was always the value you gave. A value they read as it is comes back as it was given, a dataclass or a pydantic model included. One they change, by leaving out an excluded or blank field, trimming text or dropping the fields of a variant that was not chosen, comes back as the dictionaries and lists the package works with. A value you gave never changes. A result that failed still holds the value you gave.
+- A value is read once before any rule sees it, so a field that is `excluded` is not there and never required, a field that says `blank: absent` is not there when it is `None`, `NaN`, empty or all white space, and text that says `trim: true` has none around it. White space is the set JavaScript trims, which differs from Python's at U+0085 and U+FEFF. Rules, conditions, lookups, checks in code and option sources all see what was read, and a check's `info.input` is read the same way.
+- A schema node with a keyword or a `format` this release does not read now fails every value closed with a `refineError` issue and one `schema_keyword_unsupported` diagnostic, where it was ignored before. `format` reads `date`, `date-time` and `semver`, and any other name, such as `email`, is a project's own `pattern`.
+- A `title` that is empty or all white space is no title. An issue about a field with a real `title` is worded in the form's words, such as `Display name must be at least 2 characters long.`, where it named the path and what it found. An untitled field keeps its message. A message function that answers no text passes to the next message.
+- A `Constraints` of an `integer` has `step` of its `multipleOf`, or 1, and `min` and `max` follow exclusive limits and the multiple, where `step` was always 1. A `number` has no `step`.
+- `before` and `after` read a date alone, such as `2026-12-24`, on either side, as midnight UTC. A date alone did not match before, so a condition that relied on that now matches.
+- Text is conditions when it starts with an object, a list or a string after JavaScript's white space, in a package's conditions, a feature, a segment and a segment test. Text that starts with U+0085 is a segment key now, and text that starts with U+FEFF or a no break space is conditions that fail to parse, where Python's own idea of white space decided it.
+- `render_as` of a string with `format: date` is `"date"`.
+- A package's evaluation details list an issue of an `issues` entry with the entry's key as `refine`, so two entries at one path are told apart.
+- `PackageEvaluationScope` is built with a `read` as well as a `match`, so only code that builds one itself notices.
+- Schema specs name why a datafile lacks the schema in three ways, as the JavaScript runner does: a target that builds schema 2 datafiles, a target that does not deliver the schema, and a datafile without a target whose file could not be read.
+
+New:
+
+- A package's evaluation reads values with `scope.read(source)`, the attribute, global variable or feature's variable a condition's `valueFrom` reads, in the same session and with the entry as what asked. It answers `featurevisor.conditions.MISSING` for a source with no value, and a read that fails fails the whole of `evaluate` and only itself in `read`.
+- Schemas judge `oneOf` variants, objects told apart by one field, as one object for a value. The field is required, an unknown choice is an `enum` issue, and the fields of other variants are left out.
+- A mutation's path can go on past a `schema` reference and changes that use of the schema alone.
+- Limits, lengths, counts and an `enum` can be read from an attribute, a variable or a table, with `ifMissing` saying what to do without a value, and so can a field's `default` and an issues entry's `params`.
+- New rules `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` and `dependentRequired`, with issue codes of the same names, and the format `date`.
+- An issue names the mutation that asked for its rule, and a mutation that adds one key to `required` is never named for the others.
+- A handle has `excluded`, `payload`, `progress`, `dependents`, `version`, `hash`, `starting_values` and `from_form_data`, to render a form, show what is left, validate again at the right time, start a form from a saved record and read what a browser posts, as pairs from `parse_qsl` or a mapping from `parse_qs`. `order_issues` puts issues in the order of the form.
+- Schema specs take `stickyFeatures`, `stickyVariables` and `expectedConstraints`.
+- `progress` lists an object's fields in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold by name, and a `required` issue brought by several keys names the first by name, in order of code points, as in every SDK.
+- No schema or value runs Python out of stack: walks that take steps without going into the value are counted, a list is checked for repeats in one pass, and two values nested more than 1,024 levels deep are the same.
+
 ## 4.3.0
 
 - Every evaluation has a `key`, and a package's evaluation has its own `type` and `details`.
