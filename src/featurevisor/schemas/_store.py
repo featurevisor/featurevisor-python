@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+from functools import partial
 import json
 import threading
 import weakref
@@ -19,7 +21,7 @@ from ._patterns import compile_pattern
 from ._paths import Step
 from ._reading import reads_input
 from ._variants import variant_for, variant_with
-from ._views import Adjust, always_changes, follows_context, reads_values, varies
+from ._views import outside_reads_of, context_mutates, holds_entries, Adjust, always_changes, follows_context, holds_mutations, reads_values, varies
 
 SECTION = "schemas"
 NAME = "@featurevisor/schemas"
@@ -62,6 +64,9 @@ class Store:
         # What was reported for the datafile of this revision, dropped for a new one.
         # Moves on every datafile set, whatever its revision says, which fixtures often keep the same.
         self.generation = 0
+        # What each schema reads from outside its value, and the version each last made of it.
+        self._outside: dict[str, tuple[Any, Any]] = {}
+        self._fingerprints: dict[str, tuple[str, Any, str]] = {}
         self._reported: set[str] = set()
         self._context_changes = 0
         self._watching = False
@@ -120,12 +125,44 @@ class Store:
         node = self.entry(key)
         return None if node is None else node.get("hash", node)
 
-    def contextual_version(self, key: str) -> Any:
-        """The same, and with the context for a schema whose rules read it, for what renders with the schema."""
+    def contextual_version(self, key: str, context: dict[str, Any] | None = None) -> Any:
+        """The same, and for a schema whose rules read the context, a digest of what they read answers, in a
+        context merged over the instance's, so a change to an attribute nothing reads changes nothing, and no
+        context is held in clear."""
         version = self.version(key)
         if not isinstance(version, str) or not self.follows_context(key):
             return version
-        return f"{version} {self.context_version()}"
+        # Worked out again only once the context, a sticky value or the datafile has changed.
+        stamp = (self.context_version(), self.generation, json.dumps(context, default=str, sort_keys=True))
+        kept = self._fingerprints.get(key)
+        if kept is not None and kept[0] == version and kept[1] == stamp:
+            return kept[2]
+        node = self.entry(key)
+        fact = self._outside.get(key)
+        if fact is None or fact[0] is not node:
+            fact = self._outside[key] = (node, outside_reads_of(node, self))
+        reads = fact[1]
+
+        def answers(scope: Scope) -> list[Any]:
+            def answer(work: Callable[[], Any]) -> Any:
+                try:
+                    return work()
+                except Exception:  # noqa: BLE001
+                    return "error"
+
+            found: list[Any] = []
+            for conditions in reads.conditions:
+                found.append(answer(partial(scope.match, conditions, lambda _path: ABSENT)))
+            for source in reads.sources:
+                found.append(answer(partial(scope.read, source)))
+            return found
+
+        found = self.read(key, context, answers)
+        made = f"{version} {hashlib.sha256(json.dumps(found, default=str, sort_keys=True).encode()).hexdigest()[:10]}"
+        if len(self._fingerprints) >= _MAX_REPORTED:
+            self._fingerprints.clear()
+        self._fingerprints[key] = (version, stamp, made)
+        return made
 
     def node(self, key: str) -> dict[str, Any] | None:
         """A schema's node, without compiling it, for what reads a node: references, annotations and messages."""
@@ -178,6 +215,18 @@ class Store:
     def always_changes(self, key: str) -> bool:
         """Whether a schema has mutations that always apply, which a handle outside a view describes it with."""
         return self._fact("always", key, always_changes)
+
+    def holds_entries(self, key: str) -> bool:
+        """Whether a schema has issues entries, which a view's field judges on the whole input."""
+        return self._fact("entries", key, holds_entries)
+
+    def context_mutates(self, key: str) -> bool:
+        """Whether a schema has mutations that read the context alone, which a handle outside a view applies."""
+        return self._fact("contextMutates", key, context_mutates)
+
+    def holds_mutations(self, key: str) -> bool:
+        """Whether a schema has mutations anywhere, which a form read from posted text is read again under."""
+        return self._fact("mutations", key, holds_mutations)
 
     def varies(self, key: str) -> bool:
         """Whether what a schema says of a value can differ from one value to the next, such as one row of a list
@@ -293,7 +342,7 @@ class Store:
 
     def fail(self, code: str, schema: str, *, pattern: str | None = None, check: str | None = None,
              path: str | None = None, error: BaseException | None = None, keyword: str | None = None,
-             format: str | None = None, read: str | None = None) -> None:  # noqa: A002
+             format: str | None = None, read: str | None = None, construct: str | None = None) -> None:  # noqa: A002
         """Says why a schema fails values closed, once per datafile revision, as an error. A pattern fails alike
         in every schema, so it is reported once whichever carries it."""
         name = _quote(schema)
@@ -305,7 +354,7 @@ class Store:
                 "details": {"schemaKey": schema, "keyword": keyword, "read": read},
             })
             return
-        if not self._once(json.dumps([code, None if pattern is not None else schema, pattern, check, keyword, format, read])):
+        if not self._once(json.dumps([code, None if pattern is not None else schema, pattern, check, keyword, format, read, construct])):
             return
         if code == "schema_pattern_unsupported":
             message = f"Pattern {json.dumps(pattern)} does not compile in Python, so it fails every value."
@@ -314,7 +363,8 @@ class Store:
         elif code == "schema_check_error":
             message = f"Check {_quote(check or '')} of schema {name} threw or rejected, so the value it checks fails closed."
         elif code == "schema_keyword_unsupported":
-            what = f"format {_quote(format)}" if format is not None else f"keyword {_quote(keyword or '')}"
+            what = (f"format {_quote(format)}" if format is not None
+                    else f"conditions with {construct}" if construct is not None else f"keyword {_quote(keyword or '')}")
             message = (f"Schema {name} uses {what}, which this release of featurevisor.schemas does not read, so the "
                        "values it applies to fail closed. Upgrade the package, or keep the keyword out of what this "
                        "application's target delivers.")
@@ -335,6 +385,8 @@ class Store:
             details = {"schemaKey": schema, "keyword": keyword}
             if format is not None:
                 details["format"] = format
+            if construct is not None:
+                details["construct"] = construct
             if read is not None:
                 details["read"] = read
         else:
@@ -464,7 +516,9 @@ def locate(resolve: Any, root: Any, steps: Sequence[Step], mpath: Sequence[str] 
                 dependent_on = keys.get(step.key)
             if isinstance(properties, dict) and step.key in properties:
                 node = properties[step.key]
-                excluded = excluded or child_of(node, "excluded") is True
+                # A view that starts at a field has no input for what is around it, so only what is inside it
+                # can say the field does not apply, and it is judged rather than let through.
+                excluded = excluded or (child_of(node, "excluded") is True and (walk is None or index >= walk.start))
                 mpath.append(step.key)
             elif isinstance(resolved.get("additionalProperties"), dict):
                 node = resolved["additionalProperties"]

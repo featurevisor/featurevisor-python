@@ -127,7 +127,11 @@ def constraints_of(node: Any, required: bool, resolve: Resolver) -> FieldConstra
     if kind in ("integer", "number"):
         found = _range_of(rules)
         return FieldConstraints(required=is_required, min=found.get("min"), max=found.get("max"), step=found.get("step"))
-    return FieldConstraints(required=is_required, multiple=kind == "array")
+    if kind == "array":
+        return FieldConstraints(required=is_required, multiple=True,
+                                min_items=rules["minItems"] if is_number(rules.get("minItems")) else None,
+                                max_items=rules["maxItems"] if is_number(rules.get("maxItems")) else None)
+    return FieldConstraints(required=is_required)
 
 
 def _by_path(node: Any, resolve: Resolver, read: Callable[[Any, bool], T | None]) -> dict[str, T]:

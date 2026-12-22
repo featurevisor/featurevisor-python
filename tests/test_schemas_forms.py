@@ -185,7 +185,7 @@ class ReadingTests(unittest.TestCase):
 
     def test_a_handle_says_when_to_validate_again(self) -> None:
         f, s = instance(KEYWORDS, {"minimumAge": 18})
-        view = s.get("order").with_input({"age": 17}, {"minimumAge": 18})
+        view = s.get("order").with_input({"age": 17})
         before = view.version
         self.assertEqual(view.hash, "o1")
         self.assertIsNone(s.get("nothing").hash)
@@ -297,12 +297,13 @@ class FormTests(unittest.TestCase):
                   "guests": [{}, {"name": "B"}]}
         handle = s.get("signup")
         # Pairs keep the order a browser posted, and a mapping of names to lists reads the same.
-        self.assertEqual(handle.from_form_data(parse_qsl(query)), wanted)
+        self.assertEqual(handle.from_form_data(parse_qsl(query, keep_blank_values=True)), wanted)
         self.assertEqual(handle.from_form_data(parse_qs(query, keep_blank_values=True)), wanted)
         # An ID too long for a number stays text, which the rules refuse, rather than becoming another number.
         self.assertEqual(handle.from_form_data({"amount": ["12345678901234567890"]})["amount"], "12345678901234567890")
-        # Few names never fill millions of rows.
-        self.assertEqual(handle.from_form_data({"guests.5000000.name": ["x"], "email": ["a"]}).get("guests", []), [])
+        # A far index is one row, since rows are numbered from 0 in index order.
+        self.assertEqual(handle.from_form_data({"guests.5000000.name": ["x"], "email": ["a"]}).get("guests", []),
+                         [{"name": "x"}])
         # A name too long to follow is left out, and one that nothing describes too.
         self.assertEqual(handle.from_form_data([("guests" + ".0.name" * 300, "x")]).get("guests"), None)
 

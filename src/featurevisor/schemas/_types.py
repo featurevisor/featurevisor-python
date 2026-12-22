@@ -257,6 +257,10 @@ class FieldConstraints:
     step: float | None = None
     """1 for an integer."""
     multiple: bool = False
+    min_items: int | None = None
+    """A list's minItems, so a form can count its rows."""
+    max_items: int | None = None
+    """A list's maxItems, so a form can stop adding rows at the limit."""
 
     def attributes(self) -> dict[str, Any]:
         """The constraints as HTML attributes, only those set."""
@@ -283,6 +287,10 @@ class FieldConstraints:
                 made[name] = value
         if self.multiple:
             made["multiple"] = True
+        if self.min_items is not None:
+            made["minItems"] = self.min_items
+        if self.max_items is not None:
+            made["maxItems"] = self.max_items
         return made
 
 

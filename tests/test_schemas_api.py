@@ -252,7 +252,7 @@ class FarIndexTests(unittest.TestCase):
 
 class AlignmentTests(unittest.TestCase):
     def test_a_forms_messages_nested_or_written_out_word_the_same_field(self) -> None:
-        schemas = {"s": {"hash": "h", "type": "object", "properties": {
+        schemas = {"s": {"hash": "h", "type": "object", "required": ["address"], "properties": {
             "address": {"type": "object", "required": ["city"], "properties": {"city": {"type": "string"}}},
             "rows": {"type": "array", "items": {"type": "object", "required": ["n"], "properties": {"n": {"type": "string"}}}}}}}
         _f, s = schemas_for(schemas)
@@ -327,3 +327,88 @@ class AlignmentTests(unittest.TestCase):
         _f, s = schemas_for({name: {"hash": name, "type": "string"} for name in ("b", "B", "a", "\U0001F600", "￿", "é")})
         self.assertEqual(s.keys(), sorted(s.keys()))
         self.assertEqual(s.keys(), ["B", "a", "b", "é", "￿", "\U0001F600"])
+
+
+class RoundOneTests(unittest.TestCase):
+    def test_a_checks_params_fill_its_message_and_never_replace_refine_or_title(self) -> None:
+        from featurevisor.schemas import Refinement
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"slug": {"type": "string", "annotations": {"title": "Slug"}}}}}
+        _f, s = schemas_for(schemas)
+        check = Refinement("free", lambda value, info: {"params": {"slug": value, "refine": "x", "title": "y"}},
+                           "slug", message="{slug} is taken")
+        issue = s.get("s", refine=[check]).validate({"slug": "ada"}).issues[0]
+        self.assertEqual((issue.message, issue.params), ("ada is taken", {"slug": "ada", "refine": "free", "title": "Slug"}))
+
+    def test_checks_on_one_place_run_in_order_and_stop_at_the_first_that_fails(self) -> None:
+        import asyncio
+        from featurevisor.schemas import Refinement
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"iban": {"type": "string"}}}}
+        _f, s = schemas_for(schemas)
+        calls: list[str] = []
+
+        def checksum(value, info):
+            calls.append("checksum")
+            return False
+
+        async def account(value, info):
+            calls.append("account")
+            return True
+
+        handle = s.get("s", refine=[Refinement("checksum", checksum, "iban"), Refinement("account", account, "iban")])
+        result = asyncio.run(handle.avalidate({"iban": "x"}))
+        self.assertEqual(([issue.params["refine"] for issue in result.issues], calls), (["checksum"], ["checksum"]))
+
+    def test_a_checks_issue_on_a_field_a_mutation_adds_has_its_title(self) -> None:
+        from featurevisor.schemas import Refinement
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"name": {"type": "string"}}, "required": [],
+                         "mutations": [{"key": "m", "conditions": "*", "operations": [
+                             {"op": "set", "path": ["properties", "extra"],
+                              "value": {"type": "string", "annotations": {"title": "Extra"}}}]}]}}
+        _f, s = schemas_for(schemas)
+        issue = s.get("s", refine=[Refinement("never", lambda value, info: False, "extra")]).validate({"extra": "x"}).issues[0]
+        self.assertEqual(issue.params.get("title"), "Extra")
+
+    def test_reads_and_dependents_include_what_checks_read(self) -> None:
+        from featurevisor.schemas import Refinement
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"orderId": {"type": "string"}, "sku": {"type": "string"}}}}
+        _f, s = schemas_for(schemas)
+        handle = s.get("s", refine=[Refinement("known", lambda value, info: True, "sku", reads=["orderId"])])
+        self.assertEqual(handle.reads, ["orderId"])
+        self.assertEqual(handle.dependents("orderId"), ["sku"])
+        self.assertEqual(s.get("s").reads, [])
+
+    def test_a_version_follows_what_the_rules_read_and_holds_no_context(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"n": {"type": "string", "maxLength": 10}},
+                         "mutations": [{"key": "paying", "conditions": "paying", "operations": [
+                             {"op": "set", "path": ["properties", "n", "maxLength"], "value": 80}]}]}}
+        f = create_featurevisor({"datafile": {**datafile_of(schemas), "segments": {"paying": {"conditions": json.dumps(
+            {"attribute": "plan", "operator": "in", "value": ["paid", "enterprise"]})}}}, "logLevel": "fatal",
+            "context": {"plan": "free", "email": "user-1@example.com"}})
+        handle = create_schemas(f).get("s")
+        free = handle.version
+        f.set_context({"locale": "nl"})
+        self.assertEqual(handle.version, free)
+        f.set_context({"plan": "paid"})
+        paid = handle.version
+        self.assertNotEqual(paid, free)
+        f.set_context({"plan": "enterprise"})
+        self.assertEqual(handle.version, paid)
+        view = handle.with_input({}, {"email": "user-2@example.com", "plan": "free"})
+        self.assertEqual(view.version, free)
+        for text in ("example", "free", "paid"):
+            self.assertNotIn(text, view.version)
+
+    def test_a_mutation_that_reaches_nothing_fails_closed(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"a": {"type": "string"}},
+                         "mutations": [{"key": "m", "conditions": "*", "operations": [
+                             {"op": "set", "path": ["properties", "missing", "minLength"], "value": 2}]}]}}
+        _f, s = schemas_for(schemas)
+        self.assertEqual([issue.code for issue in s.get("s").validate({}).issues], ["refineError"])
+
+    def test_the_sdk_names_a_condition_it_does_not_know(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object"}}
+        f, s = schemas_for(schemas)
+        find = s._store.api["findUnsupportedCondition"]
+        self.assertEqual(find([{"attribute": "plan", "operator": "within", "value": [1]}]), "operator within")
+        self.assertIsNone(find("dutch"))
+        self.assertIsNone(find([{"input": "age", "operator": "equals", "value": 1}], {"readers": {"input": None}}))

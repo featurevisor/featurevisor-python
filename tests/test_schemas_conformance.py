@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from featurevisor import create_featurevisor
+from featurevisor.conditions import MISSING
 from featurevisor.schemas import IssueCode, RenderAs, SchemaIssue, create_schemas, flatten_issues, order_issues
 from featurevisor.schemas._json import stringify
 
@@ -160,6 +161,10 @@ class BuiltDatafileTests(unittest.TestCase):
             "subscription": s.get("subscription"), "subscriptionReader": s.get("subscription").field("readers[]"),
             "subscriptionNotify": s.get("subscription").field("notify"), "order": order, "dutchOrder": dutch_order,
             "dutchOrderKind": dutch_order.field("documentKind"),
+            "membershipBusinessBilling": member_business.field("billing").with_input({"country": "nl", "city": 5}),
+            "membershipBilling": s.get("membership").field("billing").with_input({"city": 5}),
+            "orderInNl": create_schemas(create_featurevisor({
+                "datafile": self.datafile, "context": {"country": "nl"}, "logLevel": "fatal"})).get("order"),
         }
         self.assertEqual(sorted(handles), sorted(self.expected["members"]))
         for name, handle in handles.items():
@@ -251,6 +256,37 @@ class BuiltDatafileTests(unittest.TestCase):
         names = lambda cls: sorted(value for key, value in vars(cls).items() if key.isupper())  # noqa: E731
         self.assertEqual(names(IssueCode), sorted(self.expected["codes"]["issues"]))
         self.assertEqual(names(RenderAs), sorted(self.expected["codes"]["renderAs"]))
+
+    def test_reads_form_data_under_mutations(self) -> None:
+        section = self.expected["formsUnderMutations"]
+        for case in section["cases"]:
+            with self.subTest(schema=case["schema"], body=case["body"], context=case["context"]):
+                s = create_schemas(create_featurevisor({"datafile": section["datafile"], "logLevel": "fatal"}))
+                self.assertEqual(canonical(s.get(case["schema"]).from_form_data(case["body"], case["context"])),
+                                 canonical(case["value"]))
+
+    def test_a_views_field_runs_the_entries_around_it(self) -> None:
+        for case in self.expected["viewFields"]:
+            with self.subTest(schema=case["schema"], field=case["field"]):
+                field = self.schemas().get(case["schema"]).with_input(case["input"]).field(case["field"])
+                self.assertEqual([canonical(issue.to_dict()) for issue in field.validate(case["value"]).issues],
+                                 [canonical(issue) for issue in case["issues"]])
+
+    def test_an_open_objects_keys_are_worded_by_their_own_key(self) -> None:
+        section = self.expected["openKeys"]
+        s = create_schemas(create_featurevisor({"datafile": section["datafile"], "logLevel": "fatal"}))
+        for case in section["cases"]:
+            with self.subTest(schema=case["schema"], field=case.get("field"), value=case.get("value")):
+                handle = s.get(case["schema"])
+                if "input" in case:
+                    handle = handle.with_input(case["input"])
+                if "field" in case:
+                    handle = handle.field(case["field"])
+                    result = handle.validate(case["value"] if "value" in case else MISSING)
+                else:
+                    result = handle.validate(case["value"])
+                self.assertEqual([canonical(issue.to_dict()) for issue in result.issues],
+                                 [canonical(issue) for issue in case["issues"]])
 
 
 def grouped_name_unique(data, name) -> bool:

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
-from ._engine import Resolver, sole_branch
+from ._derived import is_object_node, non_null_branch
+from ._engine import Resolver, required_keys, sole_branch
 from ._json import ABSENT, is_same, key_of, trimmed
 from ._nodes import MAX_REFERENCE_DEPTH, child_of, reference_of
 from ._variants import of_variant, resolve_node, stray_fields, variant_for, variants_of
@@ -33,6 +34,20 @@ def _reads_differently(node: dict[str, Any]) -> bool:
     return "excluded" in node or node.get("blank") == "absent" or node.get("trim") is True
 
 
+def holds_object(field: Any, resolve: Resolver) -> bool:
+    """Whether a field holds an object: its own, a schema's it references, one with variants or a nullable one's."""
+    node = resolve_node(field, resolve)
+    return bool(node is not None and (
+        is_object_node(node) or variants_of(node, resolve) is not None
+        or is_object_node(non_null_branch(node, resolve))))
+
+
+def _has_object_field(node: dict[str, Any], resolve: Resolver) -> bool:
+    """Whether a node has a field that holds an object, which is absent when it is left with no values."""
+    properties = node.get("properties")
+    return isinstance(properties, dict) and any(holds_object(field, resolve) for field in properties.values())
+
+
 def _holds(value: Any) -> bool:
     if isinstance(value, list):
         return any(_holds(item) for item in value)
@@ -43,7 +58,7 @@ def reads_input(node: Any, resolve: Resolver) -> bool:
     """Whether a value is read otherwise than as given anywhere under a node, or can be once a mutation matches,
     so a schema that never does costs nothing more."""
     return some_node(node, resolve, lambda each: (
-        _reads_differently(each) or variants_of(each, resolve) is not None
+        _reads_differently(each) or _has_object_field(each, resolve) or variants_of(each, resolve) is not None
         or any(_holds(written.part) for _mutation, _operation, written in writes_of(each, resolve))))
 
 
@@ -147,8 +162,10 @@ class _Reading:
             return value
         properties, additional = node.get("properties"), node.get("additionalProperties")
         copy: dict[str, Any] | None = None
+        required: dict[str, str | None] | None = None
         for key, given in value.items():
-            field = properties[key] if isinstance(properties, dict) and key in properties else additional
+            key_is_own = isinstance(properties, dict) and key in properties
+            field = properties[key] if key_is_own and isinstance(properties, dict) else additional
             if not isinstance(field, dict):
                 continue
             if "excluded" in field and field["excluded"] is True:
@@ -167,7 +184,11 @@ class _Reading:
                     read_value = trimmed(given) if kind is str and field.get("trim") is True else given
                 else:
                     read_value = (self._read if "mutations" in field else self._under)(field, given, depth)
-                if read_value is given or is_same(read_value, given):
+                # An optional object left with no values, as a form's untouched group is, is not there.
+                if (key_is_own and type(read_value) is dict and not read_value and holds_object(field, resolve)
+                        and key not in (required if required is not None else (required := required_keys(node, value)))):
+                    absent = True
+                elif read_value is given or is_same(read_value, given):
                     continue
             if copy is None:
                 copy = dict(value)

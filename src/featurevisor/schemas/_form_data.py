@@ -13,6 +13,7 @@ from ._store import locate
 from ._variants import resolve_node
 
 _NUMBER = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?", re.ASCII)
+_INTEGER = re.compile(r"[+-]?[0-9]+", re.ASCII)
 _MAX_SAFE_INTEGER = 9007199254740991
 # A name with more steps than any value is read as deep is left out.
 _MAX_STEPS = 256
@@ -105,22 +106,21 @@ def _work_out_type(node: Any, resolve: Any) -> str | None:
 
 
 def _read_text(raw: Any, kind: str | None) -> Any:
-    """Text from a form, read by the type it fills."""
+    """Text from a form, read by the type it fills. A file stays as it is."""
     if not isinstance(raw, str):
         return raw
     if kind in ("integer", "number"):
         text = trimmed(raw)
-        if not _NUMBER.fullmatch(text):
+        if not (_INTEGER if kind == "integer" else _NUMBER).fullmatch(text):
             return raw
-        number = float(text)
-        # One a number cannot hold stays the text it was, which its rules refuse, rather than another number.
-        if kind == "integer" and number.is_integer():
-            held = abs(number) <= _MAX_SAFE_INTEGER
-        else:
-            held = math.isfinite(number)
-        if not held:
+        if kind == "integer":
+            # One a number cannot hold stays the text it was, which its rules refuse, rather than another number.
+            number = int(text)
+            return number if abs(number) <= _MAX_SAFE_INTEGER else raw
+        decimal = float(text)
+        if not math.isfinite(decimal):
             return raw
-        return int(number) if number.is_integer() and abs(number) <= _MAX_SAFE_INTEGER else number
+        return int(decimal) if decimal.is_integer() and abs(decimal) <= _MAX_SAFE_INTEGER else decimal
     if kind == "boolean":
         if raw in ("on", "true"):
             return True
@@ -129,91 +129,92 @@ def _read_text(raw: Any, kind: str | None) -> Any:
     return raw
 
 
-def _key_of(step: Step) -> str | int:
-    return step.index if step.kind == "index" else step.key if step.kind == "key" else "*"
+class _Rows:
+    """A list as it is read: its rows by index, then those [] or a repeated name add, in the order they were
+    posted. Its rows are numbered from 0 in that order once everything is read, so a form that removed a row
+    reads the rest."""
+
+    __slots__ = ("by_index", "added")
+
+    def __init__(self) -> None:
+        self.by_index: dict[int, Any] = {}
+        self.added: list[Any] = []
 
 
-def _own(container: Any, key: str | int) -> Any:
-    """What a container holds at a key, or ABSENT."""
-    if isinstance(container, dict) and isinstance(key, str):
-        return container.get(key, ABSENT)
-    if isinstance(container, list) and isinstance(key, int) and key < len(container):
-        return container[key]
-    return ABSENT
+Holder = dict[str, Any] | _Rows
+
+# Keys that lead to an object's prototype in JavaScript, which no name a form posts may reach, here or anywhere.
+_UNSAFE_KEYS = ("__proto__", "prototype", "constructor")
 
 
-class _Room:
-    """How many gaps the lists of the whole form may still be left, so a few names never fill millions of rows."""
-
-    def __init__(self, gaps: int) -> None:
-        self.gaps = gaps
+def _is_holder(value: Any) -> bool:
+    return isinstance(value, (dict, _Rows))
 
 
-def _set_at(root: dict[str, Any], steps: Sequence[Step], value: Any, room: _Room, keep: bool = False) -> None:
-    """Sets a value at a path, making the objects and lists on the way. With keep, an existing value stays. A path
-    that would leave more gaps in the lists on its way than room has left sets nothing."""
-    # The gaps the path leaves in the lists it passes and those it makes, before anything is set.
-    gaps = 0
-    at: Any = root
-    for step in steps:
-        length = len(at) if isinstance(at, list) else 0
-        if step.kind == "index" and step.index > length:
-            gaps += step.index - length
-        at = _own(at, _key_of(step)) if step.kind != "items" else ABSENT
-    if gaps > room.gaps:
-        return
-    room.gaps -= gaps
+def _set_at(root: dict[str, Any], steps: Sequence[Step], value: Any, keep: bool = False) -> None:
+    """Sets a value at a path, making the objects and lists on the way. With keep, an existing value stays. A
+    path whose steps do not fit what is there, such as an index into an object, sets nothing."""
+    holder: Holder = root
+    for position, step in enumerate(steps):
+        last = position == len(steps) - 1
+        following = steps[position + 1] if not last else None
 
-    container: Container = root
-    for index, step in enumerate(steps):
-        last = index == len(steps) - 1
-        following = steps[index + 1] if not last else None
+        def child(existing: Any) -> Holder:
+            if _is_holder(existing):
+                return existing
+            return _Rows() if following is not None and following.kind in ("index", "items") else {}
 
-        def make_child() -> Container:
-            return [] if following is not None and following.kind in ("index", "items") else {}
-
-        if step.kind == "items":
-            if not isinstance(container, list):
+        if isinstance(holder, _Rows):
+            if step.kind == "items":
+                made = value if last else child(None)
+                holder.added.append(made)
+                if last:
+                    return
+                holder = made
+                continue
+            if step.kind != "index":
                 return
+            existing = holder.by_index.get(step.index, ABSENT)
             if last:
-                container.append(value)
-            else:
-                child = make_child()
-                container.append(child)
-                container = child
+                if not keep or existing is ABSENT:
+                    holder.by_index[step.index] = value
+                return
+            made_child = child(None if existing is ABSENT else existing)
+            holder.by_index[step.index] = made_child
+            holder = made_child
             continue
-        key = _key_of(step)
-        # A list holds indexes and an object keys, whatever an earlier name made of the place.
-        if isinstance(container, list) != isinstance(key, int):
+        if step.kind != "key":
             return
+        existing = holder.get(step.key, ABSENT)
         if last:
-            if not keep or _own(container, key) is ABSENT:
-                _put(container, key, value)
-        else:
-            existing = _own(container, key)
-            child = existing if isinstance(existing, (dict, list)) else make_child()
-            _put(container, key, child)
-            container = child
+            if not keep or existing is ABSENT:
+                holder[step.key] = value
+            return
+        made_child = child(None if existing is ABSENT else existing)
+        holder[step.key] = made_child
+        holder = made_child
 
 
-def _put(container: Container, key: str | int, value: Any) -> None:
-    if isinstance(container, list):
-        # What an index leaves between is a gap, which settling closes or fills.
-        container.extend([ABSENT] * (key - len(container) + 1))  # type: ignore[operator]
-        container[key] = value  # type: ignore[index]
-    else:
-        container[key] = value  # type: ignore[index]
+def _finish(value: Any) -> Any:
+    """A value as it was read, with each list's rows numbered from 0 in index order, then those added."""
+    if isinstance(value, _Rows):
+        return [*(_finish(value.by_index[index]) for index in sorted(value.by_index)),
+                *(_finish(row) for row in value.added)]
+    if isinstance(value, dict):
+        for key in value:
+            value[key] = _finish(value[key])
+    return value
 
 
-def _keep_row(root: dict[str, Any], steps: Sequence[Step], node: Any, resolve: Any, room: _Room) -> None:
-    """Keeps the row an empty input sits in, so the rows after it keep their indices."""
+def _keep_row(root: dict[str, Any], steps: Sequence[Step], node: Any, resolve: Any) -> None:
+    """Keeps the row an empty input sits in, so a row whose inputs were all empty is still posted."""
     for end in range(len(steps) - 1, -1, -1):
         if steps[end].kind != "index":
             continue
         row = steps[:end + 1]
         located = locate(resolve, node, row)
         if located is not None and is_object_node(resolve_node(located.node, resolve)):
-            _set_at(root, row, {}, room, True)
+            _set_at(root, row, {}, True)
             return
 
 
@@ -233,12 +234,7 @@ def _settle(node: Any, value: Any, resolve: Any, above: list[Any] | None = None,
     rules = non_null_branch(resolved, resolve, value) if resolved is not None else None
     if isinstance(value, list):
         items = rules.get("items") if rules is not None and rules.get("type") == "array" else None
-        rows = is_object_node(resolve_node(items, resolve))
-        settled: list[Any] = []
-        for item in value:
-            if item is not ABSENT or rows:
-                settled.append(_settle(items, {} if item is ABSENT else item, resolve, above))
-        return settled
+        return [_settle(items, row, resolve, above) for row in value]
     if not isinstance(value, dict) or rules is None:
         return value
     own = rules.get("hash") or rules
@@ -277,17 +273,18 @@ _MAX_PLANS = 1024
 
 
 def _plan(name: str, node: Any, resolve: Any) -> Any:
-    """What a name means for a schema, which no text changes: its steps and the most it indexes, whether an
-    empty text clears the field, and where a text goes and by what type it is read, or None for a name the
-    schema does not describe."""
+    """What a name means for a schema, which no text changes: its steps, whether an empty text clears the field
+    or is an empty item of a list of values, and where a text goes and by what type it is read, or None for a
+    name the schema does not describe or one that reaches a prototype."""
     steps = parse_path(name)
-    if not steps or len(steps) > _MAX_STEPS:
+    if not steps or len(steps) > _MAX_STEPS or any(step.kind == "key" and step.key in _UNSAFE_KEYS for step in steps):
         return None
     field = locate(resolve, node, steps)
     if field is None:
         return None
-    top = max((step.index for step in steps if step.kind == "index"), default=-1)
     clears = takes_null(field.node, resolve) and _field_type(field.node, resolve) != "array"
+    # A list's item is a value, so an empty one keeps its place.
+    empty_item = steps[-1].kind == "index" and not is_object_node(resolve_node(field.node, resolve))
     final_steps: list[Step] | None = steps
     resolved = resolve_node(field.node, resolve)
     # A name given several times, or written tags[], fills a list field.
@@ -297,25 +294,24 @@ def _plan(name: str, node: Any, resolve: Any) -> Any:
         if field is None:
             final_steps = None
     kind = _field_type(field.node, resolve) if field is not None else None
-    return steps, top, clears, final_steps, kind
+    return steps, clears, empty_item, final_steps, kind
 
 
 def read_form_data(node: Any, data: Any, resolve: Any) -> Any:
     """Reads names and texts by a schema's types: names such as address.city or items[0].name nest, a name given
-    several times fills a list field, an empty text is absent, or None for a nullable field, numbers and booleans
-    are read from their text, and names the schema does not describe are left out. So is a name with an index no
-    smaller than the number of entries, and one that would leave the lists more gaps than that number, since no
-    form sends either."""
+    several times fills a list field, an empty text is absent, or None for a nullable field, numbers and
+    booleans are read from their text, and names the schema does not describe are left out, as is any that would
+    reach an object's prototype. A list's rows come in index order, numbered from 0, and every row posted stays:
+    a row whose inputs were all empty is an empty object, and an empty text named by its index in a list of
+    values is an empty string."""
     result: dict[str, Any] = {}
-    entries = entries_of(data)
-    room = _Room(len(entries))
     forms = resolve.memo("forms")
     plans = forms.get(node)
     if plans is None:
         plans = {}
         if isinstance(node, dict):
             forms.put(node, plans)
-    for name, raw in entries:
+    for name, raw in entries_of(data):
         plan = plans.get(name, _UNSET)
         if plan is _UNSET:
             plan = _plan(name, node, resolve)
@@ -324,18 +320,17 @@ def read_form_data(node: Any, data: Any, resolve: Any) -> Any:
                 plans[name] = plan
         if plan is None:
             continue
-        steps, top, clears, final_steps, final_kind = plan
-        # An index no smaller than the number of entries is one no form sends.
-        if top >= len(entries):
-            continue
+        steps, clears, empty_item, final_steps, final_kind = plan
         if raw == "":
             # Clearing a nullable field is how a form sets it to None.
             if clears:
-                _set_at(result, steps, None, room)
+                _set_at(result, steps, None)
+            elif empty_item:
+                _set_at(result, steps, "")
             else:
-                _keep_row(result, steps, node, resolve, room)
+                _keep_row(result, steps, node, resolve)
             continue
         if final_steps is None:
             continue
-        _set_at(result, final_steps, _read_text(raw, final_kind), room)
-    return _settle(node, result, resolve)
+        _set_at(result, final_steps, _read_text(raw, final_kind))
+    return _settle(node, _finish(result), resolve)

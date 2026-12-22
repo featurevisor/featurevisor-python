@@ -6,9 +6,9 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Sequence
 
-from ._engine import (Matcher, Resolver, has_mutations, inputs_of, matching_mutations, reads_outside, required_keys,
+from ._engine import (Matcher, Resolver, condition_tree, has_mutations, inputs_of, matching_mutations, reads_outside, required_keys,
                       sole_branch)
-from ._json import ABSENT, key_of
+from ._json import ABSENT, key_of, same
 from ._keywords import (READ_KEYWORDS, Reader, describe_keywords, inputs_of_source, is_default_read, read_keywords)
 from ._nodes import INLINED, MAX_REFERENCE_DEPTH, child_of, follow_node, reference_of
 from ._paths import Step
@@ -81,6 +81,127 @@ def always_changes(node: Any, resolve: Resolver) -> bool:
     """Whether a schema has mutations that always apply, at any depth, which the build could not apply itself."""
     return some_node(node, resolve, lambda each: isinstance(each.get("mutations"), list) and any(
         isinstance(mutation, dict) and mutation.get("conditions") == "*" for mutation in each["mutations"]))
+
+
+@dataclass
+class OutsideReads:
+    """What a schema reads from outside its value: conditions to answer, and sources to read."""
+
+    conditions: list[Any] = field(default_factory=list)
+    sources: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _outside_sources(source: Any, into: list[dict[str, Any]]) -> None:
+    """The parts of a source that read outside the value: an attribute or a variable, and a lookup's table and key."""
+    if not isinstance(source, dict) or isinstance(source.get("input"), str):
+        return
+    if isinstance(source.get("lookup"), dict):
+        if not isinstance(source["lookup"].get("table"), dict):
+            _outside_sources(source["lookup"], into)
+        _outside_sources(source.get("key"), into)
+        return
+    into.append(source)
+
+
+def _outside_leaves(conditions: Any, reads: OutsideReads) -> None:
+    """The leaves of conditions that read outside the value, each alone, and the sources compared with it."""
+    tree = condition_tree(conditions)
+    if tree is ABSENT:
+        return
+    if isinstance(tree, list):
+        for each in tree:
+            _outside_leaves(each, reads)
+        return
+    if isinstance(tree, str):
+        if tree != "*":
+            reads.conditions.append(tree)
+        return
+    if not isinstance(tree, dict):
+        return
+    groups = [group for group in ("and", "or", "not") if group in tree]
+    for group in groups:
+        _outside_leaves(tree[group], reads)
+    if groups:
+        return
+    source = tree.get("valueFrom")
+    if isinstance(tree.get("input"), str):
+        # The value's own side is the input, so only the other side reads outside.
+        _outside_sources(source, reads.sources)
+        return
+    if isinstance(source, dict) and isinstance(source.get("input"), str):
+        # Compared with a field, so what the leaf's own side reads is what can change.
+        if isinstance(tree.get("attribute"), str):
+            reads.sources.append({"attribute": tree["attribute"]})
+        elif isinstance(tree.get("variable"), str):
+            reads.sources.append({"variable": tree["variable"], "path": tree.get("path")} if tree.get("feature") is None
+                                 else {"feature": tree["feature"], "variable": tree["variable"], "path": tree.get("path")})
+        return
+    reads.conditions.append(tree)
+
+
+def outside_reads_of(node: Any, resolve: Resolver) -> OutsideReads:
+    """What a schema reads from outside its value, at any depth, through references and what its mutations
+    write: the leaves of its mutations' and issue entries' conditions, each alone, and every attribute, variable
+    or table its keywords, defaults and entries' params read."""
+    reads = OutsideReads()
+    seen: list[Any] = []
+
+    def collect(each: dict[str, Any]) -> bool:
+        if any(each is other for other in seen):
+            return False
+        seen.append(each)
+        for keyword in read_keywords(each):
+            _outside_sources(each[keyword], reads.sources)
+        if is_default_read(each):
+            _outside_sources(child_of(each.get("annotations"), "default"), reads.sources)
+        for listed in (each.get("mutations"), each.get("issues")):
+            if not isinstance(listed, list):
+                continue
+            for entry in listed:
+                if not isinstance(entry, dict):
+                    continue
+                _outside_leaves(entry.get("conditions"), reads)
+                if isinstance(entry.get("params"), dict):
+                    for param in entry["params"].values():
+                        _outside_sources(param, reads.sources)
+        for _mutation, _operation, written in writes_of(each, resolve):
+            if isinstance(written.part, dict):
+                some_node(written.part, resolve, collect)
+        return False
+
+    some_node(node, resolve, collect)
+    return reads
+
+
+def holds_entries(node: Any, resolve: Resolver) -> bool:
+    """Whether a schema has issues entries at any depth, or a mutation that writes them, through references too."""
+    return some_node(node, resolve, lambda each: (isinstance(each.get("issues"), list) and bool(each["issues"]))
+                     or (isinstance(each.get("mutations"), list) and any(
+                         isinstance(mutation, dict) and isinstance(mutation.get("operations"), list) and any(
+                             isinstance(operation, dict) and isinstance(operation.get("path"), list)
+                             and "issues" in operation["path"] for operation in mutation["operations"])
+                         for mutation in each["mutations"])))
+
+
+def reads_input_condition(conditions: Any) -> bool:
+    """Whether conditions read the value at their node, through input or a valueFrom that reads it."""
+    found: list[bool] = []
+    inputs_of(conditions, lambda _path: found.append(True))
+    return bool(found)
+
+
+def context_only(match: Matcher) -> Matcher:
+    """A matcher for what describes a schema without an input: conditions that read the input do not match, and
+    those that read only the context, or nothing, as *, are answered."""
+    return lambda conditions, reader: not reads_input_condition(conditions) and match(conditions, reader)
+
+
+def context_mutates(node: Any, resolve: Resolver) -> bool:
+    """Whether a schema has mutations, at any depth and through references, whose conditions read the context
+    alone."""
+    return some_node(node, resolve, lambda each: isinstance(each.get("mutations"), list) and any(
+        isinstance(mutation, dict) and mutation.get("conditions") != "*"
+        and not reads_input_condition(mutation.get("conditions")) for mutation in each["mutations"]))
 
 
 def _children(node: dict[str, Any]) -> Iterator[tuple[Any, str | None, str | None]]:
@@ -238,6 +359,11 @@ def reads_values(node: Any, resolve: Resolver) -> bool:
     """Whether any keyword of a node, at any depth and through references, or any default beside them, is read
     rather than written, or can be once a mutation matches, so what describes the node depends on the context."""
     return some_node(node, resolve, _holds_reads)
+
+
+def holds_mutations(node: Any, resolve: Resolver) -> bool:
+    """Whether a node, or any under it, at any depth and through references, has mutations."""
+    return some_node(node, resolve, lambda each: isinstance(each.get("mutations"), list) and bool(each["mutations"]))
 
 
 def varies(node: Any, resolve: Resolver) -> bool:
@@ -562,6 +688,64 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
             visit(child, _child_at(at, name, many), seen, at if name or many == "*" else owner)
 
     visit(node, "", [])
+
+    # An optional object left with no values once read is not there, so each field inside one decides whether
+    # its own fields are asked for, at every depth.
+    def holds_object_field(field_node: Any) -> bool:
+        target = reference_of(field_node, resolve) if isinstance(field_node, dict) and isinstance(
+            field_node.get("schema"), str) else field_node
+        return isinstance(target, dict) and (target.get("type") == "object" or isinstance(target.get("properties"), dict)
+                                              or isinstance(target.get("oneOf"), list))
+
+    def own_fields(current: Any, seen: Sequence[str], found: list[str]) -> list[str]:
+        if not isinstance(current, dict):
+            return found
+        key = current.get("schema")
+        if isinstance(key, str):
+            return own_fields(reference_of(current, resolve), [*seen, key], found) if key not in seen else found
+        if isinstance(current.get("properties"), dict):
+            for name in current["properties"]:
+                if name not in found:
+                    found.append(name)
+        if isinstance(current.get("oneOf"), list):
+            for branch in current["oneOf"]:
+                own_fields(branch, seen, found)
+        return found
+
+    def inside(current: Any, at: str, seen: Sequence[str], found: list[str]) -> None:
+        if not isinstance(current, dict):
+            return
+        key = current.get("schema")
+        if isinstance(key, str):
+            if key not in seen:
+                inside(reference_of(current, resolve), at, [*seen, key], found)
+            return
+        for child, name, many in _children(current):
+            path = _child_at(at, name, many)
+            if (name or many) and path not in found:
+                found.append(path)
+            inside(child, path, seen, found)
+
+    def optionals(current: Any, at: str, seen: Sequence[str]) -> None:
+        if not isinstance(current, dict):
+            return
+        key = current.get("schema")
+        if isinstance(key, str):
+            if key not in seen:
+                optionals(reference_of(current, resolve), at, [*seen, key])
+            return
+        for child, name, many in _children(current):
+            path = _child_at(at, name, many)
+            if name and holds_object_field(child):
+                fields = [_join(path, field_name) for field_name in own_fields(child, seen, [])]
+                found: list[str] = []
+                inside(child, path, seen, found)
+                for read in found:
+                    for field_name in fields:
+                        add(read, field_name)
+            optionals(child, path, seen)
+
+    optionals(node, "", [])
     # Entries judge no shape themselves, so one pass over what the rest can change is enough.
     shaped = [(changed, list(fields)) for changed, fields in index.items()]
     for reads, target in entries:
@@ -618,6 +802,20 @@ def place_indexes(dependent: str, changed: str, indexes: Sequence[int]) -> str:
     return out
 
 
+def _is_choice(field: Any, value: Any, resolve: Resolver) -> bool:
+    """Whether a value is one of a field's choices now, or the field has none. A list of choices is, while one of
+    its items still is."""
+    from ._derived import options_of
+    options = options_of(field, resolve)
+    if not options:
+        return True
+
+    def offered(item: Any) -> bool:
+        return any(same(option.value, item) for option in options)
+
+    return any(offered(item) for item in value) if isinstance(value, list) else offered(value)
+
+
 def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver) -> SchemaProgress:
     """The fields required now in a value, by dots with each row's index, with each node's matching mutations
     applied for the value at it, inside the objects and rows the value holds, and those of them without a value.
@@ -655,18 +853,27 @@ def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver) -> Sch
         if not isinstance(held, dict):
             return
         properties = resolved["properties"] if isinstance(resolved.get("properties"), dict) else None
-        for name in required_keys(resolved, held):
-            if child_of(child_of(properties, name), "excluded") is True:
+        from ._reading import holds_object
+        keys = required_keys(resolved, held)
+        for name in keys:
+            field = child_of(properties, name)
+            # An object is no field to fill: its own required fields are, below.
+            if child_of(field, "excluded") is True or holds_object(field, resolve):
                 continue
             path = _join(at, name)
+            given = held.get(name, ABSENT)
             required.append(path)
-            if name not in held:
+            if given is ABSENT or given == [] and isinstance(given, list) or not _is_choice(field, given, resolve):
                 missing.append(path)
         if properties:
-            # In name order, which every SDK can follow whatever its maps keep.
+            # In name order, which every SDK can follow whatever its maps keep. A required object nothing was
+            # entered for counts what it asks for.
             for name in sorted(properties):
                 if name in held:
                     visit(properties[name], _join(at, name), held[name], followed, depth)
+                elif (name in keys and child_of(properties[name], "excluded") is not True
+                      and holds_object(properties[name], resolve)):
+                    visit(properties[name], _join(at, name), {}, followed, depth)
 
     visit(node, "", value, [], 0)
     return SchemaProgress(tuple(required), tuple(missing))

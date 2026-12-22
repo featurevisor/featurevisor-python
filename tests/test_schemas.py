@@ -57,7 +57,7 @@ class SchemasTests(unittest.TestCase):
         f = create_featurevisor({
             "datafile": {
                 **datafile("1", {"signUp": {
-                    "hash": "s1", "type": "object",
+                    "hash": "s1", "type": "object", "required": [],
                     "properties": {"taxId": {"type": "string"}, "name": {"type": "string"}},
                     "mutations": [{"key": "dutch", "conditions": dutch,
                                    "operations": [{"op": "appendUnique", "path": ["required"], "value": "taxId"}]}],

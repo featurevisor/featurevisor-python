@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from copy import deepcopy
 from functools import partial
@@ -66,13 +67,19 @@ class Run:
     """How many references the walk follows at this point, which only a value nested as deep can need."""
     following: list[Any] = field(default_factory=list)
     """The references being followed, each by its schema and the depth in the value it was followed at."""
+    unsupported: Callable[[Any], str | None] | None = None
+    """The first construct in conditions the SDK does not know, where the SDK can say, which fails a node closed."""
+    entries_above: int | None = None
+    """Reports only the issue entries of the objects above this depth, for a field of a view, which judges the
+    entries around it on the whole input and its own below it."""
     matched: list[Any] = field(default_factory=list)
     """The mutations that matched each node and value this validation asked about, as node, value and id in
     turn, so reading a value and judging it ask the SDK once."""
 
     def trial_run(self) -> Run:
         return Run(self.schema, self.sources, self.translate, self.match, self.read, self.reading, trial=True,
-                   depth=self.depth, following=self.following, matched=self.matched)
+                   depth=self.depth, following=self.following, matched=self.matched, unsupported=self.unsupported,
+                   entries_above=self.entries_above)
 
 
 class Position:
@@ -80,7 +87,8 @@ class Position:
     or an item keeps its parent and its own key, and makes its paths the first time one is read, which a value
     that passes never does."""
 
-    __slots__ = ("_parent", "_key", "_mstep", "_path", "_mpath", "scopes", "title", "own", "around", "level", "mlen")
+    __slots__ = ("_parent", "_key", "_mstep", "_path", "_mpath", "scopes", "title", "own", "around", "level", "mlen",
+                 "list_title")
 
     def __init__(self, path: list[Any], lookup: Lookup, around: Any = ABSENT) -> None:
         self._parent: Position | None = None
@@ -95,6 +103,8 @@ class Position:
         """The object the field sits in, whose fields a lookup's key can read."""
         self.level = len(path)
         self.mlen = len(lookup.mpath)
+        self.list_title: str | None = None
+        """For a list's item without a title of its own, the list's, which its issues carry instead."""
 
     def child(self, key: Any, mstep: str | None, around: Any = ABSENT) -> Position:
         """A field, an item or a key beside this one: its key in the path, and its step in the message path, or
@@ -111,6 +121,7 @@ class Position:
         made.around = around
         made.level = self.level + 1
         made.mlen = self.mlen if mstep is None else self.mlen + 1
+        made.list_title = None
         return made
 
     def move(self, key: Any, mstep: str | None) -> Position:
@@ -181,7 +192,7 @@ class Resolver(Protocol):
 
     def fail(self, code: str, schema: str, *, pattern: str | None = None, check: str | None = None,
              path: str | None = None, error: BaseException | None = None, keyword: str | None = None,
-             format: str | None = None, read: str | None = None) -> None:  # noqa: A002
+             format: str | None = None, read: str | None = None, construct: str | None = None) -> None:  # noqa: A002
         """Says why a schema fails values closed, once per datafile."""
 
 
@@ -202,9 +213,12 @@ def report(run: Run, at: Position, code: str, params: dict[str, Any], own: str |
     if run.trial:
         return
     lookup = at.lookup
-    # The field's title, so a message can say {title} is required.
-    if lookup.title is not None:
-        params = {**params, "title": lookup.title}
+    # The field's title, so a message can say {title} is required, or for an item without one its list's.
+    title = lookup.title if lookup.title is not None else at.list_title
+    if title is not None:
+        params = {**params, "title": title}
+        if lookup.title is None:
+            lookup = Lookup(lookup.mpath, lookup.scopes, title, lookup.own)
     message = choose_message(code, params, at.path, lookup, run.sources, own)
     run.issues.append(SchemaIssue(message, tuple(at.path), code, params, run.schema))
 
@@ -511,7 +525,12 @@ def _compile_array(node: dict[str, Any], resolve: Resolver, strict: bool = False
                 report(run, at, "uniqueItems", {"index": repeated})
         position: Position | None = None
         for index, item in enumerate(value):
-            position = at.child(index, "[]", at.around) if position is None else position.move(index, "[]")
+            if position is None:
+                position = at.child(index, "[]", at.around)
+                # An item without a title of its own is about the list, so it takes the list's.
+                position.list_title = at.title if at.title is not None else at.list_title
+            else:
+                position.move(index, "[]")
             if items is not None:
                 items(item, run, position)
             elif not isinstance(item, str):
@@ -932,6 +951,9 @@ def _rule_of(rules: Any, path: Sequence[Any], code: str, params: Mapping[str, An
             at += listed
     elif code == "additionalProperties":
         at += ["properties", path[-1]]
+    elif code == "enum" and isinstance(current, dict) and is_const_list(current, resolve):
+        # A list of consts reports enum for itself, so its rule is its oneOf, branches and all.
+        at.append("oneOf")
     else:
         at.append(code)
     return at, True
@@ -1053,18 +1075,60 @@ def _without_own(operations: list[Any]) -> list[Any]:
             else each for each in operations]
 
 
+_OPERATIONS = ("set", "append", "appendUnique", "removeValue", "prepend", "before", "after", "remove")
+
+
+def _reached_by(current: Any, part: Any) -> Any:
+    """What one part of an operation's path reaches in a node's rules, or ABSENT when it reaches nothing."""
+    if isinstance(current, list):
+        if isinstance(part, int) and not isinstance(part, bool):
+            return current[part] if 0 <= part < len(current) else ABSENT
+        select = part.get("select") if isinstance(part, dict) else None
+        if not isinstance(select, dict):
+            return ABSENT
+        prop, values = select.get("property"), select.get("values")
+        if not isinstance(prop, str) or not isinstance(values, list):
+            return ABSENT
+        # An item a selector picks, as the SDK picks it.
+        for item in current:
+            if isinstance(item, dict) and prop in item and any(item[prop] == each for each in values):
+                return item
+        return ABSENT
+    return current.get(part, ABSENT) if isinstance(current, dict) and isinstance(part, str) else ABSENT
+
+
+def _operation_reaches(rules: Any, operation: dict[str, Any]) -> bool:
+    """Whether an operation's path reaches what it changes, as lint requires: every part must be there, but for a
+    set that adds a key to an object, or an item at a list's end. The SDK applies variables' operations that reach
+    nothing as if they did, and a schema's mutation that does is from a datafile lint never checked."""
+    path = operation["path"]
+    current = rules
+    for index, part in enumerate(path):
+        following = _reached_by(current, part)
+        if following is ABSENT:
+            if index != len(path) - 1 or operation.get("op") != "set":
+                return False
+            if isinstance(current, list):
+                return isinstance(part, int) and not isinstance(part, bool) and part == len(current)
+            return isinstance(current, dict) and isinstance(part, str)
+        current = following
+    return True
+
+
 def _apply_mutation(rules: dict[str, Any], mutation: dict[str, Any]) -> dict[str, Any]:
-    """Applies one mutation's operations, as the SDK does. A change past a reference stays with the reference
-    instead, since the schema it leads to belongs to every other use too, and can change on its own."""
+    """Applies one mutation's operations in order, as the SDK does, each of which must reach what it changes. A
+    change past a reference stays with the reference instead, since the schema it leads to belongs to every other
+    use too, and can change on its own. There it must reach what it changes too."""
     operations = mutation.get("operations")
     if not isinstance(operations, list):
         raise ValueError("Invalid variable mutation operations")
-    if not any(isinstance(each, dict) and isinstance(each.get("path"), list) and past_reference(rules, each["path"]) is not None
-               for each in operations):
-        return apply_variable_operations(rules, _without_own(operations))
     for operation in operations:
         applied = operation
-        owner = past_reference(rules, operation["path"])
+        has_path = isinstance(operation, dict) and isinstance(operation.get("path"), list)
+        owner = past_reference(rules, operation["path"]) if has_path else None
+        if owner is None and has_path and operation.get("op") in _OPERATIONS and not _operation_reaches(rules, operation):
+            raise ValueError(f'Mutation "{mutation.get("key")}" cannot apply {operation["op"]} at '
+                             f'{json.dumps(operation["path"])}, which reaches nothing')
         if owner is not None:
             reference = _value_at(rules, owner)
             change = {**operation, "path": operation["path"][len(owner):]}
@@ -1222,6 +1286,8 @@ def _compile_issues(node: dict[str, Any], rules: Validator, resolve: Resolver) -
         rules(value, run, at)
         if not isinstance(value, dict):
             return
+        if run.entries_above is not None and at.level >= run.entries_above:
+            return
         found = [path[at.level:] for path in run.shapes[before:]]
         reader = input_reader(value)
         for index, entry in enumerate(entries):
@@ -1297,8 +1363,42 @@ def _unsupported_keyword(node: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _unsupported_conditions(node: dict[str, Any], run: Run, resolve: Resolver) -> str | None:
+    """The first construct in a node's mutations' and issue entries' conditions that the SDK does not know, or
+    None. Such conditions would not match, so a rule that tightens what the node accepts would let through what
+    it refuses: the node fails closed instead."""
+    unsupported = run.unsupported
+    if unsupported is None:
+        return None
+    for listed in (node.get("mutations"), node.get("issues")):
+        if not isinstance(listed, list):
+            continue
+        for entry in listed:
+            construct = unsupported(entry.get("conditions")) if isinstance(entry, dict) else None
+            if construct is not None:
+                return construct
+    return None
+
+
 def compile_node(node: Any, resolve: Resolver) -> Validator:
     """Compiles a schema node into a validator, with its messages and title in scope."""
+    validate = _compile_known_node(node, resolve)
+    if not isinstance(node, dict) or not ((isinstance(node.get("mutations"), list) and node["mutations"])
+                                          or (isinstance(node.get("issues"), list) and node["issues"])):
+        return validate
+
+    def guarded(value: Any, run: Run, at: Position) -> None:
+        construct = _unsupported_conditions(node, run, resolve)
+        if construct is None:
+            validate(value, run, at)
+            return
+        resolve.fail("schema_keyword_unsupported", run.schema, keyword="conditions", construct=construct)
+        report(run, at, "refineError", {})
+
+    return guarded
+
+
+def _compile_known_node(node: Any, resolve: Resolver) -> Validator:
     if not isinstance(node, dict):
         return lambda value, run, at: None
     # A keyword from a newer release fails the node closed, rather than letting through what its rule would refuse.
