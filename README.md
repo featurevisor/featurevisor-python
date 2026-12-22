@@ -934,10 +934,10 @@ sign_up.field("email").annotations["placeholder"]  # "user-1@example.com"
 sign_up.field("country").annotations["default"]  # "nl"
 
 [field.path for field in sign_up.fields]
-# ["accountType", "confirmEmail", "country", "displayName", "email", ...]
+# ["displayName", "email", "country", "accountType", "address", ...]
 ```
 
-The fields an `order` annotation lists come first, and the rest follow in name order by code point, as in every SDK.
+The three fields `order` lists come first, and the rest follow in name order by code point, as in every SDK.
 
 Each field from `fields` is the handle `field` gives, with its own `name` and its `path`, the name form libraries, issues and `flatten_issues` all use. An object field's `fields` follow its own [`order`](https://featurevisor.com/docs/schemas/annotations/#order-nested-fields), a referenced schema's included, and a handle from `with_input` follows the mutations that [change it](https://featurevisor.com/docs/schemas/annotations/#change-the-order-by-condition). A field or schema the datafile lacks has no annotations, `{}`. [Schema annotations](https://featurevisor.com/docs/schemas/annotations/) writes them.
 
