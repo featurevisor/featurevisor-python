@@ -492,7 +492,7 @@ def _written_by(operation: dict[str, Any], node: dict[str, Any], resolve: Resolv
         before = follow_node(before, resolve)
         if path[index] == "properties" and isinstance(following, str):
             owner = at
-            at = _placed(at, following)
+            at = join_key(at, following)
             before = child_of(child_of(before, "properties"), following)
             index += 2
         elif path[index] == "items":
@@ -617,7 +617,7 @@ def _changed_fields(operation: dict[str, Any], written: Written, listed: Callabl
                     if (_placed(from_, other_written.at) == written.at and other_written.rest
                             and other_written.rest[0] == keyword):
                         _names_in(other.get("value"), names)
-        return [_placed(written.at, name) for name in names]
+        return [join_key(written.at, name) for name in names]
     return [written.at] if written.at else []
 
 

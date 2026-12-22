@@ -235,7 +235,7 @@ def _is_json(value: Any, depth: int = 0) -> bool:
         return math.isfinite(value) if isinstance(value, float) else True
     if depth > 64:
         return False
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return all(_is_json(item, depth + 1) for item in value)
     if isinstance(value, dict):
         return all(isinstance(key, str) and _is_json(each, depth + 1) for key, each in value.items())
