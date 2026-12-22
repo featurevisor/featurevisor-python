@@ -142,28 +142,47 @@ def plain(value: Any, depth: int = 0) -> Any:
     return value
 
 
+_SCALARS = frozenset((str, int, float, bool, type(None)))
+
+
 def _is_plain(value: Any) -> bool:
-    """Whether a value is JSON as decoded all the way down. It walks with its own stack, so a deep value
-    cannot raise RecursionError, reads a container once however often it is shared, and stops looking
-    past the depth `plain` stops converting at."""
-    stack: list[tuple[Any, int]] = [(value, 0)]
+    """Whether a value is JSON as decoded all the way down. It walks a level at a time with no stack of its
+    own to run out, reads a container once however often it is shared, and stops looking past the depth
+    `plain` stops converting at."""
+    if type(value) in _SCALARS:
+        return True
     seen: set[int] = set()
-    while stack:
-        current, depth = stack.pop()
-        if current is None or isinstance(current, (str, bool, int, float)):
-            continue
-        if isinstance(current, dict):
-            if not all(isinstance(key, str) for key in current):
+    level: list[Any] = [value]
+    depth = 0
+    while level:
+        following: list[Any] = []
+        for current in level:
+            kind = type(current)
+            if kind in _SCALARS:
+                continue
+            if kind is dict:
+                for key in current:
+                    if type(key) is not str:
+                        return False
+                children: Any = current.values()
+            elif kind is list:
+                children = current
+            elif isinstance(current, (str, bool, int, float)):
+                continue
+            elif isinstance(current, dict):
+                if not all(isinstance(key, str) for key in current):
+                    return False
+                children = current.values()
+            elif isinstance(current, list):
+                children = current
+            else:
                 return False
-            children: Any = current.values()
-        elif isinstance(current, list):
-            children = current
-        else:
-            return False
-        if depth > _MAX_DEPTH or id(current) in seen:
-            continue
-        seen.add(id(current))
-        stack.extend((child, depth + 1) for child in children)
+            if depth > _MAX_DEPTH or id(current) in seen:
+                continue
+            seen.add(id(current))
+            following.extend(children)
+        level = following
+        depth += 1
     return True
 
 

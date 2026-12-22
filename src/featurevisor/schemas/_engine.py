@@ -71,14 +71,83 @@ class Run:
                    depth=self.depth, following=self.following)
 
 
-@dataclass
 class Position:
-    """Where validation is in a value: its path, its message path and the schema messages around it."""
+    """Where validation is in a value: its path, its message path and the schema messages around it. A field
+    or an item keeps its parent and its own key, and makes its paths the first time one is read, which a value
+    that passes never does."""
 
-    path: list[Any]
-    lookup: Lookup
-    around: Any = ABSENT
-    """The object the field sits in, whose fields a lookup's key can read."""
+    __slots__ = ("_parent", "_key", "_mstep", "_path", "_mpath", "scopes", "title", "own", "around", "level", "mlen")
+
+    def __init__(self, path: list[Any], lookup: Lookup, around: Any = ABSENT) -> None:
+        self._parent: Position | None = None
+        self._key: Any = None
+        self._mstep: str | None = None
+        self._path: list[Any] | None = path
+        self._mpath: list[str] | None = lookup.mpath
+        self.scopes = lookup.scopes
+        self.title = lookup.title
+        self.own = lookup.own
+        self.around = around
+        """The object the field sits in, whose fields a lookup's key can read."""
+        self.level = len(path)
+        self.mlen = len(lookup.mpath)
+
+    def child(self, key: Any, mstep: str | None, around: Any = ABSENT) -> Position:
+        """A field, an item or a key beside this one: its key in the path, and its step in the message path, or
+        none for a key no field stands for. It has no title and no message of its own."""
+        made = object.__new__(Position)
+        made._parent = self
+        made._key = key
+        made._mstep = mstep
+        made._path = None
+        made._mpath = None
+        made.scopes = self.scopes
+        made.title = None
+        made.own = None
+        made.around = around
+        made.level = self.level + 1
+        made.mlen = self.mlen if mstep is None else self.mlen + 1
+        return made
+
+    def with_lookup(self, scopes: list[Scope], title: str | None) -> Position:
+        """The same place with other messages around it and another title."""
+        made = object.__new__(Position)
+        made._parent, made._key, made._mstep = self._parent, self._key, self._mstep
+        made._path, made._mpath = self._path, self._mpath
+        made.scopes, made.title, made.own = scopes, title, self.own
+        made.around, made.level, made.mlen = self.around, self.level, self.mlen
+        return made
+
+    @property
+    def path(self) -> list[Any]:
+        if self._path is None:
+            keys: list[Any] = []
+            at: Position | None = self
+            while at is not None and at._path is None:
+                keys.append(at._key)
+                at = at._parent
+            keys.reverse()
+            known = at._path if at is not None and at._path is not None else []
+            self._path = [*known, *keys]
+        return self._path
+
+    @property
+    def mpath(self) -> list[str]:
+        if self._mpath is None:
+            steps: list[str] = []
+            at: Position | None = self
+            while at is not None and at._mpath is None:
+                if at._mstep is not None:
+                    steps.append(at._mstep)
+                at = at._parent
+            steps.reverse()
+            known = at._mpath if at is not None and at._mpath is not None else []
+            self._mpath = [*known, *steps]
+        return self._mpath
+
+    @property
+    def lookup(self) -> Lookup:
+        return Lookup(self.mpath, self.scopes, self.title, self.own)
 
 
 Validator = Callable[[Any, Run, Position], None]
@@ -428,9 +497,8 @@ def _compile_array(node: dict[str, Any], resolve: Resolver, strict: bool = False
             repeated = _repeated_at(value)
             if repeated != -1:
                 report(run, at, "uniqueItems", {"index": repeated})
-        mpath = [*at.lookup.mpath, "[]"]
         for index, item in enumerate(value):
-            position = Position([*at.path, index], Lookup(mpath, at.lookup.scopes), at.around)
+            position = at.child(index, "[]", at.around)
             if items is not None:
                 items(item, run, position)
             elif not isinstance(item, str):
@@ -442,7 +510,7 @@ def _compile_array(node: dict[str, Any], resolve: Resolver, strict: bool = False
 
 def _untitled(at: Position, key: str) -> Position:
     """Where a key an object has no field for sits, worded by the object's messages, without a title of its own."""
-    return Position([*at.path, key], Lookup(at.lookup.mpath, at.lookup.scopes))
+    return at.child(key, None)
 
 
 def required_keys(node: dict[str, Any], value: Any) -> dict[str, str | None]:
@@ -498,18 +566,16 @@ def _compile_object(node: dict[str, Any], resolve: Resolver, strict: bool = Fals
             if child_of(field_node, "excluded") is True:
                 continue
             # A missing key's issue is at the key, worded by the messages for that field, with its title.
-            report(run, missing_field([*at.path, key], [*at.lookup.mpath, key], at.lookup.scopes, field_node, resolve),
+            report(run, missing_field([*at.path, key], [*at.mpath, key], at.scopes, field_node, resolve),
                    "required", missing_params(key, depends_on))
-        path, lookup = at.path, at.lookup
-        mpath, scopes = lookup.mpath, lookup.scopes
         for key, child in value.items():
             property_ = compiled.get(key)
             if property_ is not None:
-                property_(child, run, Position([*path, key], Lookup([*mpath, key], scopes), value))
+                property_(child, run, at.child(key, key, value))
             elif additional is True:
                 continue
             elif compiled_additional is not None:
-                compiled_additional(child, run, Position([*path, key], Lookup([*mpath, "*"], scopes), value))
+                compiled_additional(child, run, at.child(key, "*", value))
             elif properties is not None or closed:
                 # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
                 report(run, _untitled(at, key), "additionalProperties", {"key": key})
@@ -540,7 +606,7 @@ def _compile_reference(node: dict[str, Any], resolve: Resolver) -> Validator:
     def validate(value: Any, run: Run, at: Position) -> None:
         depth = run.depth
         following = run.following
-        level = len(at.path)
+        level = at.level
         loops = depth >= MAX_REFERENCE_DEPTH
         # A walk only goes deeper into the value, so the same key at the same depth is the same value, and a
         # reference that comes back to it there never ends.
@@ -917,7 +983,7 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
             # A mutation inside the node applies last, so its claim stands.
             if issue.mutation is not None:
                 continue
-            rule, whole = _rule_of(rules, issue.path[len(at.path):], issue.code, issue.params, resolve)
+            rule, whole = _rule_of(rules, issue.path[at.level:], issue.code, issue.params, resolve)
             for index in reversed(matched):
                 if any(_sets(operation, issue, rule, whole) for operation in operations_of[index]):
                     run.issues[position] = replace(issue, mutation=mutations[index].get("key"))
@@ -1010,7 +1076,7 @@ def _compile_issues(node: dict[str, Any], rules: Validator, resolve: Resolver) -
         rules(value, run, at)
         if not isinstance(value, dict):
             return
-        found = [path[len(at.path):] for path in run.shapes[before:]]
+        found = [path[at.level:] for path in run.shapes[before:]]
         reader = input_reader(value)
         for index, entry in enumerate(entries):
             if any(is_at_or_inside(path, wait) for path in found for wait in waits[index]):
@@ -1021,18 +1087,18 @@ def _compile_issues(node: dict[str, Any], rules: Validator, resolve: Resolver) -
             parts = waits[index][0]
             if run.reading is not None and run.reading.excludes(node, parts, value):
                 continue
-            scopes = list(at.lookup.scopes)
+            scopes = list(at.scopes)
             field_node: Any = node
             held: Any = value
             for depth, part in enumerate(parts):
                 field_node = child_of((resolve_node(field_node, resolve, held) or {}).get("properties"), part)
                 held = child_of(held, part)
-                own_scopes(field_node, len(at.lookup.mpath) + depth + 1, resolve, scopes)
-            title = title_of(field_node, resolve) if parts else at.lookup.title
+                own_scopes(field_node, at.mlen + depth + 1, resolve, scopes)
+            title = title_of(field_node, resolve) if parts else at.title
             # The entry's own params, read only now that it reports, never over refine or title.
             entry_params = entry.get("params")
             params = _entry_params(entry_params, value, run.read) if isinstance(entry_params, dict) else {}
-            report(run, Position([*at.path, *parts], Lookup([*at.lookup.mpath, *parts], scopes, title,
+            report(run, Position([*at.path, *parts], Lookup([*at.mpath, *parts], scopes, title,
                                                               entry.get("message"))),
                    "refine", {**params, "refine": entry.get("key")})
 
@@ -1106,9 +1172,8 @@ def compile_node(node: Any, resolve: Resolver) -> Validator:
         return rules
 
     def validate(value: Any, run: Run, at: Position) -> None:
-        scopes = [*at.lookup.scopes, Scope(messages, len(at.lookup.mpath))] if messages is not None else at.lookup.scopes
+        scopes = [*at.scopes, Scope(messages, at.mlen)] if messages is not None else at.scopes
         # A reference's own title wins over the title of the schema it references.
-        lookup = Lookup(at.lookup.mpath, scopes, at.lookup.title if at.lookup.title is not None else title, at.lookup.own)
-        rules(value, run, Position(at.path, lookup, at.around))
+        rules(value, run, at.with_lookup(scopes, at.title if at.title is not None else title))
 
     return validate
