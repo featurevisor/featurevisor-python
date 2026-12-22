@@ -439,6 +439,48 @@ class RoundTwoTests(unittest.TestCase):
         handle = s.get("s", refine=[Refinement("unique", lambda value, info: True, "rows[].email", reads=["rows[].email"])])
         self.assertEqual(handle.dependents("rows.2.email"), ["rows[].email"])
 
+    def test_a_fields_handle_runs_a_check_that_reads_only_inside_the_field(self) -> None:
+        from featurevisor.schemas import Refinement
+        rows = {"type": "array", "items": {"type": "object", "properties": {"primary": {"type": "boolean"}}}}
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"contact": {"type": "string"},
+                                                                       "emergencyContacts": rows}}}
+        _f, s = schemas_for(schemas)
+        handle = s.get("s", refine=[
+            Refinement("onePrimary", lambda value, info: len([row for row in value if row.get("primary")]) == 1,
+                       "emergencyContacts", reads=["emergencyContacts[].primary"]),
+            Refinement("rowFits", lambda value, info: value.get("primary") is not None, "emergencyContacts[]",
+                       reads=["emergencyContacts[].primary"]),
+            Refinement("needsContact", lambda value, info: False, "emergencyContacts", reads=["contact"]),
+        ])
+        field = handle.field("emergencyContacts")
+        self.assertEqual([issue.code for issue in field.validate([{"primary": True}, {"primary": True}]).issues],
+                         ["refine"])
+        self.assertTrue(field.validate([{"primary": True}]).valid)
+        # A row's handle does not hold the other rows that a read of [] names, so it runs none of them.
+        self.assertTrue(handle.field("emergencyContacts.1").validate({}).valid)
+
+    def test_dependents_of_a_change_include_what_reads_around_and_inside_it(self) -> None:
+        from featurevisor.schemas import Refinement
+        group = {"type": "object", "properties": {"sms": {"type": "boolean"}, "phone": {"type": "string"}}}
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {
+            "total": {"type": "string"}, "summary": {"type": "string"},
+            "lines": {"type": "array", "items": {"type": "object", "properties": {"qty": {"type": "number"}}}},
+            "notifications": group,
+            "invites": {"type": "array", "items": {"type": "object", "properties": {
+                "name": {"type": "string"}, "email": {"type": "string"}}}}}}}
+        _f, s = schemas_for(schemas)
+        handle = s.get("s", refine=[
+            Refinement("sums", lambda value, info: True, "total", reads=["lines"]),
+            Refinement("unique", lambda value, info: True, "invites[].email", reads=["invites[].email"]),
+            Refinement("fits", lambda value, info: True, "summary", reads=["invites[].email"]),
+        ])
+        # A check that reads lines is a dependent of what is inside them.
+        self.assertEqual(handle.dependents("lines.0.qty"), ["total"])
+        # The unique email check names every row, so it stays for a row and goes for the list.
+        self.assertEqual(handle.dependents("invites"), ["summary"])
+        self.assertEqual(handle.dependents("invites.0"), ["invites[].email", "summary"])
+        self.assertEqual(handle.dependents("nothing.here"), [])
+
     def test_subscribe_follows_the_version_and_a_context_change(self) -> None:
         schemas = {"s": {"hash": "h", "type": "object", "properties": {"n": {"type": "string", "maxLength": 10}},
                          "mutations": [{"key": "paying", "conditions": "paying", "operations": [

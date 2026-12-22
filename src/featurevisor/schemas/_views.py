@@ -6,6 +6,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Sequence
 
+from ._derived import takes_null
 from ._engine import (Matcher, Resolver, condition_tree, has_mutations, inputs_of, matching_mutations, reads_outside, required_keys,
                       sole_branch)
 from ._json import ABSENT, key_of, same
@@ -632,6 +633,9 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
     entries: list[tuple[list[str], str]] = []
     # The fields whose exclusion a field decides, by that field.
     hides: list[tuple[str, str]] = []
+    # The places whose `required` a mutation writes, and those it writes whole, which can change what an object
+    # always requires.
+    rewritten: list[str] = []
 
     def add(read: str, target: str) -> None:
         if not target or target == read:
@@ -656,6 +660,8 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
             fields = _changed_fields(operation, written, listed, resolve)
             # A field written whole is excluded, or not, as what is written says.
             excludes = not written.rest or child_of(written.part, "excluded") is not ABSENT
+            if not written.rest or written.rest[0] == "required":
+                rewritten.append(_placed(at, written.at))
 
             def changed(path: str, fields: list[str] = fields, excludes: bool = excludes) -> None:
                 for changed_field in fields:
@@ -748,7 +754,11 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
             return
         for child, name, many in _children(current):
             path = _child_at(at, name, many)
-            if name and holds_object_field(child):
+            # An object the parent always requires is there whatever its fields hold, so they decide nothing
+            # about it, unless a mutation can change what the parent requires.
+            always = (isinstance(current.get("required"), list) and name in current["required"]
+                      and at not in rewritten and not takes_null(child, resolve))
+            if name and not always and holds_object_field(child):
                 fields = [join_key(path, field_name) for field_name in own_fields(child, seen, [])]
                 found: list[str] = []
                 inside(child, path, seen, found)

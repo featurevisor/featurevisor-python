@@ -189,3 +189,14 @@ def matches_steps(path: Sequence[Any], steps: Sequence[Step]) -> bool:
 
 def steps_of(path: Sequence[Any]) -> list[Step]:
     return [Step("index", index=part) if isinstance(part, int) else Step("key", key=str(part)) for part in path]
+
+
+def same_step(step: Step, other: Step | None) -> bool:
+    """Whether two steps are the same: the same key, the same index, or [] with [] (or * with *)."""
+    return (other is not None and step.kind == other.kind and (step.kind != "key" or step.key == other.key)
+            and (step.kind != "index" or step.index == other.index))
+
+
+def starts_with(steps: Sequence[Step], start: Sequence[Step]) -> bool:
+    """Whether steps start with the given ones, each the same."""
+    return all(same_step(step, steps[at] if at < len(steps) else None) for at, step in enumerate(start))

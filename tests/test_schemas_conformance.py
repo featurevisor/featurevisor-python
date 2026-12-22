@@ -326,6 +326,13 @@ class BuiltDatafileTests(unittest.TestCase):
                     self.assertEqual([canonical(issue.to_dict()) for issue in handle.validate(case["value"]).issues],
                                      [canonical(issue) for issue in case["issues"]])
 
+    def test_lists_the_dependents_of_a_change_by_the_value(self) -> None:
+        section = self.expected["byValue"]
+        s = create_schemas(create_featurevisor({"datafile": section["datafile"], "logLevel": "fatal"}))
+        for case in section["dependents"]:
+            with self.subTest(schema=case["schema"], path=case["path"]):
+                self.assertEqual(sorted(s.get(case["schema"]).dependents(case["path"])), sorted(case["dependents"]))
+
     def test_starts_by_the_value(self) -> None:
         section = self.expected["byValue"]
         s = create_schemas(create_featurevisor({"datafile": section["datafile"], "logLevel": "fatal"}))

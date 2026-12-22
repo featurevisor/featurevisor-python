@@ -17,7 +17,7 @@ from ._form_data import FormReading, FormWalk, entries_of, read_form_data
 from ._json import ABSENT, is_same, plain, same, text_of
 from ._messages import Lookup, Sources, form_messages
 from ._nodes import MAX_REFERENCE_DEPTH, annotations_of, child_of, title_of
-from ._paths import (ITEMS, Step, format_steps, is_at_or_inside, matches_steps, parse_path, reads_as_key, steps_of)
+from ._paths import (ITEMS, Step, format_steps, is_at_or_inside, matches_steps, parse_path, reads_as_key, starts_with, steps_of)
 from ._reading import reading_of
 from ._store import Location, Scope, Walk, locate
 from ._types import (CheckInfo, FieldConstraints, MessageInfo, OptionSource, SchemaProgress, SchemaIssue, SchemaOption,
@@ -639,12 +639,17 @@ class SchemaHandle:
             if not self._steps:
                 checks.append(_Check(key, message, kind, path, owner_steps, parsed_reads, run))
                 return
-            # A field's handle carries the checks at or inside it. One that reads other
-            # fields needs the whole input, which only a view from the schema's root holds.
-            if (parsed_reads and not self._in_root_view()) or len(owner_steps) < len(self._steps):
+            # A field's handle carries the checks at or inside it. One that reads other fields needs the whole
+            # input, which only a view from the schema's root holds, unless it reads only inside the field,
+            # where the issues it is matched against are.
+            whole = self._in_root_view()
+            if len(owner_steps) < len(self._steps):
+                return
+            if not whole and not all(starts_with(read, self._steps) for read in parsed_reads):
                 return
             if all(_reaches(owner_steps[index], own) for index, own in enumerate(self._steps)):
-                checks.append(_Check(key, message, kind, path, owner_steps[len(self._steps):], parsed_reads, run))
+                inside = parsed_reads if whole else [read[len(self._steps):] for read in parsed_reads]
+                checks.append(_Check(key, message, kind, path, owner_steps[len(self._steps):], inside, run))
 
         for source in self._options.get("option_sources") or ():
             if source.lookup is not None:
@@ -887,15 +892,47 @@ class SchemaHandle:
         items.2.room, gives that row's fields, items.2.price."""
         index = self._derive("dependents", lambda _described: dependents_of(self._written(), self._store), None,
                              describes=False)
-        read, indexes = canonical_read(parse_path(path))
+        own = parse_path(path)
+        read, indexes = canonical_read(own)
         found = [place_indexes(dependent, read, indexes) for dependent in (index.get(read, []) if index is not None else [])]
         # What a check in code or an option source reads makes its field one to validate again. A check reads
         # every row its reads name, so its field stays every row's, and one that reads its own field across
         # rows, such as a unique email, makes the other rows' fields dependents.
-        for each, target in self._check_reads():
-            if each == read and (target != read or "[]" in target) and target not in found:
+        checks = self._check_reads()
+        for each, target in checks:
+            if each == read and (target != read or "[]" in target):
                 found.append(target)
-        return found
+        # A change here changes everything inside it, so what reads a field inside is a dependent too,
+        # except the fields at or inside this one, which validating it covers.
+        canonical = parse_path(read)
+
+        def within(inner: str) -> bool:
+            return (len(inner) > len(read) and inner.startswith(read) and inner[len(read)] in ".["
+                    and starts_with(parse_path(inner), canonical))
+
+        def outside(dependent: str) -> bool:
+            return not starts_with(parse_path(dependent), own)
+
+        # A change inside what a rule reads changes what it reads, so what reads around this field is a
+        # dependent too, the nearest first and never the whole value. Only the prefixes are looked up.
+        around: list[str] = []
+        for length in range(len(own) - 1, 0, -1):
+            key = canonical_read(own[:length])[0]
+            if index is not None:
+                around.extend(place_indexes(dependent, key, indexes) for dependent in index.get(key, []))
+            around.extend(target for each, target in checks
+                          if each == key and (target != key or "[]" in target))
+        inner: list[str] = []
+        if index is not None:
+            for key, dependents in index.items():
+                if within(key):
+                    inner.extend(place_indexes(dependent, key, indexes) for dependent in dependents)
+        inner.extend(target for each, target in checks if within(each) and (target != each or "[]" in target))
+        listed: list[str] = []
+        for dependent in [*found, *(each for each in around if outside(each)), *(each for each in inner if outside(each))]:
+            if dependent not in listed:
+                listed.append(dependent)
+        return listed
 
     @property
     def progress(self) -> SchemaProgress:
