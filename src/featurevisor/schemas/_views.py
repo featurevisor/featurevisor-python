@@ -215,6 +215,13 @@ def reads_values(node: Any, resolve: Resolver) -> bool:
     return some_node(node, resolve, _holds_reads)
 
 
+def varies(node: Any, resolve: Resolver) -> bool:
+    """Whether a node's rules can differ by the value at it, at any depth and through references: through a
+    mutation, which reads the value, or variants, which one field of it tells apart."""
+    return some_node(node, resolve, lambda each: bool(each.get("mutations")) and isinstance(each["mutations"], list)
+                     or variants_of(each, resolve) is not None)
+
+
 def follows_context(node: Any, resolve: Resolver) -> bool:
     """Whether a node's answers follow the context, at any depth and through references: through what its
     keywords read, or through a condition of its mutations or issues that reads more than the value validated."""

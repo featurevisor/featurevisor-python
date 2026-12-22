@@ -130,7 +130,8 @@ def plain(value: Any, depth: int = 0) -> Any:
             return value
         return [plain(item, depth + 1) for item in value]
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return plain(dataclasses.asdict(value), depth + 1)
+        # Its fields one by one, since asdict walks as deep as the value goes.
+        return {field.name: plain(getattr(value, field.name), depth + 1) for field in dataclasses.fields(value)}
     dump = getattr(value, "model_dump", None)
     if callable(dump):
         return plain(dump(mode="json"), depth + 1)
@@ -175,8 +176,6 @@ def number_text(value: Any) -> str:
         return "Infinity" if number > 0 else "-Infinity"
     if number == 0:
         return "0"
-    if isinstance(value, int) and abs(value) < 1e21:
-        return str(value)
     magnitude = abs(number)
     if magnitude >= 1e21 or magnitude < 1e-6:
         mantissa, exponent = repr(number).split("e") if "e" in repr(number) else (f"{number:e}".split("e"))
@@ -185,7 +184,8 @@ def number_text(value: Any) -> str:
         sign = "-" if exponent.startswith("-") else "+"
         return f"{mantissa}e{sign}{int(exponent.lstrip('+-') or '0')}"
     if number.is_integer():
-        return str(int(number))
+        # Past 2^53 the shortest digits that name the double, then zeros, as JavaScript writes it.
+        return str(int(number)) if magnitude < 2.0**53 else format(Decimal(repr(number)), "f").removesuffix(".0")
     text = repr(number)
     if "e" in text:
         # Positional digits of the shortest round trip text, as JavaScript writes 0.000012345678901234567.

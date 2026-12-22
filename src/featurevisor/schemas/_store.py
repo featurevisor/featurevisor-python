@@ -19,10 +19,11 @@ from ._patterns import compile_pattern
 from ._paths import Step
 from ._reading import reads_input
 from ._variants import variant_for, variant_with
-from ._views import Adjust, always_changes, follows_context, reads_values
+from ._views import Adjust, always_changes, follows_context, reads_values, varies
 
 SECTION = "schemas"
 NAME = "@featurevisor/schemas"
+_MAX_REPORTED = 1024
 CONTEXT_EVENTS = ("context_set", "sticky_features_set", "sticky_variables_set")
 
 # Featurevisor instances whose schemas module holds the package's name, which only one module on an instance can.
@@ -169,6 +170,11 @@ class Store:
         """Whether a schema has mutations that always apply, which a handle outside a view describes it with."""
         return self._fact("always", key, always_changes)
 
+    def varies(self, key: str) -> bool:
+        """Whether what a schema says of a value can differ from one value to the next, such as one row of a list
+        and another, through its mutations or its variants."""
+        return self._fact("varies", key, varies)
+
     def follows_context(self, key: str) -> bool:
         """Whether what a schema says or accepts follows the context, through what its rules read."""
         return self._fact("context", key, follows_context)
@@ -273,6 +279,9 @@ class Store:
                 self._reported.clear()
             if key in self._reported:
                 return False
+            # Keys a request names can be anything, so what is remembered is bounded, and told again past it.
+            if len(self._reported) >= _MAX_REPORTED:
+                self._reported.clear()
             self._reported.add(key)
             return True
 
@@ -310,8 +319,8 @@ class Store:
             message = (f"Keyword {keyword} of schema {name} reads {read}, whose value it cannot use, so the values it "
                        "applies to fail closed.")
         else:
-            message = (f"Schema {name} fails the value closed, since the value is nested more than "
-                       f"{MAX_REFERENCE_DEPTH} references deep.")
+            message = (f"Schema {name} fails the value closed, since its references nest more than "
+                       f"{MAX_REFERENCE_DEPTH} deep in the value, or come back to it at the same value.")
         if pattern is not None:
             details: dict[str, Any] = {"pattern": pattern}
         elif check is not None:

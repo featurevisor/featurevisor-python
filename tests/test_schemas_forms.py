@@ -1,12 +1,15 @@
 import json
 import math
 import unittest
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, parse_qsl
 
 from featurevisor import create_featurevisor
 from featurevisor.schemas import Refinement, create_schemas, order_issues
+
+ROOT = Path(__file__).resolve().parents[1]
 
 READING = {
     "profile": {"hash": "p1", "type": "object", "required": ["name"], "properties": {
@@ -203,6 +206,57 @@ class ReadingTests(unittest.TestCase):
         self.assertTrue(s.is_valid("day", "2026-02-28"))
         self.assertEqual([issue.code for issue in s.validate("mail", "a@b.co").issues], ["refineError"])
         self.assertEqual(diagnostics, ["schema_keyword_unsupported"])
+
+
+class RequestTests(unittest.TestCase):
+    """What a request can name, which is bounded."""
+
+    def test_paths_lose_one_quote_at_each_end_and_no_more(self) -> None:
+        built = json.loads((ROOT / "conformance" / "schemas-datafile.json").read_text())
+        f = create_featurevisor({"datafile": built["datafile"], "logLevel": "fatal"})
+        s = create_schemas(f)
+        for case in built["paths"]:
+            with self.subTest(case["field"]):
+                handle = s.get(case["schema"]).field(case["field"])
+                self.assertEqual((handle.path, handle.name), (case["path"], case["name"]))
+
+    def test_what_is_kept_for_what_a_request_names_is_bounded(self) -> None:
+        _, s = instance(FORM)
+        for index in range(3000):
+            s.validate(f"missing {index}", {})
+            s._store._once(f"key {index}")
+        self.assertLessEqual(len(s._store._reported), 1024)
+        handle = s.get("signup")
+        for index in range(3000):
+            handle.field(f"guests.{index}.name")
+        self.assertLessEqual(len(handle._handles), 1024)
+        issues = [issue for index in range(2000) for issue in s.validate(
+            "signup", {"guests": [{} for _ in range(1)]}).issues]
+        self.assertEqual(len(order_issues(issues, handle)), len(issues))
+
+    def test_many_values_under_one_name_stay_linear(self) -> None:
+        _, s = instance(FORM)
+        data = [("guests[].name", "x")] * 20000
+        self.assertEqual(len(s.get("signup").from_form_data(data)["guests"]), 20000)
+
+    def test_a_dataclass_that_holds_itself_and_a_decimal_are_values_the_rules_name(self) -> None:
+        from decimal import Decimal
+
+        _, s = instance({"any": {"hash": "a", "type": "object"}, "number": {"hash": "n", "type": "number"}})
+
+        @dataclass
+        class Node:
+            child: object = None
+
+        node = Node()
+        node.child = node
+        self.assertFalse(s.validate("any", node).valid)
+        self.assertEqual([issue.params["received"] for issue in s.validate("number", Decimal("1.5")).issues],
+                         ["decimal"])
+
+    def test_a_number_in_a_message_is_the_double(self) -> None:
+        _, s = instance({"n": {"hash": "n", "type": "integer", "maximum": 5}})
+        self.assertIn("(got 9007199254740992)", s.validate("n", 9007199254740993).issues[0].message)
 
 
 class FormTests(unittest.TestCase):

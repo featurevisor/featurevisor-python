@@ -27,6 +27,8 @@ New:
 - A handle has `excluded`, `payload`, `progress`, `dependents`, `version`, `hash`, `starting_values` and `from_form_data`, to render a form, show what is left, validate again at the right time, start a form from a saved record and read what a browser posts, as pairs from `parse_qsl` or a mapping from `parse_qs`. `order_issues` puts issues in the order of the form.
 - Schema specs take `stickyFeatures`, `stickyVariables` and `expectedConstraints`.
 - `progress` lists an object's fields in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold by name, and a `required` issue brought by several keys names the first by name, in order of code points, as in every SDK.
+- A reference that comes back to its schema at the same value fails closed at once with `refineError` and `schema_reference_depth`, so branches that each lead back cannot multiply. A listed `const` or `enum` value is checked against every `format`. A path's quotes in brackets lose one at each end, as in JavaScript. What a schema remembers of what a request names is bounded, at 1,024 entries.
+- `starting_values` of a long list is linear, since a list whose rows nothing tells apart is described once.
 - No schema or value runs Python out of stack: walks that take steps without going into the value are counted, a list is checked for repeats in one pass, and two values nested more than 1,024 levels deep are the same.
 
 ## 4.3.0

@@ -227,7 +227,8 @@ class SchemasTests(unittest.TestCase):
         s = create_schemas(self.f)
         self.assertTrue(s.is_valid("list", ["a", ["b", ["c"]]]))
         self.assertEqual([issue.code for issue in s.validate("list", [1]).issues], ["oneOf"])
-        self.assertTrue(s.is_valid("tree", "a"))
+        # A branch that leads back to the schema at the same value fails at once, so a string is taken twice.
+        self.assertEqual([issue.params for issue in s.validate("tree", "a").issues], [{"matches": 2}])
         self.assertEqual([issue.code for issue in s.validate("tree", 1).issues], ["oneOf"])
         self.assertEqual(self.diagnostics.count("schema_reference_depth"), 1)
 

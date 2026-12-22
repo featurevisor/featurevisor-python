@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 # How often defaults are read again under what they gave. Two that depend on each other never settle.
 _MAX_STARTING_ROUNDS = 10
 _NO_PROGRESS = Progress()
+# How many field handles a handle keeps for the paths asked of it.
+_MAX_FIELD_HANDLES = 1024
 
 
 def _copied(value: Any) -> Any:
@@ -560,6 +562,9 @@ class SchemaHandle:
         with self._lock:
             found = self._handles.get(handle_id)
             if found is None:
+                # A long lived handle can be asked for any row a request names, so what it keeps is bounded.
+                if len(self._handles) >= _MAX_FIELD_HANDLES:
+                    self._handles.clear()
                 found = SchemaHandle(self._schemas, self.key, self._options, [*self._steps, *more()], self._view)
                 self._handles[handle_id] = found
             return found
@@ -736,7 +741,8 @@ class SchemaHandle:
             return self.with_input(None if values is ABSENT else values, context)._start(record, above)
 
         values = start(record)
-        for _ in range(1, _MAX_STARTING_ROUNDS):
+        # Defaults only follow what other fields start with through mutations and variants.
+        for _ in range(1, _MAX_STARTING_ROUNDS if self._store.varies(self.key) else 1):
             following = start(values)
             if following is values or same(following, values):
                 break
@@ -764,7 +770,9 @@ class SchemaHandle:
             return ABSENT
         render_as = self.render_as
         if render_as == "list" and isinstance(given, list):
-            return [row if row is None else self.field(str(index))._start(row, above, written)
+            # Every row is described alike unless its own values change what it is, so one handle serves them all.
+            alike = None if self._store.varies(self.key) else self.field("[]")
+            return [row if row is None else (alike or self.field(str(index)))._start(row, above, written)
                     for index, row in enumerate(given)]
         if render_as != "object" or (given is not ABSENT and not isinstance(given, dict)):
             return given

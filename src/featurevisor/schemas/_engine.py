@@ -63,10 +63,12 @@ class Run:
     """The paths of the issues of shape found so far, which hold back the issues entries that read them."""
     depth: int = 0
     """How many references the walk follows at this point, which only a value nested as deep can need."""
+    following: list[Any] = field(default_factory=list)
+    """The references being followed, each by its schema and the depth in the value it was followed at."""
 
     def trial_run(self) -> Run:
         return Run(self.schema, self.sources, self.translate, self.match, self.read, self.reading, trial=True,
-                   depth=self.depth)
+                   depth=self.depth, following=self.following)
 
 
 @dataclass
@@ -236,12 +238,16 @@ def _compile_one_of(node: dict[str, Any], resolve: Resolver) -> Validator:
     # The nodes the branches resolved to when the kinds were last worked out, and the branch that takes each kind
     # of value when no two branches take the same kind, otherwise None.
     cached: tuple[list[dict[str, Any] | None], dict[str, int] | None] | None = None
+    fixed = all(not (isinstance(branch, dict) and "schema" in branch) for branch in branch_nodes)
 
     def kinds_now() -> dict[str, int] | None:
         """Read each time, since a branch's reference can resolve to another schema, and kept until it does."""
         nonlocal cached
-        nodes = [resolve_node(branch, resolve) for branch in branch_nodes]
         current = cached
+        # Branches written in place lead nowhere else, so what they take is worked out once.
+        if current is not None and fixed:
+            return current[1]
+        nodes = [resolve_node(branch, resolve) for branch in branch_nodes]
         if current is not None and all(a is b for a, b in zip(current[0], nodes)):
             return current[1]
         # Disjoint when every branch can say what it takes and no kind repeats across them.
@@ -533,7 +539,16 @@ def _compile_reference(node: dict[str, Any], resolve: Resolver) -> Validator:
 
     def validate(value: Any, run: Run, at: Position) -> None:
         depth = run.depth
-        if depth >= MAX_REFERENCE_DEPTH:
+        following = run.following
+        level = len(at.path)
+        loops = depth >= MAX_REFERENCE_DEPTH
+        # A walk only goes deeper into the value, so the same key at the same depth is the same value, and a
+        # reference that comes back to it there never ends.
+        for index in range(len(following) - 2, -1, -2):
+            if loops:
+                break
+            loops = following[index] == key and following[index + 1] == level
+        if loops:
             _too_deep(run, at, resolve)
             return
         target = reference_of(node, resolve)
@@ -541,10 +556,12 @@ def _compile_reference(node: dict[str, Any], resolve: Resolver) -> Validator:
             report(run, at, "schemaNotFound", {"schema": key})
             return
         run.depth = depth + 1
+        following.extend((key, level))
         try:
             resolve.compile(target)(value, run, at)
         finally:
             run.depth = depth
+            del following[-2:]
 
     return validate
 
@@ -557,8 +574,8 @@ def _compile_rules(node: dict[str, Any], resolve: Resolver) -> Validator:
     of_type = _compile_typed(node, resolve)
     # Without a frame of its own, so a value nested deep does not take one for each node.
     own: Validator = partial(of_type, rules=node)
-    # A listed timestamp must still be one, so its typed rules run after the value matches.
-    typed = own if node.get("format") == "date-time" else None
+    # A listed date, timestamp or version must still be one, so its typed rules run after the value matches.
+    typed = own if "format" in node else None
     if "const" in node:
         constant = node["const"]
 

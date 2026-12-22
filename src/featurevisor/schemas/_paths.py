@@ -39,6 +39,15 @@ def _step(text: str, key: str | None = None) -> Step:
     return Step("key", key=text if key is None else key)
 
 
+def _unquoted(text: str) -> str:
+    """Text without one quote at each end, and no more, as JavaScript's replace of /^["']|["']$/ does."""
+    if text[:1] in ('"', "'"):
+        text = text[1:]
+    if text[-1:] in ('"', "'"):
+        text = text[:-1]
+    return text
+
+
 def reads_as_key(key: str) -> bool:
     """Whether parse_path reads a key as itself, so field(key) and an object's own field are the same handle."""
     return key != "" and not any(character in key for character in ".[]") and _step(key).kind == "key"
@@ -63,7 +72,7 @@ def parse_path(path: str) -> list[Step]:
             end = path.find("]", index)
             inside = path[index + 1:] if end == -1 else path[index + 1:end]
             # Classified before the quotes come off, so ["0"] stays the key 0.
-            steps.append(ITEMS if inside == "" else _step(inside, inside.strip("\"'")))
+            steps.append(ITEMS if inside == "" else _step(inside, _unquoted(inside)))
             index = len(path) if end == -1 else end + 1
         else:
             key += character

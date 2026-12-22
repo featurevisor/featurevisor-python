@@ -66,12 +66,13 @@ def order_issues(issues: Sequence[T], handle: Any) -> list[T]:
     index, with a key the schema does not describe after those it does. Give it the handle with_input makes for
     the value, when mutations or a choice bring some of the fields. Issues at one place keep the order they came
     in. Validation itself promises no order, since each platform walks a value in its own."""
-    names: dict[int, tuple[Any, list[str]]] = {}
+    # Each handle's fields once, whatever number of issues ask for them.
+    listed: dict[int, tuple[Any, list[Any]]] = {}
 
-    def names_of(at: Any) -> list[str]:
-        known = names.get(id(at))
+    def fields_of(at: Any) -> list[Any]:
+        known = listed.get(id(at))
         if known is None:
-            known = names[id(at)] = (at, [each.name for each in at.fields])
+            known = listed[id(at)] = (at, list(at.fields))
         return known[1]
 
     def rank_of(issue: Any) -> list[int]:
@@ -82,15 +83,15 @@ def order_issues(issues: Sequence[T], handle: Any) -> list[T]:
                 rank.append(step)
                 at = at.field(str(step)) if at is not None else None
                 continue
-            listed = names_of(at) if at is not None else []
-            position = listed.index(step) if step in listed else -1
+            fields = fields_of(at) if at is not None else []
+            position = next((index for index, each in enumerate(fields) if each.name == step), -1)
             if position == -1:
                 # Past every field the schema describes, and nothing below it is ordered.
                 rank.append(_LAST)
                 at = None
             else:
                 rank.append(position)
-                at = at.fields[position]
+                at = fields[position]
         return rank
 
     return [issue for _rank, _index, issue in sorted(

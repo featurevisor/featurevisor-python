@@ -111,7 +111,7 @@ class ReleaseReviewTests(unittest.TestCase):
         self.assertEqual([i.code for i in result.issues], ["refineError"])
         self.assertEqual(diagnostics[0]["code"], "schema_reference_depth")
         self.assertEqual(diagnostics[0]["message"],
-                         'Schema "node" fails the value closed, since the value is nested more than 128 references deep.')
+                         'Schema "node" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.')
 
     def test_a_check_that_raises_reports_once_per_schema_and_check_and_revision(self) -> None:
         def broken(value, info):

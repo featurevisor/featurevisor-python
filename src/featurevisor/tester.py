@@ -354,7 +354,8 @@ def _constraints_at(view: Any, path: Any) -> dict[str, Any]:
     if not isinstance(path, list):
         raise ValueError(f"A `path` in expectedConstraints is a list, such as [address, city], not {_compact_json(path)}.")
     if not path:
-        return _constraints_named(view.constraints)
+        # The value itself, which an object's constraints, listed by field, are not about.
+        return {} if view.render_as == "object" else _constraints_named(view.constraints)
     last = path[-1]
     if isinstance(last, int) and not isinstance(last, bool):
         return {}
@@ -385,9 +386,11 @@ def _constraint_differences(expected: list[Any], found: list[dict[str, Any]]) ->
         if not isinstance(wanted, dict):
             continue
         actual = found[index] if index < len(found) else {}
-        for member, want in wanted.items():
-            if member == "path":
+        # In one order, whatever order the spec wrote them in, so every runner says the same.
+        for member in _CONSTRAINT_ORDER:
+            if member not in wanted:
                 continue
+            want = wanted[member]
             got = actual.get(member, False if member == "required" else _UNDEFINED)
             if got is _UNDEFINED or not same(got, want):
                 lines.append(f"       {_compact_json(wanted.get('path'))} {member}: expected {_compact_json(want)}, "
@@ -396,6 +399,8 @@ def _constraint_differences(expected: list[Any], found: list[dict[str, Any]]) ->
 
 
 _UNDEFINED = object()
+# The constraints a spec can expect, in the order a failure lists them.
+_CONSTRAINT_ORDER = ("required", "minLength", "maxLength", "min", "max", "step", "multiple")
 
 
 def _describe_issue(issue: Any) -> dict[str, Any]:
