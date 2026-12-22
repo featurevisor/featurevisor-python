@@ -1173,13 +1173,13 @@ Schema patterns are JavaScript regular expressions with the `u` flag, and they m
 
 A rule that cannot be applied fails the values it applies to with a `refineError` issue, and says why once in a diagnostic, so nothing passes that was never checked:
 
-| What cannot be applied                                              | Diagnostic                                          |
-| ------------------------------------------------------------------- | --------------------------------------------------- |
-| A key or a `format` written for a newer release                     | `schema_keyword_unsupported`                        |
-| A limit that reads a value nobody has, or one it cannot use         | `schema_read_missing` or `schema_read_invalid`      |
-| A mutation whose operations cannot be applied                       | `schema_mutation_error`                             |
-| A check or a lookup that raises                                     | `schema_check_error`                                |
-| References nested more than 128 deep, or a loop at one value        | `schema_reference_depth`                            |
+| What cannot be applied                                       | Diagnostic                                     |
+| ------------------------------------------------------------ | ---------------------------------------------- |
+| A key or a `format` written for a newer release              | `schema_keyword_unsupported`                   |
+| A limit that reads a value nobody has, or one it cannot use  | `schema_read_missing` or `schema_read_invalid` |
+| A mutation whose operations cannot be applied                | `schema_mutation_error`                        |
+| A check or a lookup that raises                              | `schema_check_error`                           |
+| References nested more than 128 deep, or a loop at one value | `schema_reference_depth`                       |
 
 Validation follows at most 128 references inside one another, which limits how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. Each diagnostic is reported once for each datafile set, and again for the next one.
 
