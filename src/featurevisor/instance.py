@@ -1023,12 +1023,29 @@ class Featurevisor:
                     })
                     return False
 
+            def read(source):
+                nonlocal failure
+                if failure is not None:
+                    raise failure
+                try:
+                    return self._read(source, evaluated)
+                except Exception as error:
+                    # As a condition that fails: it fails the whole of evaluate, and only itself in read.
+                    if strict:
+                        failure = error
+                        raise
+                    self.report_diagnostic({
+                        "level": "error", "code": "evaluation_error", "message": "read failed",
+                        "originalError": error, "details": identity,
+                    })
+                    return MISSING
+
             if not strict:
-                return callback(PackageEvaluationScope(evaluated.get("context"), match))
+                return callback(PackageEvaluationScope(evaluated.get("context"), match, read))
 
             evaluation: dict[str, Any]
             try:
-                answer = callback(PackageEvaluationScope(evaluated.get("context"), match)) if failure is None else None
+                answer = callback(PackageEvaluationScope(evaluated.get("context"), match, read)) if failure is None else None
                 # A failure, a module's or a condition's, fails the answer whatever the callback did with it.
                 if failure is not None:
                     raise failure

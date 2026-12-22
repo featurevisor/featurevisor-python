@@ -18,7 +18,7 @@ class ConditionsTodayConformanceTests(unittest.TestCase):
     with a literal value keep these answers."""
 
     def test_fixture_version(self) -> None:
-        self.assertEqual(FIXTURE["version"], 1)
+        self.assertEqual(FIXTURE["version"], 2)
         self.assertEqual(len(FIXTURE["cases"]), 168)
 
     def test_every_case_through_the_condition_matcher(self) -> None:

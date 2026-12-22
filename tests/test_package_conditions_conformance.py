@@ -15,7 +15,7 @@ class PackageConditionsConformanceTests(unittest.TestCase):
 
     def test_fixture_version(self) -> None:
         self.assertEqual(FIXTURE["kind"], "featurevisor.sdk-package-conditions")
-        self.assertEqual(FIXTURE["schemaVersion"], 2)
+        self.assertEqual(FIXTURE["schemaVersion"], 3)
         self.assertTrue(FIXTURE["cases"])
 
     def test_every_case(self) -> None:
@@ -33,6 +33,22 @@ class PackageConditionsConformanceTests(unittest.TestCase):
             for form, conditions in forms:
                 with self.subTest(case=case["name"], form=form):
                     self.check(case, conditions)
+
+    def test_every_read(self) -> None:
+        self.assertTrue(FIXTURE["reads"])
+        for case in FIXTURE["reads"]:
+            with self.subTest(case=case["name"]):
+                f, _, _, others, api = self.create(case)
+                # Twice, so a cached answer is the answer.
+                for _ in range(2):
+                    others.clear()
+                    answer = api["read"](
+                        {"type": "schema", "key": "subject", "context": case.get("context", {})},
+                        lambda scope: scope.read(case["source"]),
+                    )
+                    self.assertEqual(answer, MISSING if case.get("missing") else case["expected"])
+                    self.assertEqual(others, [f"error {code}" for code in case.get("diagnostics", [])])
+                f.close()
 
     def create(self, case: dict):
         """An instance whose package evaluations match, with the reports and other diagnostics it collects."""
@@ -58,7 +74,7 @@ class PackageConditionsConformanceTests(unittest.TestCase):
                 "name": "context",
                 "beforeEvaluation": lambda options, added=added: {**options, "context": {**options["context"], **added}},
             })
-        api = {}
+        api: dict = {}
         f.add_module({"name": "package", "setup": lambda module_api: api.update(module_api)})
         values = case.get("input", {})
 
@@ -74,10 +90,10 @@ class PackageConditionsConformanceTests(unittest.TestCase):
                 lambda scope: scope.match_conditions(conditions, readers),
             )
 
-        return f, match, reports, others
+        return f, match, reports, others, api
 
     def check(self, case: dict, conditions) -> None:
-        f, match, reports, others = self.create(case)
+        f, match, reports, others, _ = self.create(case)
         names = ["input"] if "input" in case else []
         # Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
         for _ in range(2):
@@ -87,7 +103,7 @@ class PackageConditionsConformanceTests(unittest.TestCase):
         f.close()
 
     def check_calls(self, case: dict) -> None:
-        f, match, reports, others = self.create(case)
+        f, match, reports, others, _ = self.create(case)
         # One conditions object the package keeps and changes in place, as a package holding its own may.
         conditions = copy.deepcopy(case["conditions"])
         for index, call in enumerate(case["calls"]):

@@ -16,10 +16,11 @@ class PackageEvaluationScope:
     since its conditions answer in that one session. Separate package
     evaluations are safe from many threads."""
 
-    def __init__(self, context: Any, match: Callable[..., bool]) -> None:
+    def __init__(self, context: Any, match: Callable[..., bool], read: Callable[[dict[str, Any]], Any]) -> None:
         # A dict, unless a module's beforeEvaluation returned a context of another kind.
         self.context: Any = context
         self._match = match
+        self._read = read
 
     def match_conditions(self, conditions: Any, readers: dict[str, Callable[[str], Any]] | None = None) -> bool:
         """Answers conditions as the module API's match_conditions does, with
@@ -30,6 +31,15 @@ class PackageEvaluationScope:
         return self._match(conditions, readers)
 
     matchConditions = match_conditions
+
+    def read(self, source: dict[str, Any]) -> Any:
+        """Reads a value as a condition's valueFrom does, in the same session: an attribute
+        of the context, or a global or a feature's variable, with sticky values and
+        modules, and a path into it as a list. Answers conditions.MISSING when there is no
+        value, which a null is not. A read that fails reports evaluation_error and answers
+        MISSING in read, and raises in evaluate, which answers error whatever the callback
+        does with it."""
+        return self._read(source)
 
 
 class FeaturevisorModule:

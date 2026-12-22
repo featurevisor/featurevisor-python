@@ -169,7 +169,9 @@ def get_value_from_context(obj: Context, path: str) -> AttributeValue:
     return current
 
 
-def _to_datetime(value: Any) -> dt.datetime | None:
+def _to_datetime(value: Any, dates: bool = False) -> dt.datetime | None:
+    """A portable timestamp. With dates, as before and after read both sides, a date alone
+    such as 2026-12-24 is midnight UTC of that day."""
     if isinstance(value, dt.datetime):
         try:
             native_offset = value.utcoffset()
@@ -178,7 +180,9 @@ def _to_datetime(value: Any) -> dt.datetime | None:
         if native_offset is None or abs(native_offset) > dt.timedelta(hours=14):
             return None
         parsed = value
-    elif isinstance(value, str) and (parts := PORTABLE_TIMESTAMP.fullmatch(value)):
+    elif isinstance(value, str) and (
+        parts := PORTABLE_TIMESTAMP.fullmatch(f"{value}T00:00:00Z" if dates and len(value) == 10 else value)
+    ):
         year, month, day, hour, minute, second, fraction, sign, offset_hours, offset_minutes = parts.groups()
         offset = dt.timedelta()
         if sign is not None:
@@ -345,8 +349,8 @@ def _value_is_matched(
     if operator == "notEquals":
         return not _strict_equal(context_value, value)
     if operator in {"before", "after"}:
-        date_in_context = _to_datetime(context_value)
-        date_in_condition = _to_datetime(value)
+        date_in_context = _to_datetime(context_value, True)
+        date_in_condition = _to_datetime(value, True)
         if date_in_context is None or date_in_condition is None:
             return False
         return date_in_context < date_in_condition if operator == "before" else date_in_context > date_in_condition
