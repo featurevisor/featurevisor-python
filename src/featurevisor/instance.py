@@ -13,6 +13,7 @@ from .events import get_changed_context_keys, get_params_for_datafile_set_event,
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
 from .conditions import (
+    is_conditions_text,
     MISSING, get_value_from_context, _reads_are_matched, _reads_attribute, value_is_matched,
     _value_or_nothing_is_matched, _strict_equal,
 )
@@ -1092,12 +1093,11 @@ class Featurevisor:
         parsed = conditions
         text = None
         if isinstance(conditions, str):
-            stripped = conditions.lstrip()
-            if stripped[:1] in ("{", "[", '"'):
+            if is_conditions_text(conditions):
                 parsed = self._package_conditions.get(conditions, MISSING)
                 if parsed is MISSING:
                     try:
-                        parsed = strict_json_loads(stripped)
+                        parsed = strict_json_loads(conditions)
                     except ValueError as error:
                         # Reported on every call, as JavaScript does, and never kept.
                         self.report_diagnostic({

@@ -9,9 +9,10 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from .._json import strict_json_loads
+from ..conditions import is_conditions_text
 from ..mutations import apply_variable_operations
 from ._formats import FORMAT_NAMES, matches_format
-from ._json import (ABSENT, WHITE_SPACE, is_finite_number, is_integer, is_number, is_primitive, kind_of, same,
+from ._json import (ABSENT, is_finite_number, is_integer, is_number, is_primitive, kind_of, same,
                     stringify, text_of, to_double)
 from ._keywords import (Reader, read_input, read_keywords, read_source, resolve_keywords, unsupported_read)
 from ._messages import Lookup, Scope, Sources, choose_message
@@ -887,7 +888,7 @@ def condition_tree(conditions: Any) -> Any:
     """Conditions as a tree, since datafiles can carry them as JSON text, as features' are. ABSENT for text that is
     no JSON."""
     # As the SDK reads it, white space may come first.
-    if not isinstance(conditions, str) or conditions.lstrip(WHITE_SPACE)[:1] not in ("{", "[", '"'):
+    if not isinstance(conditions, str) or not is_conditions_text(conditions):
         return conditions
     try:
         return strict_json_loads(conditions)

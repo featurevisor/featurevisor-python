@@ -9,12 +9,9 @@ from decimal import Decimal
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ..conditions import MISSING
+from ..conditions import MISSING, WHITE_SPACE
 
 ABSENT = MISSING
-
-# White space as JavaScript's trim and \s read it, which no host's own strip does alike.
-WHITE_SPACE = "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 
 # How deep a value is followed where the schema does not say how far it goes.
 MAX_VALUE_DEPTH = 1024

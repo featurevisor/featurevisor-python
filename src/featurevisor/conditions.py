@@ -15,6 +15,18 @@ MIN_PORTABLE_DATE = dt.datetime(1, 1, 1, tzinfo=dt.timezone.utc)
 MAX_PORTABLE_DATE = dt.datetime(9999, 12, 31, 23, 59, 59, 999000, tzinfo=dt.timezone.utc)
 
 
+# White space as JavaScript's trim and \s read it, which no host's own strip does alike: U+FEFF counts, and
+# U+0085 and U+001C to U+001F do not.
+WHITE_SPACE = ("\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+               "\u2028\u2029\u202f\u205f\u3000\ufeff")
+
+
+def is_conditions_text(text: str) -> bool:
+    """Whether text holds conditions as JSON, rather than a segment key: it starts with an object, a list or a
+    string, white space apart."""
+    return text.lstrip(WHITE_SPACE)[:1] in ("{", "[", '"')
+
+
 _PORTABLE_SPACES = "\\t\\n\\x0b\\f\\r \\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff"
 _PORTABLE_NOT_SPACES = ("\\x00-\\x08\\x0e-\\x1f\\x21-\\x9f\\xa1-\\u167f\\u1681-\\u1fff\\u200b-\\u2027\\u202a-\\u202e"
                         "\\u2030-\\u205e\\u2060-\\u2fff\\u3001-\\ufefe\\uff00-\\U0010ffff")

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from ._json import strict_json_loads
+from .conditions import is_conditions_text
 from ._supported import find_unsupported_condition, unsupported_diagnostic
 
 
@@ -43,7 +44,7 @@ def normalize_entity(kind: str, key: str, value: dict[str, Any], legacy: bool = 
     def parse(expression):
         if isinstance(expression, str):
             # A segment key or "*", what most rules hold, has nothing to check.
-            if expression.lstrip()[:1] not in ('{', '[', '"'):
+            if not is_conditions_text(expression):
                 return expression
             try:
                 expression = strict_json_loads(expression)
