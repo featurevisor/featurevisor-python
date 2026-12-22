@@ -17,19 +17,55 @@ _MAX_SAFE_INTEGER = 9007199254740991
 # A name with more steps than any value is read as deep is left out.
 _MAX_STEPS = 256
 
-FormData = Mapping[str, Sequence[str]] | Iterable[tuple[str, str]]
-"""Names with their texts: a mapping of names to lists, as urllib.parse.parse_qs gives, or name and value pairs
-in the order a browser posted them, as parse_qsl gives."""
+FormData = str | bytes | Mapping[str, Sequence[str]] | Iterable[tuple[str, str]]
+"""Names with their texts: a raw body, a mapping of names to lists, as urllib.parse.parse_qs gives, or name and
+value pairs in the order a browser posted them, as parse_qsl gives."""
 
 Container = dict[str, Any] | list[Any]
 
 
+_ESCAPE = re.compile(rb"%([0-9A-Fa-f]{2})")
+
+
+def _component(raw: bytes) -> str:
+    """A name or a text of a raw body, as URLSearchParams decodes it: a plus is a space, an escape that is not
+    two hex digits stays as written, and bytes that are not UTF-8 read as U+FFFD."""
+    return _ESCAPE.sub(lambda found: bytes([int(found.group(1), 16)]), raw.replace(b"+", b" ")).decode("utf-8", "replace")
+
+
+def pairs_of_body(body: str | bytes) -> list[tuple[str, str]]:
+    """The names and texts of a raw application/x-www-form-urlencoded body, in the order posted. An empty pair
+    names no field."""
+    raw = body.encode("utf-8", "surrogatepass") if isinstance(body, str) else bytes(body)
+    pairs: list[tuple[str, str]] = []
+    for piece in raw.split(b"&"):
+        if not piece:
+            continue
+        name, _, text = piece.partition(b"=")
+        pairs.append((_component(name), _component(text)))
+    return pairs
+
+
 def entries_of(data: Any) -> list[tuple[str, Any]]:
-    """Each name with each of its texts, in the order they came."""
+    """Each name with each of its texts, in the order they came, from a raw body as text or bytes, the multi
+    dict a web framework hands over (Django's QueryDict, werkzeug's MultiDict, Starlette's FormData), a mapping
+    of names to lists as parse_qs gives, or name and value pairs as parse_qsl gives."""
+    if isinstance(data, (str, bytes, bytearray)):
+        return list(pairs_of_body(data))
+    lists = getattr(data, "lists", None)
+    if callable(lists) and isinstance(data, Mapping):
+        return [(name, raw) for name, raws in lists() for raw in raws]
+    multi = getattr(data, "multi_items", None)
+    if callable(multi):
+        return [(name, raw) for name, raw in multi()]
     if isinstance(data, Mapping):
         return [(name, raw) for name, raws in data.items()
                 for raw in ([raws] if isinstance(raws, str) else raws)]
-    return [(name, raw) for name, raw in data]
+    try:
+        return [(name, raw) for name, raw in data]
+    except (TypeError, ValueError):
+        raise TypeError("from_form_data takes a raw urlencoded body as text or bytes, a framework's form data, "
+                        "a mapping of names to lists, or name and value pairs") from None
 
 
 def _listed_type(values: list[Any]) -> str | None:

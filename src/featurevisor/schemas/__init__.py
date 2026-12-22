@@ -21,7 +21,7 @@ from typing import Any, Callable, Mapping, Sequence
 from ._handle import SchemaHandle
 from ._store import Store
 from ._types import (RENDER_AS, CheckInfo, Constraints, FlattenedIssues, IssueCode, Message, MessageInfo, OptionSource,
-                     Progress, Refinement, SchemaIssue, SchemaOption, SchemaValidationError, ValidationResult,
+                     Progress, Refinement, RenderAs, SchemaIssue, SchemaOption, SchemaValidationError, ValidationResult,
                      flatten_issues, order_issues)
 
 __all__ = [
@@ -34,6 +34,7 @@ __all__ = [
     "OptionSource",
     "Progress",
     "RENDER_AS",
+    "RenderAs",
     "Refinement",
     "SchemaHandle",
     "SchemaIssue",

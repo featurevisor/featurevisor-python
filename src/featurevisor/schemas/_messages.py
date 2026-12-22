@@ -43,11 +43,27 @@ class Sources(NamedTuple):
 SEPARATOR = "\x1f"
 
 
-def form_messages(messages: Mapping[str, Mapping[str, Message]] | None) -> dict[str, dict[str, Message]]:
+def form_messages(messages: Mapping[str, Any] | None) -> dict[str, dict[str, Message]]:
+    """A form's messages as they are looked up, by the message path of the field. They take the shape of a
+    schema's messages: a key that holds a message is an issue code, and one that holds a map is a field path,
+    read as field reads one, so "address.city" written out and {"address": {"city": ...}} nested word the
+    same field, and an item is [] at any index."""
     by_path: dict[str, dict[str, Message]] = {}
-    for field_path, codes in (messages or {}).items():
-        by_path.setdefault(SEPARATOR.join(message_path(field_path)), {}).update(codes)
+
+    def walk(prefix: list[str], level: Mapping[str, Any], depth: int) -> None:
+        for key, value in level.items():
+            if isinstance(value, Mapping):
+                if depth < _MAX_FORM_DEPTH:
+                    walk([*prefix, *message_path(key)], value, depth + 1)
+            elif _is_message(value):
+                by_path.setdefault(SEPARATOR.join(prefix), {})[key] = value
+
+    walk([], messages or {}, 0)
     return by_path
+
+
+# How deep a form's messages nest, so one that holds itself ends.
+_MAX_FORM_DEPTH = 64
 
 
 def _navigate(messages: Mapping[str, Any], steps: Sequence[str], start: int) -> Mapping[str, Any] | None:

@@ -21,6 +21,12 @@ Changes for anyone upgrading, in the SDK and in the schemas subpackage.
 - A key the datafile lacks leaves nothing behind in what a schema works out per key, however many a request names.
 - A view no longer keeps answers computed under an older context labelled with a newer one when `set_context` lands during a read, an issue's `options` and `const` params are copies that share nothing with the datafile, and a path that names a list index more than 1,024 past the end of the list places nothing and validates the field's value on its own.
 - A datafile set with the same revision as the one before reaches every cache, diagnostics are told again for each datafile set, and a `oneOf` of constants through references is decided for the schemas it leads to at each call.
+- A form's `messages` take the shape of a schema's `messages`: a key that holds a message is an issue code and a key that holds a map is a field path, so `"address.city"` written out and `{"address": {"city": ...}}` nested word the same field, and an item is `[]` at any index.
+- `ais_valid` and `aparse` are the async twins of `is_valid` and `parse`, beside `avalidate`.
+- `from_form_data` also reads a raw `application/x-www-form-urlencoded` body as text or bytes, decoded as `URLSearchParams` does, and the multi dict of Django, werkzeug and Starlette, and raises a `TypeError` that says what it takes for anything else.
+- `ValidationResult.to_dict()` is Standard Schema's shape, `{"value": ...}` when it passes and `{"issues": [...]}` when it fails.
+- `SchemaIssue.of(path, code, message)` builds an issue of your own, and `RenderAs` holds the render kinds as constants beside `IssueCode`.
+- `starting_values` takes its context by position as well as by keyword, as `validate` and `with_input` do.
 
 New:
 

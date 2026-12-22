@@ -248,3 +248,82 @@ class FarIndexTests(unittest.TestCase):
         self.assertTrue(far.validate("xy").valid)
         self.assertLess(time.perf_counter() - started, 1.0)
         self.assertTrue(view.field("items.0.name").validate("ab").valid)
+
+
+class AlignmentTests(unittest.TestCase):
+    def test_a_forms_messages_nested_or_written_out_word_the_same_field(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {
+            "address": {"type": "object", "required": ["city"], "properties": {"city": {"type": "string"}}},
+            "rows": {"type": "array", "items": {"type": "object", "required": ["n"], "properties": {"n": {"type": "string"}}}}}}}
+        _f, s = schemas_for(schemas)
+        flat = {"address.city": {"required": "Flat city"}, "rows[].n": {"required": "Flat n"}}
+        nested = {"address": {"city": {"required": "Flat city"}}, "rows": {"[]": {"n": {"required": "Flat n"}}}}
+        mixed = {"address": {"city": {"required": "Flat city"}}, "rows[0].n": {"required": "Flat n"}}
+        for messages in (flat, nested, mixed):
+            result = s.get("s", messages=messages).validate({"address": {}, "rows": [{}, {}]})
+            self.assertEqual(sorted(issue.message for issue in result.issues), ["Flat city", "Flat n", "Flat n"])
+
+    def test_async_twins_wait_for_checks(self) -> None:
+        import asyncio
+        from featurevisor.schemas import Refinement, SchemaValidationError
+
+        async def taken(value, info):
+            return value != "ada"
+
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"name": {"type": "string"}}}}
+        _f, s = schemas_for(schemas)
+        handle = s.get("s", refine=[Refinement("taken", taken, "name")])
+        self.assertFalse(handle.is_valid({"name": "bo"}))
+        self.assertFalse(asyncio.run(handle.ais_valid({"name": "ada"})))
+        self.assertTrue(asyncio.run(handle.ais_valid({"name": "bo"})))
+        self.assertEqual(asyncio.run(handle.aparse({"name": "bo"})), {"name": "bo"})
+        with self.assertRaises(SchemaValidationError):
+            asyncio.run(handle.aparse({"name": "ada"}))
+
+    def test_form_data_in_every_shape(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {
+            "name": {"type": "string"}, "n": {"type": "integer"}, "tags": {"type": "array", "items": {"type": "string"}}}}}
+        _f, s = schemas_for(schemas)
+        handle = s.get("s")
+        want = {"name": "A b", "n": 5, "tags": ["x", "y"]}
+        self.assertEqual(handle.from_form_data("name=A+b&n=5&tags=x&tags=y"), want)
+        self.assertEqual(handle.from_form_data(b"name=A%20b&&n=5&tags=x&tags=y&other"), want)
+        self.assertEqual(handle.from_form_data([("name", "A b"), ("n", "5"), ("tags", "x"), ("tags", "y")]), want)
+        self.assertEqual(handle.from_form_data({"name": ["A b"], "n": ["5"], "tags": ["x", "y"]}), want)
+        self.assertEqual(handle.from_form_data("name=%zz%E9").get("name"), "%zz�")
+
+        class Multi(dict):
+            def lists(self):
+                return [("name", ["A b"]), ("n", ["5"]), ("tags", ["x", "y"])]
+
+        self.assertEqual(handle.from_form_data(Multi()), want)
+        with self.assertRaises(TypeError):
+            handle.from_form_data(5)
+
+    def test_a_result_serialises_as_standard_schema(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "required": ["a"], "properties": {"a": {"type": "string"}}}}
+        _f, s = schemas_for(schemas)
+        passed = json.loads(json.dumps(s.validate("s", {"a": "x"}).to_dict()))
+        failed = json.loads(json.dumps(s.validate("s", {}).to_dict()))
+        self.assertEqual(passed, {"value": {"a": "x"}})
+        self.assertEqual(set(failed), {"issues"})
+        self.assertEqual(failed["issues"][0]["code"], "required")
+
+    def test_an_issue_of_your_own(self) -> None:
+        issue = SchemaIssue.of(["email"], "taken", "That email is registered")
+        self.assertEqual((issue.path, issue.code, issue.message, issue.schema, dict(issue.params)),
+                         (("email",), "taken", "That email is registered", "", {}))
+
+    def test_context_by_position_or_keyword(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"a": {"type": "string", "annotations": {
+            "default": {"attribute": "x"}}}}}}
+        _f, s = schemas_for(schemas)
+        handle = s.get("s")
+        self.assertEqual(handle.validate({}, {"x": 1}).valid, handle.validate({}, context={"x": 1}).valid)
+        self.assertEqual(handle.starting_values({}, {"x": "1"}), handle.starting_values({}, context={"x": "1"}))
+        self.assertEqual(handle.with_input({}, {"x": 1}).payload, handle.with_input({}, context={"x": 1}).payload)
+
+    def test_keys_are_in_code_point_order(self) -> None:
+        _f, s = schemas_for({name: {"hash": name, "type": "string"} for name in ("b", "B", "a", "\U0001F600", "￿", "é")})
+        self.assertEqual(s.keys(), sorted(s.keys()))
+        self.assertEqual(s.keys(), ["B", "a", "b", "é", "￿", "\U0001F600"])

@@ -37,6 +37,12 @@ class SchemaIssue:
         """The path as a field name with dots, such as "items.0.name"."""
         return ".".join(str(part) for part in self.path)
 
+    @classmethod
+    def of(cls, path: Iterable[str | int], code: str, message: str) -> SchemaIssue:
+        """An issue of your own, such as "That email is registered" from a unique index, built from a path, a
+        code and a message, with an empty schema and no params."""
+        return cls(message, tuple(path), code)
+
     def __str__(self) -> str:
         return (f"{self.field}: " if self.path else "") + f"{self.message} ({self.code})"
 
@@ -134,6 +140,14 @@ class ValidationResult:
     def flatten(self) -> FlattenedIssues:
         """The issues by field, for showing them next to inputs or in an error response."""
         return flatten_issues(self.issues)
+
+    def to_dict(self) -> dict[str, Any]:
+        """The one shape every SDK writes, Standard Schema's, for json.dumps: {"value": ...} when it passes and
+        {"issues": [...]} when it fails, and nothing else."""
+        if self.issues:
+            return {"issues": [issue.to_dict() for issue in self.issues]}
+        from ._json import plain
+        return {"value": plain(self.value)}
 
 
 class SchemaValidationError(ValueError):
@@ -315,6 +329,21 @@ class Progress:
 
 RENDER_AS = ("text", "date", "date-time", "version", "number", "boolean", "select", "multiselect", "object", "list")
 """What a field's rules can make it, for choosing an input: the values render_as answers with."""
+
+
+class RenderAs:
+    """What a field renders as, as the constants a switch on render_as names. The values are the strings."""
+
+    TEXT = "text"
+    DATE = "date"
+    DATE_TIME = "date-time"
+    VERSION = "version"
+    NUMBER = "number"
+    BOOLEAN = "boolean"
+    SELECT = "select"
+    MULTISELECT = "multiselect"
+    OBJECT = "object"
+    LIST = "list"
 
 
 class IssueCode:

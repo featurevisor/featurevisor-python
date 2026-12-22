@@ -301,6 +301,17 @@ class SchemaHandle:
                 issues += self._report_check(run, located, self._failure(check), check, path)  # type: ignore[arg-type]
         return self._result(value, given, read, issues)
 
+    async def ais_valid(self, value: Any, context: Mapping[str, Any] | None = None) -> bool:
+        """Whether a value is valid, awaiting every check in code, which is_valid cannot wait for."""
+        return (await self.avalidate(value, context)).valid
+
+    async def aparse(self, value: Any, context: Mapping[str, Any] | None = None) -> Any:
+        """The value as avalidate answers with it, awaiting every check in code, or a SchemaValidationError."""
+        result = await self.avalidate(value, context)
+        if not result.valid:
+            raise SchemaValidationError(self.key, result.issues)
+        return result.value
+
     @staticmethod
     def _result(value: Any, given: Any, read: Any, issues: Sequence[SchemaIssue]) -> ValidationResult:
         """What validating answers with: the value as the rules read it, which is the value given where they read
@@ -313,7 +324,8 @@ class SchemaHandle:
         return self.validate(value, context).valid
 
     def parse(self, value: Any, context: Mapping[str, Any] | None = None) -> Any:
-        """The value as validate answers with it, or a SchemaValidationError with the issues found."""
+        """The value as validate answers with it, or a SchemaValidationError with the issues found. A check in
+        code that waits fails closed here, as in validate, so await aparse for a handle that has one."""
         result = self.validate(value, context)
         if not result.valid:
             raise SchemaValidationError(self.key, result.issues)
@@ -740,7 +752,7 @@ class SchemaHandle:
         value = self._derive("payload", lambda described: described.value if described else ABSENT, ABSENT)
         return None if value is ABSENT else value
 
-    def starting_values(self, saved: Any = None, *, context: Mapping[str, Any] | None = None) -> Any:
+    def starting_values(self, saved: Any = None, context: Mapping[str, Any] | None = None) -> Any:
         """The values a form starts with: what a saved record holds, then each field's default for the keys it
         lacks. A default can follow what another field starts with, as its mutation says, so they are read again
         under the values they gave until they give the same. A key the schema does not have is left out, such as
