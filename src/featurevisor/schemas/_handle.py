@@ -18,8 +18,8 @@ from ._nodes import MAX_REFERENCE_DEPTH, annotations_of, child_of, title_of
 from ._paths import (ITEMS, Step, format_steps, is_at_or_inside, matches_steps, parse_path, reads_as_key, steps_of)
 from ._reading import reading_of
 from ._store import Scope, Walk, locate
-from ._types import (CheckInfo, Constraints, MessageInfo, OptionSource, Progress, SchemaIssue, SchemaOption,
-                     SchemaValidationError, ValidationResult, make_option)
+from ._types import (CheckInfo, FieldConstraints, MessageInfo, OptionSource, SchemaProgress, SchemaIssue, SchemaOption,
+                     SchemaError, SchemaResult, make_option)
 from ._views import (Adjust, Adjusted, adjust_once, adjuster, canonical_read, dependents_of, place, place_indexes, places,
                      progress_of, reads_of, references_of, resolve_tree)
 
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 # How often defaults are read again under what they gave. Two that depend on each other never settle.
 _MAX_STARTING_ROUNDS = 10
-_NO_PROGRESS = Progress()
+_NO_PROGRESS = SchemaProgress()
 # How many field handles a handle keeps for the paths asked of it.
 _MAX_FIELD_HANDLES = 1024
 
@@ -241,7 +241,7 @@ class SchemaHandle:
 
     # Validation
 
-    def validate(self, value: Any, context: Mapping[str, Any] | None = None) -> ValidationResult:
+    def validate(self, value: Any, context: Mapping[str, Any] | None = None) -> SchemaResult:
         """Validates a value with the rules and the checks in code that answer at once. A check that is a
         coroutine function reports refineError here, so await avalidate where the handle has one.
 
@@ -273,7 +273,7 @@ class SchemaHandle:
                 issues += self._report_check(run, located, self._failure(check), check, path)  # type: ignore[arg-type]
         return self._result(value, given, read, issues)
 
-    async def avalidate(self, value: Any, context: Mapping[str, Any] | None = None) -> ValidationResult:
+    async def avalidate(self, value: Any, context: Mapping[str, Any] | None = None) -> SchemaResult:
         """Validates a value, awaiting every check in code, which run concurrently. A
         cancelled task cancels them."""
         given = plain(value)
@@ -306,29 +306,29 @@ class SchemaHandle:
         return (await self.avalidate(value, context)).valid
 
     async def aparse(self, value: Any, context: Mapping[str, Any] | None = None) -> Any:
-        """The value as avalidate answers with it, awaiting every check in code, or a SchemaValidationError."""
+        """The value as avalidate answers with it, awaiting every check in code, or a SchemaError."""
         result = await self.avalidate(value, context)
         if not result.valid:
-            raise SchemaValidationError(self.key, result.issues)
+            raise SchemaError(self.key, result.issues)
         return result.value
 
     @staticmethod
-    def _result(value: Any, given: Any, read: Any, issues: Sequence[SchemaIssue]) -> ValidationResult:
+    def _result(value: Any, given: Any, read: Any, issues: Sequence[SchemaIssue]) -> SchemaResult:
         """What validating answers with: the value as the rules read it, which is the value given where they read
         all of it as it is. A value that failed is the value given, for a form to show again as it was typed."""
         if issues or is_same(read, given):
-            return ValidationResult(value, tuple(issues))
-        return ValidationResult(None if read is ABSENT else read, tuple(issues))
+            return SchemaResult(value, tuple(issues))
+        return SchemaResult(None if read is ABSENT else read, tuple(issues))
 
     def is_valid(self, value: Any, context: Mapping[str, Any] | None = None) -> bool:
         return self.validate(value, context).valid
 
     def parse(self, value: Any, context: Mapping[str, Any] | None = None) -> Any:
-        """The value as validate answers with it, or a SchemaValidationError with the issues found. A check in
+        """The value as validate answers with it, or a SchemaError with the issues found. A check in
         code that waits fails closed here, as in validate, so await aparse for a handle that has one."""
         result = self.validate(value, context)
         if not result.valid:
-            raise SchemaValidationError(self.key, result.issues)
+            raise SchemaError(self.key, result.issues)
         return result.value
 
     @staticmethod
@@ -713,14 +713,14 @@ class SchemaHandle:
         return [place_indexes(dependent, read, indexes) for dependent in found] if found else []
 
     @property
-    def progress(self) -> Progress:
+    def progress(self) -> SchemaProgress:
         """Every field required now, relative to this handle, under the mutations that match its input and
         context, inside the objects and rows the input holds, by dots with each row's index, and those of them
         without a value. It describes, and validates nothing. Without an input, the fields the value itself
         requires, all missing."""
         return self._derive("progress", lambda _described: self._progress(), _NO_PROGRESS, describes=False)
 
-    def _progress(self) -> Progress:
+    def _progress(self) -> SchemaProgress:
         store = self._store
         root = store.resolve(self.key)
         if root is None:
@@ -728,7 +728,7 @@ class SchemaHandle:
         view = self._view
         shared = self._shared_of(view) if view is not None else None
 
-        def inside(scope: Scope) -> Progress:
+        def inside(scope: Scope) -> SchemaProgress:
             matching = adjuster(scope.match, store.mutated_rules)
             adjust = adjust_once(matching, shared.adjusted) if shared is not None else matching
             walk = (Walk(self._values_of(view, root[0], adjust, shared), view.start, adjust)
@@ -841,14 +841,14 @@ class SchemaHandle:
         return [self._child(key) for key in self._field_keys]
 
     @property
-    def constraints(self) -> Constraints:
+    def constraints(self) -> FieldConstraints:
         """The HTML validation attributes its rules imply, with required from the object it sits in."""
         return self._derive("constraints", lambda described: constraints_of(
-            described.node, described.required, self._store) if described is not None else Constraints(),
-            Constraints())
+            described.node, described.required, self._store) if described is not None else FieldConstraints(),
+            FieldConstraints())
 
     @property
-    def field_constraints(self) -> dict[str, Constraints]:
+    def field_constraints(self) -> dict[str, FieldConstraints]:
         """An object's fields' constraints by dot path, such as "address.city"."""
         return self._derive("field_constraints", lambda described: field_constraints_of(
             described.node, self._store) if described is not None else {}, {})

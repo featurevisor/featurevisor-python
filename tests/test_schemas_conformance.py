@@ -198,7 +198,7 @@ class BuiltDatafileTests(unittest.TestCase):
                 sort = lambda issues: sorted(canonical(issue) for issue in issues)  # noqa: E731
                 self.assertEqual(sort(json.loads(json.dumps([issue.to_dict() for issue in result.issues]))), sort(case["issues"]))
                 if result.issues:
-                    self.assertEqual(canonical(json.loads(json.dumps(result.flatten().to_dict()))), canonical(case["flattened"]))
+                    self.assertEqual(canonical(json.loads(json.dumps(result.flattened.to_dict()))), canonical(case["flattened"]))
                     self.assertEqual(set(result.to_dict()), {"issues"})
                 else:
                     self.assertEqual(set(result.to_dict()), {"value"})

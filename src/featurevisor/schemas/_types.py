@@ -120,7 +120,7 @@ def order_issues(issues: Sequence[T], handle: Any) -> list[T]:
 
 
 @dataclass(frozen=True)
-class ValidationResult:
+class SchemaResult:
     """What validating a value found."""
 
     value: Any
@@ -137,7 +137,8 @@ class ValidationResult:
     def __bool__(self) -> bool:
         return self.valid
 
-    def flatten(self) -> FlattenedIssues:
+    @property
+    def flattened(self) -> FlattenedIssues:
         """The issues by field, for showing them next to inputs or in an error response."""
         return flatten_issues(self.issues)
 
@@ -150,7 +151,7 @@ class ValidationResult:
         return {"value": plain(self.value)}
 
 
-class SchemaValidationError(ValueError):
+class SchemaError(ValueError):
     """Raised by parse when a value fails, with the issues found."""
 
     def __init__(self, schema: str, issues: Sequence[SchemaIssue]) -> None:
@@ -159,7 +160,8 @@ class SchemaValidationError(ValueError):
         self.schema = schema
         self.issues = tuple(issues)
 
-    def flatten(self) -> FlattenedIssues:
+    @property
+    def flattened(self) -> FlattenedIssues:
         return flatten_issues(self.issues)
 
 
@@ -244,7 +246,7 @@ class OptionSource:
 
 
 @dataclass(frozen=True)
-class Constraints:
+class FieldConstraints:
     """The HTML validation attributes a field's rules imply, such as required and maxlength. None where the rules set none."""
 
     required: bool = False
@@ -315,7 +317,7 @@ def make_option(value: Any, entry: Mapping[str, Any] | None) -> SchemaOption:
 
 
 @dataclass(frozen=True)
-class Progress:
+class SchemaProgress:
     """What a form has yet to fill: every field required now, by dots with each row's index, such as
     "guests.1.email", and those of them without a value."""
 
@@ -325,10 +327,6 @@ class Progress:
     def to_dict(self) -> dict[str, Any]:
         """The progress as JavaScript has it, for json.dumps: required and missing as lists."""
         return {"required": list(self.required), "missing": list(self.missing)}
-
-
-RENDER_AS = ("text", "date", "date-time", "version", "number", "boolean", "select", "multiselect", "object", "list")
-"""What a field's rules can make it, for choosing an input: the values render_as answers with."""
 
 
 class RenderAs:

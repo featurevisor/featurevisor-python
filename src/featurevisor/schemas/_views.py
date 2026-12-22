@@ -12,7 +12,7 @@ from ._json import ABSENT, key_of
 from ._keywords import (READ_KEYWORDS, Reader, describe_keywords, inputs_of_source, is_default_read, read_keywords)
 from ._nodes import INLINED, MAX_REFERENCE_DEPTH, child_of, follow_node, reference_of
 from ._paths import Step
-from ._types import Progress
+from ._types import SchemaProgress
 from ._variants import variant_for, variants_of
 
 Adjust = Callable[[Any, Any], Any]
@@ -618,7 +618,7 @@ def place_indexes(dependent: str, changed: str, indexes: Sequence[int]) -> str:
     return out
 
 
-def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver) -> Progress:
+def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver) -> SchemaProgress:
     """The fields required now in a value, by dots with each row's index, with each node's matching mutations
     applied for the value at it, inside the objects and rows the value holds, and those of them without a value.
     A field that is not there is absent, as validation reads it."""
@@ -669,4 +669,4 @@ def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver) -> Pro
                     visit(properties[name], _join(at, name), held[name], followed, depth)
 
     visit(node, "", value, [], 0)
-    return Progress(tuple(required), tuple(missing))
+    return SchemaProgress(tuple(required), tuple(missing))

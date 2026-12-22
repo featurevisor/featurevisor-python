@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from featurevisor import create_featurevisor
-from featurevisor.schemas import OptionSource, Refinement, SchemaValidationError, create_schemas
+from featurevisor.schemas import OptionSource, Refinement, SchemaError, create_schemas
 
 SCHEMAS = {
     "signUp": {"hash": "s1", "type": "object",
@@ -95,11 +95,11 @@ class SchemasTests(unittest.TestCase):
     def test_parse_raises_with_the_issues_and_flattens_them(self) -> None:
         s = create_schemas(self.f)
         self.assertIs(s.parse("signUp", VALID), VALID)
-        with self.assertRaises(SchemaValidationError) as raised:
+        with self.assertRaises(SchemaError) as raised:
             s.parse("signUp", {"password": "x"})
         self.assertEqual(raised.exception.schema, "signUp")
         self.assertEqual(str(raised.exception), 'signUp: 2 issues. Username is required.')
-        self.assertEqual(raised.exception.flatten().field_errors["password"],
+        self.assertEqual(raised.exception.flattened.field_errors["password"],
                          ['Value at "password" must be at least 8 characters long (got 1).'])
 
     def test_words_issues_from_the_form_the_application_and_the_translator(self) -> None:
@@ -278,7 +278,7 @@ class SchemasTests(unittest.TestCase):
             "hash": "c1", "type": "object", "properties": {"name": {"type": "string"}},
             "additionalProperties": False}}), "logLevel": "error"})
         result = create_schemas(f).validate("closed", {"constructor": 1, "__proto__": 2})
-        self.assertEqual(result.flatten().field_errors.keys(), {"constructor", "__proto__"})
+        self.assertEqual(result.flattened.field_errors.keys(), {"constructor", "__proto__"})
 
     def test_compiled_validators_survive_a_datafile_that_keeps_the_schema_and_go_after_two_that_do_not_use_it(self) -> None:
         from unittest import mock

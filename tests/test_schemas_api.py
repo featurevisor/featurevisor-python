@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from featurevisor import create_featurevisor
-from featurevisor.schemas import (RENDER_AS, IssueCode, SchemaIssue, create_schemas, flatten_issues,
+from featurevisor.schemas import (IssueCode, RenderAs, SchemaIssue, create_schemas, flatten_issues,
                                   order_issues)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +24,7 @@ class WireShapeTests(unittest.TestCase):
         result = s.validate("signUp", case["value"])
         wire = json.loads(json.dumps([issue.to_dict() for issue in result.issues]))
         self.assertEqual(sorted(map(json.dumps, wire)), sorted(json.dumps(issue) for issue in case["issues"]))
-        flat = json.loads(json.dumps(result.flatten().to_dict()))
+        flat = json.loads(json.dumps(result.flattened.to_dict()))
         self.assertEqual(set(flat), {"formErrors", "fieldErrors"})
         self.assertEqual(flat["fieldErrors"]["accountType"], ["Account type is required."])
 
@@ -83,7 +83,7 @@ class ConstantsTests(unittest.TestCase):
 
     def test_render_as_values(self) -> None:
         _f, s = make()
-        self.assertIn(s.get("signUp").render_as, RENDER_AS)
+        self.assertIn(s.get("signUp").render_as, vars(RenderAs).values())
         self.assertEqual(s.get("signUp").field("accountType").render_as, "select")
 
 
@@ -265,7 +265,7 @@ class AlignmentTests(unittest.TestCase):
 
     def test_async_twins_wait_for_checks(self) -> None:
         import asyncio
-        from featurevisor.schemas import Refinement, SchemaValidationError
+        from featurevisor.schemas import Refinement, SchemaError
 
         async def taken(value, info):
             return value != "ada"
@@ -277,7 +277,7 @@ class AlignmentTests(unittest.TestCase):
         self.assertFalse(asyncio.run(handle.ais_valid({"name": "ada"})))
         self.assertTrue(asyncio.run(handle.ais_valid({"name": "bo"})))
         self.assertEqual(asyncio.run(handle.aparse({"name": "bo"})), {"name": "bo"})
-        with self.assertRaises(SchemaValidationError):
+        with self.assertRaises(SchemaError):
             asyncio.run(handle.aparse({"name": "ada"}))
 
     def test_form_data_in_every_shape(self) -> None:

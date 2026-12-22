@@ -8,7 +8,7 @@ from typing import Any, Callable, TypeVar
 from ._engine import Resolver, is_const_list, numbers_of, option_entry
 from ._json import ABSENT, is_number, same, truthy
 from ._nodes import annotations_of, child_of
-from ._types import Constraints, SchemaOption, make_option
+from ._types import FieldConstraints, SchemaOption, make_option
 from ._variants import resolve_node
 
 T = TypeVar("T")
@@ -112,22 +112,22 @@ def _is_whole(value: Any) -> bool:
     return isinstance(value, int) or (isinstance(value, float) and value.is_integer())
 
 
-def constraints_of(node: Any, required: bool, resolve: Resolver) -> Constraints:
+def constraints_of(node: Any, required: bool, resolve: Resolver) -> FieldConstraints:
     """The HTML validation attributes a node's rules imply, with required from the object it sits in."""
     resolved = resolve_node(node, resolve)
     rules = non_null_branch(resolved, resolve) if resolved is not None else None
     is_required = required and not takes_null(resolved, resolve) and (rules is None or _empty_fails(rules, resolve))
     if rules is None:
-        return Constraints(required=is_required)
+        return FieldConstraints(required=is_required)
     kind = rules.get("type")
     if kind == "string":
-        return Constraints(required=is_required,
+        return FieldConstraints(required=is_required,
                            min_length=rules["minLength"] if is_number(rules.get("minLength")) else None,
                            max_length=rules["maxLength"] if is_number(rules.get("maxLength")) else None)
     if kind in ("integer", "number"):
         found = _range_of(rules)
-        return Constraints(required=is_required, min=found.get("min"), max=found.get("max"), step=found.get("step"))
-    return Constraints(required=is_required, multiple=kind == "array")
+        return FieldConstraints(required=is_required, min=found.get("min"), max=found.get("max"), step=found.get("step"))
+    return FieldConstraints(required=is_required, multiple=kind == "array")
 
 
 def _by_path(node: Any, resolve: Resolver, read: Callable[[Any, bool], T | None]) -> dict[str, T]:
@@ -161,7 +161,7 @@ def _by_path(node: Any, resolve: Resolver, read: Callable[[Any, bool], T | None]
     return result
 
 
-def field_constraints_of(node: Any, resolve: Resolver) -> dict[str, Constraints]:
+def field_constraints_of(node: Any, resolve: Resolver) -> dict[str, FieldConstraints]:
     """An object's fields' constraints by dot path, nested objects included and lists left to their rows' handles."""
     return _by_path(node, resolve, lambda child, required: constraints_of(child, required, resolve))
 

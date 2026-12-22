@@ -10,7 +10,7 @@ The same rules, messages and conditions as @featurevisor/schemas in JavaScript::
 
     result = s.validate("signUp", request)
     if not result.valid:
-        return result.flatten()
+        return result.flattened
 """
 
 from __future__ import annotations
@@ -20,28 +20,27 @@ from typing import Any, Callable, Mapping, Sequence
 
 from ._handle import SchemaHandle
 from ._store import Store
-from ._types import (RENDER_AS, CheckInfo, Constraints, FlattenedIssues, IssueCode, Message, MessageInfo, OptionSource,
-                     Progress, Refinement, RenderAs, SchemaIssue, SchemaOption, SchemaValidationError, ValidationResult,
+from ._types import (CheckInfo, FieldConstraints, FlattenedIssues, IssueCode, Message, MessageInfo, OptionSource,
+                     SchemaProgress, Refinement, RenderAs, SchemaIssue, SchemaOption, SchemaError, SchemaResult,
                      flatten_issues, order_issues)
 
 __all__ = [
     "CheckInfo",
-    "Constraints",
+    "FieldConstraints",
     "FlattenedIssues",
     "IssueCode",
     "Message",
     "MessageInfo",
     "OptionSource",
-    "Progress",
-    "RENDER_AS",
+    "SchemaProgress",
     "RenderAs",
     "Refinement",
     "SchemaHandle",
     "SchemaIssue",
     "SchemaOption",
-    "SchemaValidationError",
+    "SchemaError",
     "Schemas",
-    "ValidationResult",
+    "SchemaResult",
     "create_schemas",
     "flatten_issues",
     "order_issues",
@@ -78,14 +77,14 @@ class Schemas:
                     self._handles[key] = handle
             return handle
 
-    def validate(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> ValidationResult:
+    def validate(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> SchemaResult:
         return self.get(key).validate(value, context)
 
     def is_valid(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> bool:
         return self.get(key).is_valid(value, context)
 
     def parse(self, key: str, value: Any, context: Mapping[str, Any] | None = None) -> Any:
-        """The value, or a SchemaValidationError with the issues found."""
+        """The value, or a SchemaError with the issues found."""
         return self.get(key).parse(value, context)
 
     def keys(self) -> list[str]:
