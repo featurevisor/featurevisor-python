@@ -293,9 +293,9 @@ class SchemaHandle:
 
     @staticmethod
     def _result(value: Any, given: Any, read: Any, issues: Sequence[SchemaIssue]) -> ValidationResult:
-        """What validating answers with: the value as the rules read it, which is the value given where they
-        read all of it as it is."""
-        if is_same(read, given):
+        """What validating answers with: the value as the rules read it, which is the value given where they read
+        all of it as it is. A value that failed is the value given, for a form to show again as it was typed."""
+        if issues or is_same(read, given):
             return ValidationResult(value, tuple(issues))
         return ValidationResult(None if read is ABSENT else read, tuple(issues))
 

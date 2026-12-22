@@ -102,8 +102,9 @@ class ValidationResult:
     """What validating a value found."""
 
     value: Any
-    """The value as the rules read it, whether or not it passed: without the fields that are excluded or blank and
-    with text trimmed where the schema says, and the value as it was given where they read all of it as it is."""
+    """The value as the rules read it when it passed: without the fields that are excluded or blank and with text
+    trimmed where the schema says, and the value as it was given where they read all of it as it is. A value that
+    failed is the value as it was given."""
     issues: tuple[SchemaIssue, ...] = ()
     """Empty when the value passes."""
 
