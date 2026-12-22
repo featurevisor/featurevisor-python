@@ -61,6 +61,9 @@ def _same_scalar(first: Any, second: Any) -> bool:
 def same(first: Any, second: Any) -> bool:
     """Deep equality of JSON values: lists item by item, objects key by key in any order, numbers as doubles.
     Two values nested deeper than MAX_VALUE_DEPTH are the same, so a hostile one cannot run the stack out."""
+    # Two strings, the common case, are decided at once.
+    if type(first) is str and type(second) is str:
+        return first == second
     first_container = isinstance(first, (list, dict))
     if not first_container and not isinstance(second, (list, dict)):
         return _same_scalar(first, second)

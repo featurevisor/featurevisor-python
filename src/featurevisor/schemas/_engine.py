@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import threading
 from functools import partial
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -305,13 +304,26 @@ def _number_keyword(node: dict[str, Any], key: str) -> Any:
     return value if is_number(value) else None
 
 
-def _compile_string(node: dict[str, Any], resolve: Resolver) -> Typed:
+def _type_issue(kind: Any, value: Any, run: Run, at: Position) -> None:
+    report(run, at, "type", {"type": kind, "received": kind_of(value)})
+
+
+def _compile_string(node: dict[str, Any], resolve: Resolver, strict: bool = False) -> Typed:
     format_ = node.get("format", ABSENT)
     source = node.get("pattern") if isinstance(node.get("pattern"), str) else None
     pattern = resolve.pattern(source) if source is not None else None
     own_lengths = (_number_keyword(node, "minLength"), _number_keyword(node, "maxLength"))
+    # What a node whose keywords read their value holds is only known when it validates.
+    reads = bool(read_keywords(node))
+    plain = not reads and format_ is ABSENT and source is None and own_lengths == (None, None)
 
     def validate(value: str, run: Run, at: Position, rules: dict[str, Any]) -> None:
+        # A string, whose own type check is made here, so a value takes no frame for it.
+        if strict and not isinstance(value, str):
+            _type_issue("string", value, run, at)
+            return
+        if plain:
+            return
         if format_ is not ABSENT and not matches_format(format_, value):
             report(run, at, "format", {"format": format_})
         min_length, max_length = own_lengths if rules is node else (
@@ -350,10 +362,19 @@ def _remainder(number: Any, divisor: Any) -> float:
         return math.nan
 
 
-def _compile_number(node: dict[str, Any]) -> Typed:
+def _compile_number(node: dict[str, Any], kind: str | None = None) -> Typed:
     own = numbers_of(node)
+    reads = bool(read_keywords(node))
+    plain = not reads and own == (None, None, None, None, None)
+    check = None if kind is None else is_integer if kind == "integer" else is_finite_number
 
     def validate(value: Any, run: Run, at: Position, rules: dict[str, Any]) -> None:
+        # A number, whose own type check is made here, so a value takes no frame for it.
+        if check is not None and not check(value):
+            _type_issue(kind, value, run, at)
+            return
+        if plain:
+            return
         minimum, maximum, exclusive_minimum, exclusive_maximum, multiple_of = own if rules is node else numbers_of(rules)
         number = to_double(value)
         if minimum is not None and number < to_double(minimum):
@@ -473,15 +494,16 @@ def _compile_object(node: dict[str, Any], resolve: Resolver, strict: bool = Fals
             # A missing key's issue is at the key, worded by the messages for that field, with its title.
             report(run, missing_field([*at.path, key], [*at.lookup.mpath, key], at.lookup.scopes, field_node, resolve),
                    "required", missing_params(key, depends_on))
+        path, lookup = at.path, at.lookup
+        mpath, scopes = lookup.mpath, lookup.scopes
         for key, child in value.items():
-            if key in compiled:
-                compiled[key](child, run, Position([*at.path, key], Lookup([*at.lookup.mpath, key], at.lookup.scopes),
-                                                   value))
+            property_ = compiled.get(key)
+            if property_ is not None:
+                property_(child, run, Position([*path, key], Lookup([*mpath, key], scopes), value))
             elif additional is True:
                 continue
             elif compiled_additional is not None:
-                compiled_additional(child, run, Position([*at.path, key], Lookup([*at.lookup.mpath, "*"],
-                                                                                  at.lookup.scopes), value))
+                compiled_additional(child, run, Position([*path, key], Lookup([*mpath, "*"], scopes), value))
             elif properties is not None or closed:
                 # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
                 report(run, _untitled(at, key), "additionalProperties", {"key": key})
@@ -600,6 +622,10 @@ def _compile_typed(node: dict[str, Any], resolve: Resolver) -> Typed:
         return _compile_object(node, resolve, True)
     if kind == "array":
         return _compile_array(node, resolve, True)
+    if kind == "string":
+        return _compile_string(node, resolve, True)
+    if kind in ("integer", "number"):
+        return _compile_number(node, kind)
     check = _TYPE_CHECKS.get(kind) if isinstance(kind, str) else None
     if "type" in node and check is None:
         # A type it does not know, such as `null` or an inherited name, fails every value.
@@ -844,13 +870,13 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
     operations_of = [[operation for operation in mutation.get("operations", []) if isinstance(operation, dict)]
                      if isinstance(mutation, dict) and isinstance(mutation.get("operations"), list) else []
                      for mutation in mutations]
+    # By the matches' id. Two threads that find one first both make it, and either serves, so reading and
+    # writing a key needs no lock.
     variants: dict[str, tuple[Validator | None, dict[str, Any], list[int], Exception | None]] = {}
-    lock = threading.Lock()
 
     def validate(value: Any, run: Run, at: Position) -> None:
         mutation_id = matching_mutations(node, value, run.match)
-        with lock:
-            variant = variants.get(mutation_id)
+        variant = variants.get(mutation_id)
         if variant is None:
             matched = matched_of(mutation_id)
             try:
@@ -858,8 +884,7 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
                 variant = (compile_node(rules, resolve), rules, matched, None)
             except Exception as refused:  # noqa: BLE001
                 variant = (None, {}, [], refused)
-            with lock:
-                variants[mutation_id] = variant
+            variants[mutation_id] = variant
         compiled, rules, matched, failure = variant
         if compiled is None:
             # Operations the interpreter refuses fail closed: no value can be shown to meet rules nobody can read.
