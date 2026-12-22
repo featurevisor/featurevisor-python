@@ -915,9 +915,28 @@ class Featurevisor:
             "get_entry_keys": self._get_entry_keys,
             "matchConditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
             "match_conditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
+            "findUnsupportedCondition": self._find_unsupported_condition,
+            "find_unsupported_condition": self._find_unsupported_condition,
             "evaluate": lambda request, callback: self._evaluate_package(request, callback, True),
             "read": lambda request, callback: self._evaluate_package(request, callback),
         }
+
+    def _find_unsupported_condition(self, conditions: Any, options: dict[str, Any] | None = None) -> str | None:
+        """The first construct in conditions this SDK does not know, in words, or None when it knows them all,
+        with the leaves the readers name known too. Conditions given as text are parsed. It reports nothing, so
+        a package whose conditions tighten what it accepts can fail closed instead of not matching."""
+        readers = (options or {}).get("readers")
+        parsed = conditions
+        if isinstance(conditions, str):
+            if not is_conditions_text(conditions):
+                return None
+            try:
+                parsed = strict_json_loads(conditions)
+            except ValueError:
+                return None
+        if not isinstance(parsed, (dict, list)):
+            return None
+        return find_unsupported_condition(parsed, readers)
 
     def _get_entry(self, section: str, key: str) -> Any:
         """An entry of a datafile section, such as ("schemas", "signUp"), as stored, so treat it as read only, or None."""
