@@ -633,7 +633,10 @@ class SchemaHandle:
             if begin is not None:
                 whole = _Whole(store.compile(begin.node), values, Position([], Lookup(list(begin.mpath), list(begin.scopes))),
                                [step.index if step.kind == "index" else step.key for step in inside], judged)
-        return _Located(store.compile(node), node, Lookup(found.mpath, found.scopes), found.required,
+        # An optional object the input does not hold, or that holds no values once read, asks for none of
+        # its fields, as validating the whole input does not.
+        required = found.required and not (placed and len(inside) > 1 and found.around is ABSENT)
+        return _Located(store.compile(node), node, Lookup(found.mpath, found.scopes), required,
                         found.dependent_on, found.around, found.excluded, read,
                         values if self._in_root_view() else read, list_title, whole)
 
