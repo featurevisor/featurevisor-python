@@ -273,6 +273,9 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
         errors.append({"type": "schema", "message": message, "expected": expected, "actual": actual})
 
     environment, target = assertion.get("environment"), assertion.get("target")
+    expected_constraints = assertion.get("expectedConstraints")
+    # What a form reads at each expected field, through with_input, compared once the value is validated.
+    found_constraints: list[dict[str, Any]] = []
     if datafile is None:
         if not environment:
             message = (f'datafile not found for target "{target}"' if target else
@@ -281,12 +284,18 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
             message = f'datafile not found for environment "{environment}"' + (f' and target "{target}"' if target else "")
         fail(message, "datafile", None)
     elif schema not in (datafile.get("schemas") or {}):
-        fail(f'Target "{target}" does not deliver schema "{schema}". Tag the schema for it, or list it in its includeSchemas.', schema, None)
+        fail(_undelivered_schema_message(schema, environment, target, datafile), schema, None)
     else:
-        sdk = create_featurevisor({"datafile": datafile, "context": assertion.get("context", {}), "logLevel": "fatal"})
+        sdk = create_featurevisor({"datafile": datafile, "context": assertion.get("context", {}),
+                                   "stickyFeatures": assertion.get("stickyFeatures"),
+                                   "stickyVariables": assertion.get("stickyVariables"), "logLevel": "fatal"})
         schemas = create_schemas(sdk)
         try:
             issues = [_describe_issue(issue) for issue in schemas.validate(schema, assertion.get("value")).issues]
+            if isinstance(expected_constraints, list):
+                view = schemas.get(schema).with_input(assertion.get("value"))
+                found_constraints = [_constraints_at(view, expected.get("path") if isinstance(expected, dict) else None)
+                                     for expected in expected_constraints]
         finally:
             schemas.close()
             sdk.close()
@@ -314,12 +323,79 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
                 differences = [f"       missing: {_compact_json(issue)}" for issue in missing]
                 differences += [f"       unexpected: {_compact_json(issue)}" for issue in left]
                 fail("The issues differ from expectedIssues:\n" + "\n".join(differences), assertion["expectedIssues"], issues)
+    if datafile is not None and isinstance(expected_constraints, list):
+        differing = _constraint_differences(expected_constraints, found_constraints)
+        if differing:
+            fail("The constraints differ from expectedConstraints:\n" + "\n".join(differing), expected_constraints,
+                 found_constraints)
     return {
         "description": assertion.get("description", ""),
         "duration": int((time.perf_counter() - started) * 1000),
         "passed": not errors,
         "errors": errors,
     }
+
+
+def _undelivered_schema_message(schema: str, environment: Any, target: Any, datafile: dict[str, Any]) -> str:
+    """Why an assertion's datafile lacks the schema it tests, for each way it can."""
+    if target and datafile.get("schemaVersion") == "2":
+        return (f'Target "{target}" builds datafiles with schema "2", which carry no schemas. Test schema "{schema}" '
+                'without a target, or with one that builds schema "4".')
+    if target:
+        return f'Target "{target}" does not deliver schema "{schema}". Tag the schema for it, or list it in its includeSchemas.'
+    # A datafile without a target carries every schema, so this one could not be read.
+    where = f' for environment "{environment}"' if environment else ""
+    return f'The datafile{where} lacks schema "{schema}", since its file could not be read. Run lint to see why.'
+
+
+def _constraints_at(view: Any, path: Any) -> dict[str, Any]:
+    """A field's constraints as a form reads them from a view, by the names a spec gives them: the object holding
+    it lists them by key, so a row's field reads its row's, and the value itself has its own."""
+    if not isinstance(path, list):
+        raise ValueError(f"A `path` in expectedConstraints is a list, such as [address, city], not {_compact_json(path)}.")
+    if not path:
+        return _constraints_named(view.constraints)
+    last = path[-1]
+    if isinstance(last, int) and not isinstance(last, bool):
+        return {}
+    parent = view.field(".".join(str(part) for part in path[:-1])) if len(path) > 1 else view
+    found = parent.field_constraints.get(last) if isinstance(last, str) else None
+    return _constraints_named(found) if found is not None else {}
+
+
+def _constraints_named(constraints: Any) -> dict[str, Any]:
+    named: dict[str, Any] = {}
+    if constraints.required:
+        named["required"] = True
+    for name, value in (("minLength", constraints.min_length), ("maxLength", constraints.max_length),
+                        ("min", constraints.min), ("max", constraints.max), ("step", constraints.step)):
+        if value is not None:
+            named[name] = value
+    if constraints.multiple:
+        named["multiple"] = True
+    return named
+
+
+def _constraint_differences(expected: list[Any], found: list[dict[str, Any]]) -> list[str]:
+    """A line for each constraint a spec names that a field does not have, numbers by value."""
+    from .schemas._json import same
+
+    lines: list[str] = []
+    for index, wanted in enumerate(expected):
+        if not isinstance(wanted, dict):
+            continue
+        actual = found[index] if index < len(found) else {}
+        for member, want in wanted.items():
+            if member == "path":
+                continue
+            got = actual.get(member, False if member == "required" else _UNDEFINED)
+            if got is _UNDEFINED or not same(got, want):
+                lines.append(f"       {_compact_json(wanted.get('path'))} {member}: expected {_compact_json(want)}, "
+                             f"found {'undefined' if got is _UNDEFINED else _compact_json(got)}")
+    return lines
+
+
+_UNDEFINED = object()
 
 
 def _describe_issue(issue: Any) -> dict[str, Any]:
