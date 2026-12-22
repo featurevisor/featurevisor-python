@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from featurevisor import create_featurevisor
-from featurevisor.schemas import create_schemas
+from featurevisor.schemas import IssueCode, RenderAs, SchemaIssue, create_schemas, flatten_issues, order_issues
 from featurevisor.schemas._json import stringify
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -190,6 +190,67 @@ class BuiltDatafileTests(unittest.TestCase):
                     grouped.setdefault(name, []).append(text)
                 if all(grouped_name_unique(case["data"], name) for name in grouped):
                     self.assertEqual(canonical(handle.from_form_data(grouped)), canonical(case["value"]))
+
+    def test_issues_serialise_and_flatten_as_the_fixture_says(self) -> None:
+        for case in self.expected["cases"]:
+            with self.subTest(schema=case["schema"], value=case["value"]):
+                result = self.schemas(case["context"]).validate(case["schema"], case["value"])
+                sort = lambda issues: sorted(canonical(issue) for issue in issues)  # noqa: E731
+                self.assertEqual(sort(json.loads(json.dumps([issue.to_dict() for issue in result.issues]))), sort(case["issues"]))
+                if result.issues:
+                    self.assertEqual(canonical(json.loads(json.dumps(result.flatten().to_dict()))), canonical(case["flattened"]))
+                    self.assertEqual(set(result.to_dict()), {"issues"})
+                else:
+                    self.assertEqual(set(result.to_dict()), {"value"})
+
+    def test_reads_a_raw_body_as_javascript_does(self) -> None:
+        for case in self.expected["forms"]:
+            with self.subTest(schema=case["schema"], body=case["body"]):
+                handle = self.schemas().get(case["schema"])
+                self.assertEqual(canonical(handle.from_form_data(case["body"])), canonical(case["value"]))
+                self.assertEqual(canonical(handle.from_form_data(case["body"].encode("utf-8"))), canonical(case["value"]))
+
+    def test_merges_a_servers_own_issues(self) -> None:
+        for case in self.expected["merged"]:
+            with self.subTest(schema=case["schema"]):
+                s = self.schemas()
+                handle = s.get(case["schema"])
+                own = [SchemaIssue.of(extra["path"], extra["code"], extra["message"]) for extra in case["extra"]]
+                ordered = order_issues([*own, *s.validate(case["schema"], case["value"]).issues], handle)
+                self.assertEqual([[list(issue.path), issue.code] for issue in ordered], case["ordered"])
+                self.assertEqual(canonical(flatten_issues(ordered).to_dict()), canonical(case["flattened"]))
+
+    def test_a_far_index_is_judged_alone(self) -> None:
+        for case in self.expected["farIndexes"]:
+            with self.subTest(field=case["field"]):
+                field = self.schemas().get(case["schema"]).with_input(case["input"]).field(case["field"])
+                self.assertEqual([canonical(issue.to_dict()) for issue in field.validate(case["value"]).issues],
+                                 [canonical(issue) for issue in case["issues"]])
+
+    def test_translates_the_last_step(self) -> None:
+        def translate(issue, _info):
+            return None if issue.code == "required" else f"{issue.code}|{issue.message}"
+
+        for case in self.expected["translations"]:
+            with self.subTest(schema=case["schema"]):
+                s = create_schemas(create_featurevisor({"datafile": self.datafile, "logLevel": "fatal"}), translate=translate)
+                self.assertEqual([issue.message for issue in s.validate(case["schema"], case["value"]).issues], case["messages"])
+
+    def test_one_handle_follows_each_datafile_with_the_same_revision(self) -> None:
+        steps = self.expected["updates"]
+        f = create_featurevisor({"datafile": steps[0]["datafile"], "logLevel": "fatal"})
+        s = create_schemas(f)
+        handle = s.get(steps[0]["schema"])
+        for step in steps:
+            f.set_datafile(step["datafile"])
+            with self.subTest(hash=step["datafile"]["schemas"][step["schema"]]["hash"]):
+                self.assertEqual([canonical(issue.to_dict()) for issue in handle.validate(step["value"]).issues],
+                                 [canonical(issue) for issue in step["issues"]])
+
+    def test_constants_name_exactly_the_codes_and_kinds(self) -> None:
+        names = lambda cls: sorted(value for key, value in vars(cls).items() if key.isupper())  # noqa: E731
+        self.assertEqual(names(IssueCode), sorted(self.expected["codes"]["issues"]))
+        self.assertEqual(names(RenderAs), sorted(self.expected["codes"]["renderAs"]))
 
 
 def grouped_name_unique(data, name) -> bool:
