@@ -260,6 +260,20 @@ class RequestTests(unittest.TestCase):
 
 
 class FormTests(unittest.TestCase):
+    def test_choices_written_as_constants_and_nullable_lists_read_by_their_kind(self) -> None:
+        _, s = instance({
+            "form": {"hash": "f1", "type": "object", "properties": {
+                "level": {"oneOf": [{"const": 1}, {"const": 2}]},
+                "size": {"oneOf": [{"enum": [1, 2]}, {"const": None}]},
+                "extras": {"oneOf": [{"type": "array", "items": {"type": "string", "enum": ["a", "b"]}},
+                                     {"const": None}]},
+                "loop": {"schema": "loop"},
+            }},
+            "loop": {"hash": "l1", "oneOf": [{"schema": "loop"}, {"const": None}]},
+        })
+        value = s.get("form").from_form_data("level=2&size=1&extras=a&extras=b&loop=1")
+        self.assertEqual(value, {"level": 2, "size": 1, "extras": ["a", "b"], "loop": "1"})
+
     def test_a_form_starts_with_saved_values_and_defaults(self) -> None:
         _, s = instance(FORM)
         handle = s.get("signup")

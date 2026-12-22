@@ -91,9 +91,21 @@ def _field_type(node: Any, resolve: Any) -> str | None:
     return known[0]
 
 
-def _work_out_type(node: Any, resolve: Any) -> str | None:
+def _agreed_kind(kinds: list[str | None]) -> str | None:
+    """The kind several branches' texts are read as: the one they all have, or None where they differ."""
+    first = kinds[0]
+    if all(kind == first for kind in kinds):
+        return None if first in ("object", "array") else first
+    return "number" if all(kind in ("integer", "number") for kind in kinds) else None
+
+
+def _work_out_type(node: Any, resolve: Any, seen: tuple[int, ...] = ()) -> str | None:
+    """The kind of value a field's text fills. A nullable field's is its other branch's, and that of a oneOf of
+    several, such as choices written as constants, is the kind they all have. `seen` holds the nodes on the way, so a
+    schema that comes back to itself stops. Only a walk from the top is kept in the memo, since one cut short by
+    `seen` is not that node's own kind."""
     resolved = resolve_node(node, resolve)
-    if resolved is None:
+    if resolved is None or id(resolved) in seen:
         return None
     if isinstance(resolved.get("type"), str):
         return resolved["type"]
@@ -101,11 +113,15 @@ def _work_out_type(node: Any, resolve: Any) -> str | None:
         return _listed_type(resolved["enum"])
     if "const" in resolved:
         return _listed_type([resolved["const"]])
-    if isinstance(resolved.get("oneOf"), list):
-        branch = non_null_branch(resolved, resolve)
-        if branch is not None and isinstance(branch.get("type"), str):
-            return branch["type"]
-    return None
+    if not isinstance(resolved.get("oneOf"), list):
+        return None
+    inside = seen + (id(resolved),)
+    branches = (resolve_node(each, resolve) for each in resolved["oneOf"])
+    kinds = [_work_out_type(branch, resolve, inside) for branch in branches
+             if branch is not None and branch.get("const", True) is not None]
+    if not kinds:
+        return None
+    return kinds[0] if len(kinds) == 1 else _agreed_kind(kinds)
 
 
 def _read_text(raw: Any, kind: str | None) -> Any:
@@ -385,13 +401,14 @@ def read_form_data(node: Any, entries: Any, resolve: Any, walk: FormWalk) -> For
             else:
                 _keep_row(result, steps, find, resolve)
             continue
-        resolved = resolve_node(field.node, resolve)
+        kind = _field_type(field.node, resolve)
         # A name given several times, or written tags[], fills a list field.
-        if resolved is not None and resolved.get("type") == "array" and steps[-1].kind != "items":
+        if kind == "array" and steps[-1].kind != "items":
             steps = [*steps, ITEMS]
             field = find(steps)
             if field is None:
                 continue
-        _set_at(result, steps, _read_text(raw, _field_type(field.node, resolve)))
+            kind = _field_type(field.node, resolve)
+        _set_at(result, steps, _read_text(raw, kind))
     places = _places_of(result)
     return FormReading(_settle(node, _finish(result), resolve, adjust), places)

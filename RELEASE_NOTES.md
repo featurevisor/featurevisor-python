@@ -59,6 +59,7 @@ New:
 - A reference that comes back to its schema at the same value fails closed at once with `refineError` and `schema_reference_depth`, so branches that each lead back cannot multiply. A listed `const` or `enum` value is checked against every `format`. A path's quotes in brackets lose one at each end, as in JavaScript. What a schema remembers of what a request names is bounded, at 1,024 entries.
 - `starting_values` of a long list is linear, since a list whose rows nothing tells apart is described once.
 - No schema or value runs Python out of stack: walks that take steps without going into the value are counted, a list is checked for repeats in one pass, and two values nested more than 1,024 levels deep are the same.
+- `from_form_data` reads choices written as constants, such as `oneOf: [{const: 1}, {const: 2}]`, as the numbers or booleans they are, nullable or not, and a list that can be `null` by its name given several times. Both were read as text before, which the field's rules refused.
 
 ## 4.3.0
 
