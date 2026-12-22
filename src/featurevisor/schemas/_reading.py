@@ -80,7 +80,8 @@ class _Reading:
     same ones match. Lint refuses a field whose exclusion depends on itself, which is all that could keep them
     from settling, and one round per mutation is then enough."""
 
-    def __init__(self, adjust: Adjust, resolve: Resolver) -> None:
+    def __init__(self, adjust: Adjust, resolve: Resolver, keep_excluded: bool = False) -> None:
+        self._keep_excluded = keep_excluded
         self._adjust = adjust
         self._resolve = resolve
         # A value that nests through references is read once for each schema it meets, however many rounds the
@@ -127,7 +128,7 @@ class _Reading:
             if depth >= MAX_REFERENCE_DEPTH:
                 return value
             # Fields of a variant the value is not are left over from another choice, as an excluded one is.
-            stray = stray_fields(node, value, resolve)
+            stray = [] if self._keep_excluded else stray_fields(node, value, resolve)
             own = value
             if stray:
                 own = dict(value)
@@ -168,13 +169,14 @@ class _Reading:
             field = properties[key] if key_is_own and isinstance(properties, dict) else additional
             if not isinstance(field, dict):
                 continue
-            if "excluded" in field and field["excluded"] is True:
-                absent = True
-            elif "schema" not in field and "oneOf" not in field:
+            excluded = "excluded" in field and field["excluded"] is True
+            if "schema" not in field and "oneOf" not in field:
                 # Nothing to look through, so only a field that says blank: absent can be blank.
-                absent = field.get("blank") == "absent" and _is_blank(given)
+                blank = field.get("blank") == "absent" and _is_blank(given)
             else:
-                absent = _is_blank(given) and child_of(resolve_node(field, resolve), "blank") == "absent"
+                blank = _is_blank(given) and child_of(resolve_node(field, resolve), "blank") == "absent"
+            # A saved excluded value is a value, since it starts with it for when it applies.
+            absent = (excluded and not self._keep_excluded) or blank
             read_value: Any = None
             if not absent:
                 if given is None:
@@ -260,6 +262,6 @@ class _Reading:
             self._known = None
 
 
-def reading_of(adjust: Adjust, resolve: Resolver) -> _Reading:
+def reading_of(adjust: Adjust, resolve: Resolver, keep_excluded: bool = False) -> _Reading:
     """How a validation or a view reads values, with what applies a node's matching mutations."""
-    return _Reading(adjust, resolve)
+    return _Reading(adjust, resolve, keep_excluded)

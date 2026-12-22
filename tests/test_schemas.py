@@ -257,7 +257,7 @@ class SchemasTests(unittest.TestCase):
         by_key = {field.name: field for field in handle.fields}
         self.assertIs(by_key["2fa"], handle.field("2fa"))
         self.assertEqual(by_key["2fa"].path, "2fa")
-        self.assertEqual(by_key["2024"].path, "2024")
+        self.assertEqual(by_key["2024"].path, '["2024"]')
         self.assertEqual(by_key["2024"].render_as, "text")
 
     def test_one_compiled_validator_serves_every_view_and_field_of_an_instance(self) -> None:

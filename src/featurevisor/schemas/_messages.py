@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, NamedTuple, Sequence, TypeGuard
 
 from ._json import is_number, number_text, stringify
-from ._paths import message_path
+from ._paths import format_path, message_path
 from ._types import Message, MessageInfo
 
 
@@ -137,7 +137,7 @@ _KINDS = {"string": "text", "integer": "a whole number", "number": "a number", "
 
 
 def _subject(path: Sequence[Any]) -> str:
-    return "Value" if not path else "Value at " + json.dumps(".".join(str(part) for part in path), ensure_ascii=False)
+    return "Value" if not path else "Value at " + json.dumps(format_path(path), ensure_ascii=False)
 
 
 def _param(params: Mapping[str, Any], name: str) -> str:

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Iterable, Mapping, Sequence
+from dataclasses import replace
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
-from ._derived import is_object_node, non_null_branch, takes_null
+from ._derived import is_object_node, non_null_branch, nullable_of, render_as_of, takes_null
 from ._json import ABSENT, trimmed
 from ._paths import ITEMS, Step, parse_path
-from ._store import locate
-from ._variants import resolve_node
+from ._keywords import describe_keywords, read_keywords
+from ._nodes import MAX_REFERENCE_DEPTH, reference_of
+from ._store import Walk, locate
+from ._variants import resolve_node, variant_for
 
 _NUMBER = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?", re.ASCII)
 _INTEGER = re.compile(r"[+-]?[0-9]+", re.ASCII)
@@ -206,14 +209,16 @@ def _finish(value: Any) -> Any:
     return value
 
 
-def _keep_row(root: dict[str, Any], steps: Sequence[Step], node: Any, resolve: Any) -> None:
-    """Keeps the row an empty input sits in, so a row whose inputs were all empty is still posted."""
+def _keep_row(root: dict[str, Any], steps: Sequence[Step], find: Callable[[Sequence[Step]], Any], resolve: Any) -> None:
+    """Keeps the row of objects an empty input sits in, so a row whose inputs were all empty is still posted."""
     for end in range(len(steps) - 1, -1, -1):
         if steps[end].kind != "index":
             continue
         row = steps[:end + 1]
-        located = locate(resolve, node, row)
-        if located is not None and is_object_node(resolve_node(located.node, resolve)):
+        located = find(row)
+        rules = resolve_node(located.node, resolve) if located is not None else None
+        # A row that can be null is the object of its other branch.
+        if rules is not None and is_object_node(non_null_branch(rules, resolve)):
             _set_at(root, row, {}, True)
             return
 
@@ -222,19 +227,36 @@ def _includes(above: list[Any], own: Any) -> bool:
     return any(each == own if isinstance(own, str) else each is own for each in above)
 
 
-def _settle(node: Any, value: Any, resolve: Any, above: list[Any] | None = None, absent: bool = False) -> Any:
-    """Settles a value read from a form by its schema. A row of objects no input named reads as {}, so every row
-    keeps its index, while other lists close their gaps. An unchecked box reads as false, and a required list
-    with nothing chosen as [], since neither sends anything. That holds at every depth, so an object nothing was
-    sent for holds them too, unless it is one of the objects around it, as in a schema that references itself.
-    An optional one is filled only when that is all it requires, so one that needs a text field stays absent.
-    above names those objects: a schema by its hash, which a view's copies keep, and any other object by itself."""
+def _rules_for(node: Any, value: Any, resolve: Any, adjust: Callable[[Any, Any], Any]) -> dict[str, Any] | None:
+    """The rules a node has for a value: with the mutations that match it applied, through references, the
+    variant the value chooses and a nullable one's other branch, as validating walks them."""
+    current = adjust(node, value)
+    for _ in range(MAX_REFERENCE_DEPTH + 1):
+        if not isinstance(current, dict):
+            return None
+        if isinstance(current.get("schema"), str):
+            following = reference_of(current, resolve)
+        else:
+            following = variant_for(current, value, resolve) or nullable_of(current, resolve, value)
+        if not following:
+            return current
+        current = adjust(following, value)
+    return None
+
+
+def _settle(node: Any, value: Any, resolve: Any, adjust: Callable[[Any, Any], Any], above: list[Any] | None = None,
+            absent: bool = False) -> Any:
+    """Settles a value read from a form by its schema. An unchecked box reads as false, and a required list with
+    nothing chosen as [], since neither sends anything. That holds at every depth, so a required object nothing
+    was sent for holds them too, unless it is one of the objects around it, as in a schema that references
+    itself. An optional object nothing was sent for stays absent, whatever it requires, as a form that never
+    touched it leaves it. above names those objects: a schema by its hash, which a view's copies keep, and any
+    other object by itself."""
     above = [] if above is None else above
-    resolved = resolve_node(node, resolve, value)
-    rules = non_null_branch(resolved, resolve, value) if resolved is not None else None
+    rules = _rules_for(node, value, resolve, adjust)
     if isinstance(value, list):
         items = rules.get("items") if rules is not None and rules.get("type") == "array" else None
-        return [_settle(items, row, resolve, above) for row in value]
+        return [_settle(items, row, resolve, adjust, above) for row in value]
     if not isinstance(value, dict) or rules is None:
         return value
     own = rules.get("hash") or rules
@@ -245,92 +267,131 @@ def _settle(node: Any, value: Any, resolve: Any, above: list[Any] | None = None,
     required = rules["required"] if isinstance(rules.get("required"), list) else []
     for key in list(value):
         child = properties[key] if key in properties else rules.get("additionalProperties")
-        value[key] = _settle(child, value[key], resolve, inside)
+        value[key] = _settle(child, value[key], resolve, adjust, inside)
     for key, field in properties.items():
         if key in value:
             continue
         kind = _field_type(field, resolve)
-        if kind == "boolean":
+        # Only a box reads unticked as false. A yes or no question nobody answered is missing.
+        if render_as_of(field, resolve) == "boolean":
             value[key] = False
         elif kind == "array" and key in required:
             value[key] = []
-        elif kind == "object":
-            filled = _settle(field, {}, resolve, inside, True)
-            # An optional object is filled only when what it fills in is all it needs, so one with a required
-            # text field nobody sent stays absent rather than failing.
-            resolved_field = resolve_node(field, resolve)
-            branch = non_null_branch(resolved_field, resolve) if resolved_field is not None else None
-            needs = branch.get("required") if branch is not None else None
-            if isinstance(filled, dict) and filled and (
-                    key in required or not isinstance(needs, list)
-                    or all(isinstance(name, str) and name in filled for name in needs)):
+        elif kind == "object" and key in required:
+            filled = _settle(field, {}, resolve, adjust, inside, True)
+            if isinstance(filled, dict) and filled:
                 value[key] = filled
     return value
 
 
-_UNSET = object()
-_MAX_PLANS = 1024
-
-
-def _plan(name: str, node: Any, resolve: Any) -> Any:
-    """What a name means for a schema, which no text changes: its steps, whether an empty text clears the field
-    or is an empty item of a list of values, and where a text goes and by what type it is read, or None for a
-    name the schema does not describe or one that reaches a prototype."""
-    steps = parse_path(name)
-    if not steps or len(steps) > _MAX_STEPS or any(step.kind == "key" and step.key in _UNSAFE_KEYS for step in steps):
+def _places_of(value: Any) -> Any:
+    """Where each row a reading kept sits once its list is numbered from 0, by the index it was posted under, so
+    the next reading finds each row's value."""
+    if isinstance(value, _Rows):
+        order = sorted(value.by_index)
+        at = {index: inner for index in order if (inner := _places_of(value.by_index[index])) is not None}
+        return {"rows": (order, at)}
+    if not isinstance(value, dict):
         return None
-    field = locate(resolve, node, steps)
-    if field is None:
-        return None
-    clears = takes_null(field.node, resolve) and _field_type(field.node, resolve) != "array"
-    # A list's item is a value, so an empty one keeps its place.
-    empty_item = steps[-1].kind == "index" and not is_object_node(resolve_node(field.node, resolve))
-    final_steps: list[Step] | None = steps
-    resolved = resolve_node(field.node, resolve)
-    # A name given several times, or written tags[], fills a list field.
-    if resolved is not None and resolved.get("type") == "array" and steps[-1].kind != "items":
-        final_steps = [*steps, ITEMS]
-        field = locate(resolve, node, final_steps)
-        if field is None:
-            final_steps = None
-    kind = _field_type(field.node, resolve) if field is not None else None
-    return steps, clears, empty_item, final_steps, kind
+    keys = {key: inner for key, each in value.items() if (inner := _places_of(each)) is not None}
+    return {"keys": keys} if keys else None
 
 
-def read_form_data(node: Any, data: Any, resolve: Any) -> Any:
+def _placed_steps(steps: Sequence[Step], places: Any) -> list[Step]:
+    """A name's steps with each index as the place its row has in the last reading, whose rows are numbered from
+    0, so the row's value is found. A row the last reading did not keep has no value, and reads as any row does."""
+    at = places
+    placed: list[Step] = []
+    for step in steps:
+        if step.kind == "key":
+            at = at.get("keys", {}).get(step.key) if isinstance(at, dict) else None
+            placed.append(step)
+            continue
+        if step.kind != "index":
+            at = None
+            placed.append(step)
+            continue
+        rows = at.get("rows") if isinstance(at, dict) else None
+        order, positions = rows if rows is not None else ([], {})
+        position = order.index(step.index) if step.index in order else -1
+        at = positions.get(step.index) if rows is not None else None
+        if position == -1:
+            placed.append(ITEMS)
+        else:
+            placed.append(step if position == step.index else Step("index", index=position))
+    return placed
+
+
+class FormWalk(NamedTuple):
+    """How a reading finds each name's field: by the last reading's value, the mutations it matches and what
+    keywords read."""
+
+    value: Any
+    """The last reading, as the rules read it, or ABSENT for the first."""
+    adjust: Callable[[Any, Any], Any]
+    rows: Any = None
+    """Where the last reading's rows sit."""
+    read: Any = None
+
+
+class FormReading(NamedTuple):
+    """What a reading gives: the value, and where its rows sit, for reading again."""
+
+    value: Any
+    rows: Any = None
+
+
+def _is_empty_file(raw: Any) -> bool:
+    """Whether a form entry is what a browser posts for a file input nobody used: a file with no name and nothing
+    in it, which reads as an empty text does."""
+    return (not isinstance(raw, (str, bytes)) and getattr(raw, "filename", None) in ("", None)
+            and getattr(raw, "size", None) == 0)
+
+
+def read_form_data(node: Any, entries: Any, resolve: Any, walk: FormWalk) -> FormReading:
     """Reads names and texts by a schema's types: names such as address.city or items[0].name nest, a name given
     several times fills a list field, an empty text is absent, or None for a nullable field, numbers and
     booleans are read from their text, and names the schema does not describe are left out, as is any that would
-    reach an object's prototype. A list's rows come in index order, numbered from 0, and every row posted stays:
-    a row whose inputs were all empty is an empty object, and an empty text named by its index in a list of
-    values is an empty string."""
+    reach an object's prototype. A list's rows come in index order, numbered from 0, and every row posted stays.
+    Each name is found as validating walks to it: every row and open value under the mutations its own value
+    brings, and a variant's field by the variant the value chooses."""
     result: dict[str, Any] = {}
-    forms = resolve.memo("forms")
-    plans = forms.get(node)
-    if plans is None:
-        plans = {}
-        if isinstance(node, dict):
-            forms.put(node, plans)
-    for name, raw in entries_of(data):
-        plan = plans.get(name, _UNSET)
-        if plan is _UNSET:
-            plan = _plan(name, node, resolve)
-            # Names are a request's, so only so many are remembered.
-            if len(plans) < _MAX_PLANS:
-                plans[name] = plan
-        if plan is None:
+    adjust = walk.adjust
+    last = Walk(walk.value, 0, adjust)
+
+    def find(steps: Sequence[Step]) -> Any:
+        found = locate(resolve, node, _placed_steps(steps, walk.rows), walk=last)
+        if found is None:
+            return None
+        if walk.read is not None and isinstance(found.node, dict) and read_keywords(found.node):
+            return replace(found, node=describe_keywords(found.node, walk.read, found.around))
+        return found
+
+    for name, entry in entries_of(entries):
+        raw = "" if _is_empty_file(entry) else entry
+        steps = parse_path(name)
+        if not steps or len(steps) > _MAX_STEPS or any(step.kind == "key" and step.key in _UNSAFE_KEYS for step in steps):
             continue
-        steps, clears, empty_item, final_steps, final_kind = plan
+        field = find(steps)
+        if field is None:
+            continue
         if raw == "":
             # Clearing a nullable field is how a form sets it to None.
-            if clears:
+            if takes_null(field.node, resolve) and _field_type(field.node, resolve) != "array":
                 _set_at(result, steps, None)
-            elif empty_item:
+            # A list's item is a value, so an empty one keeps its place.
+            elif steps[-1].kind == "index" and not is_object_node(resolve_node(field.node, resolve)):
                 _set_at(result, steps, "")
             else:
-                _keep_row(result, steps, node, resolve)
+                _keep_row(result, steps, find, resolve)
             continue
-        if final_steps is None:
-            continue
-        _set_at(result, final_steps, _read_text(raw, final_kind))
-    return _settle(node, _finish(result), resolve)
+        resolved = resolve_node(field.node, resolve)
+        # A name given several times, or written tags[], fills a list field.
+        if resolved is not None and resolved.get("type") == "array" and steps[-1].kind != "items":
+            steps = [*steps, ITEMS]
+            field = find(steps)
+            if field is None:
+                continue
+        _set_at(result, steps, _read_text(raw, _field_type(field.node, resolve)))
+    places = _places_of(result)
+    return FormReading(_settle(node, _finish(result), resolve, adjust), places)

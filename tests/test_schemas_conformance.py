@@ -288,6 +288,74 @@ class BuiltDatafileTests(unittest.TestCase):
                 self.assertEqual([canonical(issue.to_dict()) for issue in result.issues],
                                  [canonical(issue) for issue in case["issues"]])
 
+    def test_reads_form_data_by_the_value(self) -> None:
+        section = self.expected["byValue"]
+        s = create_schemas(create_featurevisor({"datafile": section["datafile"], "logLevel": "fatal"}))
+        for case in section["forms"]:
+            with self.subTest(schema=case["schema"], body=case["body"]):
+                handle = s.get(case["schema"])
+                if "input" in case:
+                    handle = handle.with_input(case["input"])
+                value = handle.from_form_data(case["body"])
+                self.assertEqual(canonical(value), canonical(case["value"]))
+                self.assertEqual([canonical(issue.to_dict()) for issue in handle.validate(value).issues],
+                                 [canonical(issue) for issue in case["issues"]])
+
+    def test_describes_fields_by_the_value(self) -> None:
+        section = self.expected["byValue"]
+        for case in section["fields"]:
+            with self.subTest(schema=case["schema"], field=case["field"]):
+                s = create_schemas(create_featurevisor({"datafile": section["datafile"], "context": case["context"],
+                                                        "logLevel": "fatal"}))
+                handle = s.get(case["schema"])
+                if "input" in case:
+                    handle = handle.with_input(case["input"])
+                if case["field"]:
+                    handle = handle.field(case["field"])
+                found = described(handle)
+                self.assertEqual(found["path"], case["path"])
+                self.assertEqual(found["renderAs"], case["renderAs"])
+                self.assertEqual(canonical(found["constraints"]), canonical(case["constraints"]))
+                self.assertEqual(canonical(found["annotations"]), canonical(case["annotations"]))
+                self.assertEqual(sorted(found["reads"]), sorted(case["reads"]))
+                self.assertEqual(canonical({read: sorted(found["dependents"][read]) for read in found["dependents"]}),
+                                 canonical({read: sorted(each) for read, each in case["dependents"].items()}))
+                self.assertEqual({"required": sorted(found["progress"]["required"]), "missing": sorted(found["progress"]["missing"])},
+                                 {"required": sorted(case["progress"]["required"]), "missing": sorted(case["progress"]["missing"])})
+                if "value" in case:
+                    self.assertEqual([canonical(issue.to_dict()) for issue in handle.validate(case["value"]).issues],
+                                     [canonical(issue) for issue in case["issues"]])
+
+    def test_starts_by_the_value(self) -> None:
+        section = self.expected["byValue"]
+        s = create_schemas(create_featurevisor({"datafile": section["datafile"], "logLevel": "fatal"}))
+        for case in section["starts"]:
+            with self.subTest(schema=case["schema"], saved=case["saved"]):
+                self.assertEqual(canonical(s.get(case["schema"]).starting_values(copy.deepcopy(case["saved"]))),
+                                 canonical(case["startingValues"]))
+
+    def test_a_datafile_that_keeps_its_revision_reaches_the_version(self) -> None:
+        for case in [self.expected["keptRevision"]]:
+            steps = case["steps"]
+            f = create_featurevisor({"datafile": steps[0]["datafile"], "context": case["context"], "logLevel": "fatal"})
+            s = create_schemas(f)
+            handle = s.get(case["schema"])
+            before = handle.version
+            for step in steps:
+                f.set_datafile(step["datafile"])
+                with self.subTest(schema=case["schema"], changed=step["versionChanged"]):
+                    self.assertEqual(handle.version != before, step["versionChanged"])
+                    before = handle.version
+                    self.assertEqual({name: each.to_dict() for name, each in handle.field_constraints.items()}, step["constraints"])
+                    self.assertEqual([canonical(issue.to_dict()) for issue in handle.validate(case["value"]).issues],
+                                     [canonical(issue) for issue in step["issues"]])
+
+    def test_writes_a_path_as_the_reader_reads_it(self) -> None:
+        for case in self.expected["paths"]:
+            with self.subTest(schema=case["schema"], field=case["field"]):
+                handle = self.schemas().get(case["schema"]).field(case["field"])
+                self.assertEqual((handle.path, handle.name), (case["path"], case["name"]))
+
 
 def grouped_name_unique(data, name) -> bool:
     return [each for each, _ in data].count(name) == 1

@@ -6,7 +6,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence, TypeVar, Union
 
-from ._paths import parse_path
+from ._paths import format_path, parse_path
 
 T = TypeVar("T")
 _LAST = 9007199254740991
@@ -35,7 +35,7 @@ class SchemaIssue:
     @property
     def field(self) -> str:
         """The path as a field name with dots, such as "items.0.name"."""
-        return ".".join(str(part) for part in self.path)
+        return format_path(self.path)
 
     @classmethod
     def of(cls, path: Iterable[str | int], code: str, message: str) -> SchemaIssue:
@@ -75,7 +75,7 @@ def flatten_issues(issues: Iterable[Any]) -> FlattenedIssues:
     fields: dict[str, list[str]] = {}
     for issue in issues:
         if issue.path:
-            fields.setdefault(".".join(map(str, issue.path)), []).append(issue.message)
+            fields.setdefault(format_path(issue.path), []).append(issue.message)
         else:
             form.append(issue.message)
     return FlattenedIssues(form, fields)

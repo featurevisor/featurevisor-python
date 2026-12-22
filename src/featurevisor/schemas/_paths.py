@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -53,6 +54,33 @@ def reads_as_key(key: str) -> bool:
     return key != "" and not any(character in key for character in ".[]") and _step(key).kind == "key"
 
 
+def _read_quoted(path: str, start: int) -> tuple[str, int] | None:
+    """The text of a key quoted in brackets, from the quote at start, and where the bracket after it closes, or
+    None where no bracket follows the closing quote. A backslash escapes the next character, and double quotes
+    read as JSON reads them."""
+    quote = path[start]
+    index = start + 1
+    while index < len(path):
+        character = path[index]
+        if character == "\\":
+            index += 2
+            continue
+        if character != quote:
+            index += 1
+            continue
+        if path[index + 1:index + 2] != "]":
+            return None
+        inside = path[start + 1:index]
+        key = re.sub(r"\\(.)", r"\1", inside)
+        if quote == '"':
+            try:
+                key = json.loads(f'"{inside}"')
+            except ValueError:
+                pass
+        return key, index + 1
+    return None
+
+
 def parse_path(path: str) -> list[Step]:
     """A number after a dot or in brackets is an index, so items.0 and items[0] are the same."""
     steps: list[Step] = []
@@ -69,6 +97,11 @@ def parse_path(path: str) -> list[Step]:
             if key:
                 steps.append(_step(key))
             key = ""
+            quoted = _read_quoted(path, index + 1) if path[index + 1:index + 2] in ('"', "'") else None
+            if quoted is not None:
+                steps.append(Step("key", key=quoted[0]))
+                index = quoted[1] + 1
+                continue
             end = path.find("]", index)
             inside = path[index + 1:] if end == -1 else path[index + 1:end]
             # Classified before the quotes come off, so ["0"] stays the key 0.
@@ -82,9 +115,55 @@ def parse_path(path: str) -> list[Step]:
     return steps
 
 
+def quoted_key(key: str) -> str:
+    """A key in brackets, quoted as JSON quotes text, for a key parse_path would read otherwise: one with a dot,
+    a bracket or nothing in it, *, or digits that read as an index."""
+    return f"[{json.dumps(key, ensure_ascii=False)}]"
+
+
+def join_key(at: str, key: str) -> str:
+    """A path with a key after it: by a dot, or quoted in brackets where a path would read the key otherwise."""
+    if not reads_as_key(key):
+        return at + quoted_key(key)
+    return key if at == "" else f"{at}.{key}"
+
+
+def join_paths(at: str, path: str) -> str:
+    """Two paths as one, the second written from where the first ends, which may start with a bracket."""
+    if at == "" or path == "":
+        return at + path
+    return at + path if path[0] == "[" else f"{at}.{path}"
+
+
 def format_steps(steps: Sequence[Step]) -> str:
-    """A handle's path, such as items[].name."""
-    return ".".join(step.part for step in steps).replace(".[]", "[]")
+    """A path as a handle writes it, the one writer of paths: keys by dots, each quoted in brackets where a path
+    would read it otherwise, such as labels["member.joined"], indexes by dots, [] for every item and * for every
+    value."""
+    text = ""
+    for step in steps:
+        if step.kind == "key":
+            text = join_key(text, step.key)
+        elif step.kind == "index":
+            text = str(step.index) if text == "" else f"{text}.{step.index}"
+        elif step.kind == "items":
+            text += "[]"
+        else:
+            text = "*" if text == "" else f"{text}.*"
+    return text
+
+
+def format_path(path: Sequence[Any]) -> str:
+    """A path as a field name with dots, such as items.0.name, the names forms give their inputs: indexes by dots,
+    and keys as format_steps writes them, quoted where a path would read them otherwise."""
+    if len(path) == 1 and isinstance(path[0], str) and reads_as_key(path[0]):
+        return path[0]
+    text = ""
+    for part in path:
+        if isinstance(part, int) and not isinstance(part, bool):
+            text = str(part) if text == "" else f"{text}.{part}"
+        else:
+            text = join_key(text, str(part))
+    return text
 
 
 def message_path(field: str) -> list[str]:

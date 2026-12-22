@@ -412,3 +412,50 @@ class RoundOneTests(unittest.TestCase):
         self.assertEqual(find([{"attribute": "plan", "operator": "within", "value": [1]}]), "operator within")
         self.assertIsNone(find("dutch"))
         self.assertIsNone(find([{"input": "age", "operator": "equals", "value": 1}], {"readers": {"input": None}}))
+
+
+class RoundTwoTests(unittest.TestCase):
+    def test_a_check_gives_json_params_or_fails_closed(self) -> None:
+        from featurevisor.schemas import Refinement
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"slug": {"type": "string"}}}}
+        _f, s = schemas_for(schemas)
+        handle = s.get("s", refine=[Refinement("free", lambda value, info: {"params": {"when": object()}}, "slug")])
+        self.assertEqual([issue.code for issue in handle.validate({"slug": "a"}).issues], ["refineError"])
+
+    def test_a_check_runs_only_for_a_field_the_rules_have_now(self) -> None:
+        from featurevisor.schemas import Refinement
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"slug": {"type": "string", "excluded": True}}}}
+        _f, s = schemas_for(schemas)
+        calls: list[Any] = []
+        handle = s.get("s", refine=[Refinement("free", lambda value, info: calls.append(value) or True, "slug")])
+        self.assertTrue(handle.validate({"slug": "a"}).valid)
+        self.assertEqual(calls, [])
+
+    def test_a_check_that_reads_its_own_field_across_rows_has_the_other_rows_as_dependents(self) -> None:
+        from featurevisor.schemas import Refinement
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"rows": {"type": "array", "items": {
+            "type": "object", "properties": {"email": {"type": "string"}}}}}}}
+        _f, s = schemas_for(schemas)
+        handle = s.get("s", refine=[Refinement("unique", lambda value, info: True, "rows[].email", reads=["rows[].email"])])
+        self.assertEqual(handle.dependents("rows.2.email"), ["rows[].email"])
+
+    def test_subscribe_follows_the_version_and_a_context_change(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"n": {"type": "string", "maxLength": 10}},
+                         "mutations": [{"key": "paying", "conditions": "paying", "operations": [
+                             {"op": "set", "path": ["properties", "n", "maxLength"], "value": 80}]}]}}
+        f = create_featurevisor({"datafile": {**datafile_of(schemas), "segments": {"paying": {"conditions": json.dumps(
+            {"attribute": "plan", "operator": "equals", "value": "paid"})}}}, "logLevel": "fatal", "context": {"plan": "free"}})
+        handle = create_schemas(f).get("s")
+        calls: list[int] = []
+        stop = handle.subscribe(lambda: calls.append(1))
+        f.set_context({"locale": "nl"})
+        self.assertEqual(calls, [])
+        f.set_context({"plan": "paid"})
+        self.assertEqual(calls, [1])
+        stop()
+
+    def test_field_takes_a_whole_number_for_a_row(self) -> None:
+        schemas = {"s": {"hash": "h", "type": "object", "properties": {"rows": {"type": "array", "items": {"type": "string", "minLength": 2}}}}}
+        _f, s = schemas_for(schemas)
+        row = s.get("s").with_input({"rows": ["ab", "c"]}).field("rows").field(1)
+        self.assertFalse(row.validate("c").valid)

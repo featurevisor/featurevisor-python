@@ -7,6 +7,7 @@ from typing import Any, Callable, TypeVar
 
 from ._engine import Resolver, is_const_list, numbers_of, option_entry
 from ._json import ABSENT, is_number, same, truthy
+from ._paths import join_key
 from ._nodes import annotations_of, child_of
 from ._types import FieldConstraints, SchemaOption, make_option
 from ._variants import resolve_node
@@ -56,21 +57,23 @@ def takes_null(node: Any, resolve: Resolver, seen: set[int] | None = None) -> bo
 
 
 def _is_boolean_choice(values: list[Any] | None) -> bool:
-    """Whether a choice is between booleans, such as const true for accepting terms."""
+    """Whether choices are a box to tick: booleans, null aside, with one answer, such as const true for accepting
+    terms. Two answers, true and false, are a yes or no question, which no unticked box can answer."""
     return values is not None and any(isinstance(value, bool) for value in values) and all(
-        isinstance(value, bool) or value is None for value in values)
+        isinstance(value, bool) or value is None for value in values) and (
+        not any(value is True for value in values) or not any(value is False for value in values))
 
 
 def _empty_fails(rules: dict[str, Any], resolve: Resolver) -> bool:
     """Whether an input left empty fails a field's rules, as required tells a browser. An unchecked box reads as
     false and a required list with nothing chosen as [], so each passes unless its rules say otherwise. A
     nullable field, which reads it as None, never reaches here."""
-    if rules.get("type") == "boolean":
-        return False
     if rules.get("type") == "array":
         return is_number(rules.get("minItems")) and rules["minItems"] > 0
     values = _values_of(rules, resolve)
-    return not _is_boolean_choice(values) or not any(value is False for value in values or [])
+    if values is None:
+        return rules.get("type") != "boolean"
+    return not _is_boolean_choice(values) or not any(value is False for value in values)
 
 
 def _range_of(rules: dict[str, Any]) -> dict[str, Any]:
@@ -150,13 +153,14 @@ def _by_path(node: Any, resolve: Resolver, read: Callable[[Any, bool], T | None]
         listed = current.get("required")
         required: list[Any] = listed if isinstance(listed, list) else []
         for key, child in properties.items():  # type: ignore[union-attr]
-            path = prefix + key
+            # A key a path would read otherwise is quoted, as a handle's path writes it.
+            path = join_key(prefix, key)
             found = read(child, key in required)
             if found is not None:
                 result[path] = found
             rules = _rules_of(child, resolve)
             if rules is not None and is_object_node(rules):
-                collect(rules, path + ".")
+                collect(rules, path)
         chain.pop()
 
     rules = _rules_of(node, resolve)

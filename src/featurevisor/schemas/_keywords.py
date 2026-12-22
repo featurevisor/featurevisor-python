@@ -169,6 +169,15 @@ def _fits(keyword: str, value: Any) -> bool:
     return keyword.endswith("imum") or (is_integer(value) and value >= 0)
 
 
+def _waits_for_key(source: dict[str, Any], around: Any) -> bool:
+    """Whether a source is a lookup keyed by a field of the object around, which has no value yet."""
+    key = source.get("key")
+    if not isinstance(source.get("lookup"), dict) or not isinstance(key, dict) or not isinstance(key.get("input"), str):
+        return False
+    found = read_input(around, key["input"])
+    return found is ABSENT or found is None
+
+
 def resolve_keywords(node: dict[str, Any], names: Sequence[str], read: Reader, around: Any) -> ResolvedKeywords:
     """A node's keywords with each read answered. It stops at the first read with no value the keyword can
     use, unless the read says to skip the keyword or what to use instead. None counts as no value, since no
@@ -177,6 +186,12 @@ def resolve_keywords(node: dict[str, Any], names: Sequence[str], read: Reader, a
     resolved = ResolvedKeywords(rules)
     for keyword in names:
         source = node[keyword]
+        # A form not filled in yet has no value for a field a lookup is keyed by, which is no fault of the
+        # schema's, so the limit waits for it, as an entry waits, and says nothing. A value ifMissing gives is
+        # what the author said to use without one.
+        if not isinstance(source.get("ifMissing"), dict) and _waits_for_key(source, around):
+            del rules[keyword]
+            continue
         value = read_source(source, read, around)
         if value is ABSENT or value is None:
             if_missing = source.get("ifMissing")

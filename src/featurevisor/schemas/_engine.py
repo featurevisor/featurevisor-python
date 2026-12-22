@@ -88,7 +88,7 @@ class Position:
     that passes never does."""
 
     __slots__ = ("_parent", "_key", "_mstep", "_path", "_mpath", "scopes", "title", "own", "around", "level", "mlen",
-                 "list_title")
+                 "list_title", "value_key")
 
     def __init__(self, path: list[Any], lookup: Lookup, around: Any = ABSENT) -> None:
         self._parent: Position | None = None
@@ -103,6 +103,8 @@ class Position:
         """The object the field sits in, whose fields a lookup's key can read."""
         self.level = len(path)
         self.mlen = len(lookup.mpath)
+        self.value_key: str | None = None
+        """For a field's handle on an open object's value, its key, which its issues carry."""
         self.list_title: str | None = None
         """For a list's item without a title of its own, the list's, which its issues carry instead."""
 
@@ -122,6 +124,7 @@ class Position:
         made.level = self.level + 1
         made.mlen = self.mlen if mstep is None else self.mlen + 1
         made.list_title = None
+        made.value_key = None
         return made
 
     def move(self, key: Any, mstep: str | None) -> Position:
@@ -214,6 +217,10 @@ def report(run: Run, at: Position, code: str, params: dict[str, Any], own: str |
         return
     lookup = at.lookup
     # The field's title, so a message can say {title} is required, or for an item without one its list's.
+    # An open object's value's key, so a message can name which, never over a key of the issue's own.
+    value_key = at.value_key if at.value_key is not None else (str(at._key) if at._mstep == "*" else None)
+    if value_key is not None and "key" not in params:
+        params = {**params, "key": value_key}
     title = lookup.title if lookup.title is not None else at.list_title
     if title is not None:
         params = {**params, "title": title}
@@ -942,9 +949,10 @@ def _rule_of(rules: Any, path: Sequence[Any], code: str, params: Mapping[str, An
 
         node = current if isinstance(current, dict) else {}
         variants = variants_of(node, resolve) if node else None
-        # Which variant it is, is always asked for, and a variant can ask for its own fields.
+        # Which variant it is, is always asked for while there are variants, so only a change to which branches
+        # there are is about it, never one inside a branch. A variant can ask for its own fields.
         if variants is not None and variants.key == key:
-            at.append("oneOf")
+            return [*at, "oneOf", ANY_BRANCH], False
         elif not asks(node) and _branch_with(node, asks) is not None:
             at += ["oneOf", ANY_BRANCH, *listed]
         else:
@@ -964,6 +972,9 @@ def _asks_for(operation: dict[str, Any], rule: Sequence[Any], code: str, params:
     that adds a key to the list, or takes one out, is about that key alone, while one that sets the list is
     about all of it."""
     if code != "required":
+        return True
+    # A change to which branches there are is about the field that tells them apart, whatever it does.
+    if rule and type(rule[-1]) is int and rule[-1] == ANY_BRANCH:
         return True
     own = operation.get("own")
     if own is not None:
@@ -1380,8 +1391,18 @@ def _unsupported_conditions(node: dict[str, Any], run: Run, resolve: Resolver) -
     return None
 
 
+# The value of an open object that allows any value, additionalProperties: true, which no rule judges.
+ANY_VALUE: dict[str, Any] = {}
+
+
+def _any_value(_value: Any, _run: Run, _at: Position) -> None:
+    return None
+
+
 def compile_node(node: Any, resolve: Resolver) -> Validator:
     """Compiles a schema node into a validator, with its messages and title in scope."""
+    if node is ANY_VALUE:
+        return _any_value
     validate = _compile_known_node(node, resolve)
     if not isinstance(node, dict) or not ((isinstance(node.get("mutations"), list) and node["mutations"])
                                           or (isinstance(node.get("issues"), list) and node["issues"])):

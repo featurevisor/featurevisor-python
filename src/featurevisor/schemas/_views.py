@@ -11,7 +11,7 @@ from ._engine import (Matcher, Resolver, condition_tree, has_mutations, inputs_o
 from ._json import ABSENT, key_of, same
 from ._keywords import (READ_KEYWORDS, Reader, describe_keywords, inputs_of_source, is_default_read, read_keywords)
 from ._nodes import INLINED, MAX_REFERENCE_DEPTH, child_of, follow_node, reference_of
-from ._paths import Step
+from ._paths import Step, format_steps, join_key, join_paths, parse_path
 from ._types import SchemaProgress
 from ._variants import variant_for, variants_of
 
@@ -361,6 +361,12 @@ def reads_values(node: Any, resolve: Resolver) -> bool:
     return some_node(node, resolve, _holds_reads)
 
 
+def reads_form_again(node: Any, resolve: Resolver) -> bool:
+    """Whether a schema has mutations or variants, so how its form data reads depends on what was read."""
+    return some_node(node, resolve, lambda each: (isinstance(each.get("mutations"), list) and bool(each["mutations"]))
+                     or variants_of(each, resolve) is not None)
+
+
 def holds_mutations(node: Any, resolve: Resolver) -> bool:
     """Whether a node, or any under it, at any depth and through references, has mutations."""
     return some_node(node, resolve, lambda each: isinstance(each.get("mutations"), list) and bool(each["mutations"]))
@@ -420,25 +426,31 @@ def place(values: Any, steps: Sequence[Step], value: Any) -> Any:
     return values
 
 
-def _join(at: str, path: str) -> str:
-    """A field path joined as reads_of writes them: dots between keys, and [] after a list."""
-    return f"{at}.{path}" if at else path
+def _join_dots(at: str, path: str) -> str:
+    """A dot path, as conditions and entries write the fields they read, from a node's path, written as field
+    takes paths, a key quoted where a path would read it otherwise."""
+    if path == "":
+        return at
+    result = at
+    for part in path.split("."):
+        result = join_key(result, part)
+    return result
 
 
 def _child_at(at: str, name: str | None, many: str | None) -> str:
     """Where a child of a node sits: a field by its key, the items of a list, or the values of an open object."""
-    if name:
-        return _join(at, name)
+    if name is not None:
+        return join_key(at, name)
     if many == "[]":
         return f"{at}[]"
-    return _join(at, many) if many else at
+    return join_paths(at, "*") if many else at
 
 
 def _placed(at: str, path: str) -> str:
     """A path relative to a node, which may be the node's own or start at its items, joined to the node's."""
     if not path:
         return at
-    return at + path if path[0] == "[" else _join(at, path)
+    return join_paths(at, path)
 
 
 @dataclass
@@ -556,25 +568,25 @@ def reads_of(node: Any, resolve: Resolver) -> list[str]:
         # A lookup's key is a field beside this one, which nothing names from the field itself.
         if owner is not None:
             for keyword in read_keywords(current):
-                inputs_of_source(current[keyword], lambda path: add(_join(owner, path)))
+                inputs_of_source(current[keyword], lambda path: add(_join_dots(owner, path)))
         for keyword in ("mutations", "issues"):
             listed = current.get(keyword)
             if not isinstance(listed, list):
                 continue
             for entry in listed:
                 inputs_of(entry.get("conditions") if isinstance(entry, dict) else None,
-                          lambda path: add(_join(at, path)))
+                          lambda path: add(_join_dots(at, path)))
         # What a mutation writes reads once it matches, as what the node holds does.
         for _mutation, _operation, written in writes_of(current, resolve):
             visit(written.part, _placed(at, written.at), seen, _owner_of(at, written, owner))
         # What tells variants apart is read, to know which fields there are.
         variants = variants_of(current, resolve)
         if variants is not None:
-            add(_join(at, variants.key))
+            add(join_key(at, variants.key))
         # A key that brings others is read, to know whether they are required.
         if isinstance(current.get("dependentRequired"), dict):
             for trigger in current["dependentRequired"]:
-                add(_join(at, trigger))
+                add(join_key(at, trigger))
         key = current.get("schema")
         if isinstance(key, str) and key not in seen:
             visit(reference_of(current, resolve), at, [*seen, key], owner)
@@ -633,7 +645,7 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
             return
         if owner is not None:
             for keyword in read_keywords(current):
-                inputs_of_source(current[keyword], lambda path: add(_join(owner, path), at))
+                inputs_of_source(current[keyword], lambda path: add(_join_dots(owner, path), at))
         writes = writes_of(current, resolve)
 
         def listed(field_at: str, keyword: str) -> list[Any]:
@@ -647,9 +659,9 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
 
             def changed(path: str, fields: list[str] = fields, excludes: bool = excludes) -> None:
                 for changed_field in fields:
-                    add(_join(at, path), _placed(at, changed_field))
+                    add(_join_dots(at, path), _placed(at, changed_field))
                     if excludes:
-                        hides.append((_join(at, path), _placed(at, changed_field)))
+                        hides.append((_join_dots(at, path), _placed(at, changed_field)))
 
             inputs_of(mutation.get("conditions"), changed)
             # What it writes reads once the mutation matches, as what the node holds does.
@@ -658,29 +670,29 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
             for entry in current["issues"]:
                 if not isinstance(entry, dict):
                     continue
-                target = _join(at, entry["path"]) if isinstance(entry.get("path"), str) else at
+                target = _join_dots(at, entry["path"]) if isinstance(entry.get("path"), str) else at
                 reads: list[str] = []
-                inputs_of(entry.get("conditions"), lambda path: reads.append(_join(at, path)))
+                inputs_of(entry.get("conditions"), lambda path: reads.append(_join_dots(at, path)))
                 params = entry.get("params")
                 if isinstance(params, dict):
                     for param in params.values():
-                        inputs_of_source(param, lambda path: reads.append(_join(at, path)))
+                        inputs_of_source(param, lambda path: reads.append(_join_dots(at, path)))
                 entries.append((reads, target))
         # Choosing another variant takes away the fields of the one before.
         variants = variants_of(current, resolve)
         if variants is not None:
-            by = _join(at, variants.key)
+            by = join_key(at, variants.key)
             for branch, _constant in variants.branches:
                 for name in branch["properties"]:
-                    add(by, _join(at, name))
+                    add(by, join_key(at, name))
                     if name != variants.key:
-                        hides.append((by, _join(at, name)))
+                        hides.append((by, join_key(at, name)))
         if isinstance(current.get("dependentRequired"), dict):
             for trigger, brought in current["dependentRequired"].items():
                 names: list[str] = []
                 _names_in(brought, names)
                 for name in names:
-                    add(_join(at, trigger), _join(at, name))
+                    add(join_key(at, trigger), join_key(at, name))
         key = current.get("schema")
         if isinstance(key, str) and key not in seen:
             visit(reference_of(current, resolve), at, [*seen, key], owner)
@@ -737,7 +749,7 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
         for child, name, many in _children(current):
             path = _child_at(at, name, many)
             if name and holds_object_field(child):
-                fields = [_join(path, field_name) for field_name in own_fields(child, seen, [])]
+                fields = [join_key(path, field_name) for field_name in own_fields(child, seen, [])]
                 found: list[str] = []
                 inside(child, path, seen, found)
                 for read in found:
@@ -776,9 +788,9 @@ def canonical_read(steps: Sequence[Step]) -> tuple[str, list[int]]:
     indexes: list[int] = []
     for step in steps:
         if step.kind == "key":
-            path = _join(path, step.key)
+            path = join_key(path, step.key)
         elif step.kind == "values":
-            path = _join(path, "*")
+            path = join_paths(path, "*")
         else:
             path = f"{path}[]"
             if step.kind == "index":
@@ -790,16 +802,30 @@ def place_indexes(dependent: str, changed: str, indexes: Sequence[int]) -> str:
     """A dependent's path for a form library, with the indexes of the field that changed where the two share a
     list, so a row's dependents are that row's: items[].price for items.2.room is items.2.price. A list they do
     not share keeps []."""
-    parts = dependent.split("[]")
-    changed_parts = changed.split("[]")
-    out = parts[0]
-    for each in range(1, len(parts)):
+    steps = parse_path(dependent)
+    changed_steps = parse_path(changed)
+
+    def same(step: Step, other: Step | None) -> bool:
+        return other is not None and step.kind == other.kind and (step.kind != "key" or step.key == other.key)
+
+    placed: list[Step] = []
+    used = 0
+    unshared = False
+    for at, step in enumerate(steps):
+        if step.kind != "items" or unshared:
+            placed.append(step)
+            continue
         # The same list in both, reached by the same fields, and an index the change names.
-        shared = each - 1 < len(indexes) and "[]".join(parts[:each]) == "[]".join(changed_parts[:each])
+        shared = used < len(indexes) and all(
+            same(each, changed_steps[position] if position < len(changed_steps) else None)
+            for position, each in enumerate(steps[:at + 1]))
         if not shared:
-            return f"{out}[]{'[]'.join(parts[each:])}"
-        out = f"{out + '.' if out else ''}{indexes[each - 1]}{parts[each]}"
-    return out
+            unshared = True
+            placed.append(step)
+            continue
+        placed.append(Step("index", index=indexes[used]))
+        used += 1
+    return format_steps(placed)
 
 
 def _is_choice(field: Any, value: Any, resolve: Resolver) -> bool:
@@ -816,7 +842,7 @@ def _is_choice(field: Any, value: Any, resolve: Resolver) -> bool:
     return any(offered(item) for item in value) if isinstance(value, list) else offered(value)
 
 
-def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver) -> SchemaProgress:
+def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver, read: Reader | None = None) -> SchemaProgress:
     """The fields required now in a value, by dots with each row's index, with each node's matching mutations
     applied for the value at it, inside the objects and rows the value holds, and those of them without a value.
     A field that is not there is absent, as validation reads it."""
@@ -848,7 +874,7 @@ def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver) -> Sch
             if "items" not in resolved:
                 return
             for index, item in enumerate(held):
-                visit(resolved["items"], _join(at, str(index)), item, followed, depth)
+                visit(resolved["items"], join_paths(at, str(index)), item, followed, depth)
             return
         if not isinstance(held, dict):
             return
@@ -860,20 +886,23 @@ def progress_of(node: Any, value: Any, adjust: Adjust, resolve: Resolver) -> Sch
             # An object is no field to fill: its own required fields are, below.
             if child_of(field, "excluded") is True or holds_object(field, resolve):
                 continue
-            path = _join(at, name)
+            path = join_key(at, name)
             given = held.get(name, ABSENT)
             required.append(path)
-            if given is ABSENT or given == [] and isinstance(given, list) or not _is_choice(field, given, resolve):
+            # The choices it has now, such as those a lookup by another field gives.
+            choices = (describe_keywords(field, read, held) if read is not None and isinstance(field, dict)
+                       and read_keywords(field) else field)
+            if given is ABSENT or given == [] and isinstance(given, list) or not _is_choice(choices, given, resolve):
                 missing.append(path)
         if properties:
             # In name order, which every SDK can follow whatever its maps keep. A required object nothing was
             # entered for counts what it asks for.
             for name in sorted(properties):
                 if name in held:
-                    visit(properties[name], _join(at, name), held[name], followed, depth)
+                    visit(properties[name], join_key(at, name), held[name], followed, depth)
                 elif (name in keys and child_of(properties[name], "excluded") is not True
                       and holds_object(properties[name], resolve)):
-                    visit(properties[name], _join(at, name), {}, followed, depth)
+                    visit(properties[name], join_key(at, name), {}, followed, depth)
 
     visit(node, "", value, [], 0)
     return SchemaProgress(tuple(required), tuple(missing))

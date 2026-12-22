@@ -12,16 +12,16 @@ from typing import Any, Callable, Sequence
 
 from ..modules import FeaturevisorModule
 from ._derived import nullable_of
-from ._engine import Matcher, Resolver, Validator, compile_node, mutated_rules, required_keys
+from ._engine import ANY_VALUE, Matcher, Resolver, Validator, compile_node, mutated_rules, required_keys
 from ._json import ABSENT
 from ._keywords import Reader
 from ._messages import Scope as MessageScope
-from ._nodes import MAX_REFERENCE_DEPTH, NodeCache, child_of, reference_of
+from ._nodes import MAX_REFERENCE_DEPTH, NodeCache, annotations_of, child_of, reference_of
 from ._patterns import compile_pattern
 from ._paths import Step
 from ._reading import reads_input
-from ._variants import variant_for, variant_with
-from ._views import outside_reads_of, context_mutates, holds_entries, Adjust, always_changes, follows_context, holds_mutations, reads_values, varies
+from ._variants import Unchosen, variant_for, variant_with
+from ._views import reads_form_again, outside_reads_of, context_mutates, holds_entries, Adjust, always_changes, follows_context, holds_mutations, reads_values, varies
 
 SECTION = "schemas"
 NAME = "@featurevisor/schemas"
@@ -223,6 +223,10 @@ class Store:
     def context_mutates(self, key: str) -> bool:
         """Whether a schema has mutations that read the context alone, which a handle outside a view applies."""
         return self._fact("contextMutates", key, context_mutates)
+
+    def reads_form_again(self, key: str) -> bool:
+        """Whether a schema has mutations or variants, so its form data is read again under what it read."""
+        return self._fact("formAgain", key, reads_form_again)
 
     def holds_mutations(self, key: str) -> bool:
         """Whether a schema has mutations anywhere, which a form read from posted text is read again under."""
@@ -435,6 +439,8 @@ class Location:
     """Whether the field, or one it sits in, is excluded."""
     open: bool = True
     """Whether the path names no one value, outside a view or past [] or *, so any variant can be there."""
+    read_only: bool = False
+    """Whether an object the field sits in is read only, which makes the field read only too."""
 
 
 @dataclass
@@ -452,6 +458,14 @@ def _has_field(node: dict[str, Any], key: str) -> bool:
     return isinstance(node.get("properties"), dict) and key in node["properties"]
 
 
+def _values_node(node: dict[str, Any]) -> Any:
+    """The node of an open object's values: its additionalProperties schema, or any value where it is true."""
+    additional = node.get("additionalProperties")
+    if isinstance(additional, dict):
+        return additional
+    return ANY_VALUE if additional is True and not isinstance(node, Unchosen) else None
+
+
 def locate(resolve: Any, root: Any, steps: Sequence[Step], mpath: Sequence[str] = (),
            scopes: Sequence[MessageScope] = (), walk: Walk | None = None) -> Location | None:
     """Follows a path from a node, through references, properties, array items and the values an open object
@@ -463,6 +477,7 @@ def locate(resolve: Any, root: Any, steps: Sequence[Step], mpath: Sequence[str] 
     dependent_on: str | None = None
     around: Any = ABSENT
     excluded = False
+    read_only = False
     open_ = walk is None or walk.open
     mpath = list(mpath)
     scopes = list(scopes)
@@ -477,6 +492,9 @@ def locate(resolve: Any, root: Any, steps: Sequence[Step], mpath: Sequence[str] 
         # has variants without end leads nowhere.
         passed: list[Any] = []
         resolved = adjust(node, value) if adjust else node
+        # An object that is read only makes every field inside it read only, as excluded reaches them.
+        read_only = (read_only or child_of(annotations_of(node, resolve), "readOnly") is True
+                     or child_of(child_of(resolved, "annotations"), "readOnly") is True)
         while True:
             if not isinstance(resolved, dict) or len(passed) > MAX_REFERENCE_DEPTH or any(resolved is each for each in passed):
                 return None
@@ -520,8 +538,8 @@ def locate(resolve: Any, root: Any, steps: Sequence[Step], mpath: Sequence[str] 
                 # can say the field does not apply, and it is judged rather than let through.
                 excluded = excluded or (child_of(node, "excluded") is True and (walk is None or index >= walk.start))
                 mpath.append(step.key)
-            elif isinstance(resolved.get("additionalProperties"), dict):
-                node = resolved["additionalProperties"]
+            elif (values := _values_node(resolved)) is not None:
+                node = values
                 mpath.append("*")
             else:
                 return None
@@ -531,9 +549,10 @@ def locate(resolve: Any, root: Any, steps: Sequence[Step], mpath: Sequence[str] 
             continue
 
         if step.kind == "values":
-            if not isinstance(resolved.get("additionalProperties"), dict):
+            values = _values_node(resolved)
+            if values is None:
                 return None
-            node = resolved["additionalProperties"]
+            node = values
             mpath.append("*")
             # * names no one value.
             open_ = True
@@ -551,4 +570,4 @@ def locate(resolve: Any, root: Any, steps: Sequence[Step], mpath: Sequence[str] 
         if in_view:
             value = (value[step.index] if step.kind == "index" and isinstance(value, list) and step.index < len(value)
                      else ABSENT)
-    return Location(node, mpath, scopes, value, required, dependent_on, around, excluded, open_)
+    return Location(node, mpath, scopes, value, required, dependent_on, around, excluded, open_, read_only)

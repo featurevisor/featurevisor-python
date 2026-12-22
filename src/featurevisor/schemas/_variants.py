@@ -173,10 +173,16 @@ def _settle(node: dict[str, Any], variants: Variants, index: int, resolve: Resol
     return settled
 
 
+class Unchosen(dict[str, Any]):
+    """The node of variants no value has chosen yet, which take any key only until one is chosen: its
+    additionalProperties says only that nobody can tell an extra key yet, not that any key is a field."""
+
+
 def _settled_at(node: dict[str, Any], entry: Known, index: int, resolve: Resolver) -> dict[str, Any]:
     settled = entry.settled.get(index)
     if settled is None:
-        settled = entry.settled[index] = _settle(node, entry.found, index, resolve)  # type: ignore[arg-type]
+        made = _settle(node, entry.found, index, resolve)  # type: ignore[arg-type]
+        settled = entry.settled[index] = Unchosen(made) if index == -1 else made
     return settled
 
 

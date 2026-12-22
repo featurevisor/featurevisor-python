@@ -96,11 +96,18 @@ class Schemas:
         return self._store.entry(key) is not None
 
     def _listen(self, callback: Callable[[], None]) -> Callable[[], None]:
-        stop = self._store.f.on("datafile_set", lambda details: callback())
+        # A datafile and a change of the context or the sticky values, which a version follows too.
+        stops = [self._store.f.on(event, lambda details: callback())
+                 for event in ("datafile_set", "context_set", "sticky_features_set", "sticky_variables_set")]
+
+        def stop_all() -> None:
+            for stop in stops:
+                stop()
+
         with self._lock:
             listener_id = self._next
             self._next += 1
-            self._listeners[listener_id] = stop
+            self._listeners[listener_id] = stop_all
 
         def unsubscribe() -> None:
             with self._lock:
