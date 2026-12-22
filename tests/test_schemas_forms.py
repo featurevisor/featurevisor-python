@@ -117,6 +117,13 @@ class ReadingTests(unittest.TestCase):
         self.assertIsNone(view.field("nickname").payload)
         self.assertIsNone(s.get("profile").payload)
 
+    def test_a_value_that_failed_is_the_value_given(self) -> None:
+        _, s = instance(READING)
+        given = {"name": " A ", "nickname": "  "}
+        result = s.validate("profile", given)
+        self.assertEqual([issue.code for issue in result.issues], ["minLength"])
+        self.assertIs(result.value, given)
+
     def test_a_number_that_is_not_one_is_blank(self) -> None:
         _, s = instance(READING)
         result = s.validate("profile", {"name": "Ada", "age": math.nan})

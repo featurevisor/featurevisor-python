@@ -1036,7 +1036,7 @@ value = sign_up.from_form_data(pairs)
 result = sign_up.validate(value)
 ```
 
-Keep blank values, since a name sent empty is how a form clears a field. With `body` of `email=user-1%40example.com&displayName=+Ada+&accountType=business&taxId=&newsletter=on&invites.0.name=Bo&invites.1.name=&submit=Save`, the value is:
+Keep blank values, since a name sent empty is how a form clears a field. A framework's own multi value dictionary goes in as the lists it holds, such as `dict(request.POST.lists())` for Django's `QueryDict`. With `body` of `email=user-1%40example.com&displayName=+Ada+&accountType=business&taxId=&newsletter=on&invites.0.name=Bo&invites.1.name=&submit=Save`, the value is:
 
 ```python
 {
