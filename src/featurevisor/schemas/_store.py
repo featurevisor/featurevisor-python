@@ -53,7 +53,9 @@ class Store:
         # What is kept by the identity of a node, one cache for every handle, view and field of this instance:
         # validators, the rules of a node with the mutations of an id applied, so a view's nodes are the same
         # objects for the same matches, each reference's schema with its overrides, and each node's variants.
-        self._memos = {name: NodeCache() for name in ("compiled", "mutated", "uses", "variants")}
+        self._memos = {name: NodeCache() for name in ("compiled", "mutated", "uses", "variants", "types")}
+        # What reading form data works out per name, kept for a few nodes so a view's copies cannot fill it.
+        self._memos["forms"] = NodeCache(256)
         # What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key.
         # Asked on every validation, so it makes no text to look one up.
         self._facts: dict[str, dict[str, bool]] = {}

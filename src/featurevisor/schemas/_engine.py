@@ -65,10 +65,13 @@ class Run:
     """How many references the walk follows at this point, which only a value nested as deep can need."""
     following: list[Any] = field(default_factory=list)
     """The references being followed, each by its schema and the depth in the value it was followed at."""
+    matched: list[Any] = field(default_factory=list)
+    """The mutations that matched each node and value this validation asked about, as node, value and id in
+    turn, so reading a value and judging it ask the SDK once."""
 
     def trial_run(self) -> Run:
         return Run(self.schema, self.sources, self.translate, self.match, self.read, self.reading, trial=True,
-                   depth=self.depth, following=self.following)
+                   depth=self.depth, following=self.following, matched=self.matched)
 
 
 class Position:
@@ -109,14 +112,15 @@ class Position:
         made.mlen = self.mlen if mstep is None else self.mlen + 1
         return made
 
-    def with_lookup(self, scopes: list[Scope], title: str | None) -> Position:
-        """The same place with other messages around it and another title."""
-        made = object.__new__(Position)
-        made._parent, made._key, made._mstep = self._parent, self._key, self._mstep
-        made._path, made._mpath = self._path, self._mpath
-        made.scopes, made.title, made.own = scopes, title, self.own
-        made.around, made.level, made.mlen = self.around, self.level, self.mlen
-        return made
+    def move(self, key: Any, mstep: str | None) -> Position:
+        """The next field or item beside this one, which a walk moves one place through instead of making one
+        for each. That is safe since nothing keeps a place once the walk below it returns: an issue takes its
+        path and its words as it is reported. A step is never None here, so the message depth stays."""
+        self._key = key
+        self._mstep = mstep
+        self._path = None
+        self._mpath = None
+        return self
 
     @property
     def path(self) -> list[Any]:
@@ -421,6 +425,7 @@ def _compile_string(node: dict[str, Any], resolve: Resolver, strict: bool = Fals
     return validate
 
 
+_SAFE_INT = 9007199254740992
 _NUMBER_KEYWORDS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
 
 
@@ -497,8 +502,9 @@ def _compile_array(node: dict[str, Any], resolve: Resolver, strict: bool = False
             repeated = _repeated_at(value)
             if repeated != -1:
                 report(run, at, "uniqueItems", {"index": repeated})
+        position: Position | None = None
         for index, item in enumerate(value):
-            position = at.child(index, "[]", at.around)
+            position = at.child(index, "[]", at.around) if position is None else position.move(index, "[]")
             if items is not None:
                 items(item, run, position)
             elif not isinstance(item, str):
@@ -545,7 +551,11 @@ def _compile_object(node: dict[str, Any], resolve: Resolver, strict: bool = Fals
     properties = node["properties"] if isinstance(node.get("properties"), dict) else None
     compiled = {key: compile_node(property_, resolve) for key, property_ in (properties or {}).items()}
     # Without dependentRequired, what an object requires is the same for every value.
-    fixed = None if isinstance(node.get("dependentRequired"), dict) else list(required_keys(node, {}).items())
+    fixed = None if isinstance(node.get("dependentRequired"), dict) else [
+        (key, depends_on) for key, depends_on in required_keys(node, {}).items()
+        # What does not apply is never asked for.
+        if child_of((properties or {}).get(key), "excluded") is not True]
+    required_set = frozenset(key for key, _ in fixed) if fixed is not None else frozenset()
     has_additional = "additionalProperties" in node
     additional = node.get("additionalProperties")
     compiled_additional = compile_node(additional, resolve) if isinstance(additional, dict) else None
@@ -558,24 +568,32 @@ def _compile_object(node: dict[str, Any], resolve: Resolver, strict: bool = Fals
             report(run, at, "type", {"type": "object", "received": kind_of(value)})
             return
         # Each key the object requires must be there, whatever properties holds.
-        for key, depends_on in (fixed if fixed is not None else required_keys(node, value).items()):
-            if key in value:
-                continue
-            field_node = (properties or {}).get(key)
-            # What does not apply is never asked for.
-            if child_of(field_node, "excluded") is True:
-                continue
-            # A missing key's issue is at the key, worded by the messages for that field, with its title.
-            report(run, missing_field([*at.path, key], [*at.mpath, key], at.scopes, field_node, resolve),
-                   "required", missing_params(key, depends_on))
+        if fixed is None or not value.keys() >= required_set:
+            for key, depends_on in (fixed if fixed is not None else required_keys(node, value).items()):
+                if key in value:
+                    continue
+                field_node = (properties or {}).get(key)
+                # What does not apply is never asked for.
+                if child_of(field_node, "excluded") is True:
+                    continue
+                # A missing key's issue is at the key, worded by the messages for that field, with its title.
+                report(run, missing_field([*at.path, key], [*at.mpath, key], at.scopes, field_node, resolve),
+                       "required", missing_params(key, depends_on))
+        place: Position | None = None
         for key, child in value.items():
             property_ = compiled.get(key)
             if property_ is not None:
-                property_(child, run, at.child(key, key, value))
+                if place is None:
+                    place = at.child(key, key, value)
+                else:
+                    place._key = place._mstep = key
+                    place._path = place._mpath = None
+                property_(child, run, place)
             elif additional is True:
                 continue
             elif compiled_additional is not None:
-                compiled_additional(child, run, at.child(key, "*", value))
+                place = at.child(key, "*", value) if place is None else place.move(key, "*")
+                compiled_additional(child, run, place)
             elif properties is not None or closed:
                 # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
                 report(run, _untitled(at, key), "additionalProperties", {"key": key})
@@ -630,6 +648,102 @@ def _compile_reference(node: dict[str, Any], resolve: Resolver) -> Validator:
             del following[-2:]
 
     return validate
+
+
+def _tag(value: Any) -> Any:
+    """A plain value as a key that tells a boolean from a number and a number from text, or a list marker for
+    one that is not plain or has no equal, such as NaN."""
+    if value is None:
+        return _NULL_TAG
+    kind = type(value)
+    if kind is str:
+        return value
+    if kind is bool:
+        return (_BOOL_TAG, value)
+    if kind is int or kind is float:
+        number = to_double(value)
+        return (_NUMBER_TAG, number) if number == number else _NEVER
+    return _NEVER
+
+
+_NULL_TAG = ("null",)
+_BOOL_TAG = "b"
+_NUMBER_TAG = "n"
+_NEVER = object()
+
+
+def _plain_set(options: list[Any]) -> tuple[frozenset[str], frozenset[Any]] | None:
+    """The options of an enum as sets, texts apart from the rest, when every one is plain: text, a number, a
+    boolean or null. Anything else, an object or a list, compares deeply."""
+    tagged = []
+    for option in options:
+        if option is not None and type(option) not in (str, bool, int, float):
+            return None
+        tag = _tag(option)
+        if tag is _NEVER:
+            return None
+        tagged.append(tag)
+    return (frozenset(tag for tag in tagged if type(tag) is str),
+            frozenset(tag for tag in tagged if type(tag) is not str))
+
+
+def _direct(node: dict[str, Any], own: Validator) -> Validator:
+    """A node of a type that checks nothing but its kind, as a validator of its own: no keyword reads, no
+    keyword written, nothing to run after the check."""
+    kind = node.get("type")
+    if kind == "string" and not any(key in node for key in ("format", "pattern")) and (
+            "minLength" in node or "maxLength" in node):
+        minimum, maximum = _number_keyword(node, "minLength"), _number_keyword(node, "maxLength")
+        low = -1 if minimum is None else minimum
+        high = math.inf if maximum is None else maximum
+
+        # Python counts code points already, so the length is the length.
+        def validate_bounded_text(value: Any, run: Run, at: Position) -> None:
+            if not isinstance(value, str):
+                report(run, at, "type", {"type": "string", "received": kind_of(value)})
+                return
+            length = len(value)
+            if length < low:
+                report(run, at, "minLength", {"minLength": minimum, "length": length})
+            if length > high:
+                report(run, at, "maxLength", {"maxLength": maximum, "length": length})
+        return validate_bounded_text
+    if kind in ("integer", "number") and ("minimum" in node or "maximum" in node) and not any(
+            key in node for key in _NUMBER_KEYWORDS[2:]):
+        floor, ceiling = _number_keyword(node, "minimum"), _number_keyword(node, "maximum")
+        least = -math.inf if floor is None else to_double(floor)
+        most = math.inf if ceiling is None else to_double(ceiling)
+        number_check = is_integer if kind == "integer" else is_finite_number
+
+        def validate_bounded_number(value: Any, run: Run, at: Position) -> None:
+            if not number_check(value):
+                report(run, at, "type", {"type": kind, "received": kind_of(value)})
+                return
+            # An int within a double is exactly its double, and any other is read as the double it rounds to.
+            number = value if type(value) is float or -_SAFE_INT <= value <= _SAFE_INT else to_double(value)
+            if number < least:
+                report(run, at, "minimum", {"minimum": floor, "value": value})
+            if number > most:
+                report(run, at, "maximum", {"maximum": ceiling, "value": value})
+        return validate_bounded_number
+    if kind == "string" and not any(key in node for key in ("minLength", "maxLength", "format", "pattern")):
+        def validate_text(value: Any, run: Run, at: Position) -> None:
+            if not isinstance(value, str):
+                report(run, at, "type", {"type": "string", "received": kind_of(value)})
+        return validate_text
+    if kind in ("integer", "number") and not any(key in node for key in _NUMBER_KEYWORDS):
+        check = is_integer if kind == "integer" else is_finite_number
+
+        def validate_number(value: Any, run: Run, at: Position) -> None:
+            if not check(value):
+                report(run, at, "type", {"type": kind, "received": kind_of(value)})
+        return validate_number
+    if kind == "boolean":
+        def validate_boolean(value: Any, run: Run, at: Position) -> None:
+            if not isinstance(value, bool):
+                report(run, at, "type", {"type": "boolean", "received": kind_of(value)})
+        return validate_boolean
+    return own
 
 
 def _compile_rules(node: dict[str, Any], resolve: Resolver) -> Validator:
@@ -691,11 +805,23 @@ def _compile_rules(node: dict[str, Any], resolve: Resolver) -> Validator:
         return validate_read
     if isinstance(node.get("enum"), list):
         options = node["enum"]
+        known = _plain_set(options)
+        if known is not None:
+            texts, tagged = known
+
+            # Plain values are found in a set, and only a value not found is compared deeply, to word the issue.
+            def validate_known(value: Any, run: Run, at: Position) -> None:
+                if (value in texts) if type(value) is str else (_tag(value) in tagged):
+                    if typed is not None:
+                        typed(value, run, at)
+                    return
+                listed(options, value, run, at)
+            return validate_known
 
         def validate_enum(value: Any, run: Run, at: Position) -> None:
             listed(options, value, run, at)
         return validate_enum
-    return own
+    return _direct(node, own)
 
 
 def _compile_typed(node: dict[str, Any], resolve: Resolver) -> Typed:
@@ -850,15 +976,28 @@ def matched_of(mutation_id: str) -> list[int]:
     return [int(index) for index in mutation_id.split(",") if index]
 
 
-def matching_mutations(node: dict[str, Any], value: Any, match: Matcher) -> str:
-    """Which of a node's mutations match the value at it, as an id such as "0,2,"."""
+MATCHED_LIMIT = 32
+
+
+def matching_mutations(node: dict[str, Any], value: Any, match: Matcher, memo: list[Any] | None = None) -> str:
+    """Which of a node's mutations match the value at it, as an id such as "0,2,". With a memo, the list a
+    validation keeps of what it asked, the same node and value are asked once."""
+    if memo is not None:
+        for index in range(0, len(memo), 3):
+            if memo[index] is node and memo[index + 1] is value:
+                return memo[index + 2]
     # input reads the value at this node, so a mutation in address reads the address's own fields.
     reader = input_reader(value)
-    return "".join(
+    found = "".join(
         f"{index},"
         for index, mutation in enumerate(node["mutations"])
         if match(mutation.get("conditions") if isinstance(mutation, dict) else None, reader)
     )
+    if memo is not None:
+        if len(memo) >= MATCHED_LIMIT * 3:
+            del memo[:3]
+        memo += (node, value, found)
+    return found
 
 
 # What sits beside a reference and belongs to the use, so a path to it stays there.
@@ -958,7 +1097,7 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
     variants: dict[str, tuple[Validator | None, dict[str, Any], list[int], Exception | None]] = {}
 
     def validate(value: Any, run: Run, at: Position) -> None:
-        mutation_id = matching_mutations(node, value, run.match)
+        mutation_id = matching_mutations(node, value, run.match, run.matched)
         variant = variants.get(mutation_id)
         if variant is None:
             matched = matched_of(mutation_id)
@@ -1170,10 +1309,30 @@ def compile_node(node: Any, resolve: Resolver) -> Validator:
     title = own_title(node.get("annotations"))
     if messages is None and title is None:
         return rules
+    # The scopes list of the call before, while the scopes above and the depth are the same.
+    last: tuple[Any, int, list[Scope]] | None = None
 
     def validate(value: Any, run: Run, at: Position) -> None:
-        scopes = [*at.scopes, Scope(messages, at.mlen)] if messages is not None else at.scopes
+        nonlocal last
+        above = at.scopes
+        if messages is None:
+            scopes = above
+        else:
+            known = last
+            if known is not None and known[0] is above and known[1] == at.mlen:
+                scopes = known[2]
+            else:
+                scopes = [*above, Scope(messages, at.mlen)]
+                last = (above, at.mlen, scopes)
+        before_title = at.title
+        at.scopes = scopes
         # A reference's own title wins over the title of the schema it references.
-        rules(value, run, at.with_lookup(scopes, at.title if at.title is not None else title))
+        if before_title is None:
+            at.title = title
+        try:
+            rules(value, run, at)
+        finally:
+            at.scopes = above
+            at.title = before_title
 
     return validate

@@ -19,7 +19,8 @@ Adjust = Callable[[Any, Any], Any]
 """Applies a node's mutations whose conditions match the value at it and the context."""
 
 
-def adjuster(match: Matcher, rules_of: Callable[[Any, str], Any], fail_closed: bool = False) -> Adjust:
+def adjuster(match: Matcher, rules_of: Callable[[Any, str], Any], fail_closed: bool = False,
+             memo: list[Any] | None = None) -> Adjust:
     """Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
     The rules come from the store, so the same matches give the same node. A node whose mutations cannot be
     applied stays as it is, since a view describes a form and validating reports the failure. In a validation,
@@ -30,7 +31,7 @@ def adjuster(match: Matcher, rules_of: Callable[[Any, str], Any], fail_closed: b
         if not has_mutations(node):
             return node
         try:
-            matched = matching_mutations(node, value, match)
+            matched = matching_mutations(node, value, match, memo)
         except Exception:  # noqa: BLE001
             if fail_closed:
                 raise
@@ -99,17 +100,41 @@ def _children(node: dict[str, Any]) -> Iterator[tuple[Any, str | None, str | Non
 
 
 def _map_children(node: dict[str, Any], map_child: Callable[[Any, str | None, str | None], Any]) -> dict[str, Any]:
-    """A copy of a node with each child mapped."""
-    copy = dict(node)
-    if isinstance(node.get("properties"), dict):
-        copy["properties"] = {key: map_child(child, key, None) for key, child in node["properties"].items()}
-    if isinstance(node.get("items"), dict):
-        copy["items"] = map_child(node["items"], None, "[]")
-    if isinstance(node.get("additionalProperties"), dict):
-        copy["additionalProperties"] = map_child(node["additionalProperties"], None, "*")
-    if isinstance(node.get("oneOf"), list):
-        copy["oneOf"] = [map_child(branch, None, None) for branch in node["oneOf"]]
-    return copy
+    """The node with each child mapped. Only what a map changes is copied: a node whose children all map to
+    themselves is the node itself, so a view of a schema nothing changes copies nothing."""
+    copy: dict[str, Any] | None = None
+    properties = node.get("properties")
+    if isinstance(properties, dict):
+        mapped: dict[str, Any] | None = None
+        for index, (key, child) in enumerate(properties.items()):
+            found = map_child(child, key, None)
+            if mapped is not None:
+                mapped[key] = found
+            elif found is not child:
+                mapped = {before: properties[before] for before in list(properties)[:index]}
+                mapped[key] = found
+        if mapped is not None:
+            copy = dict(node)
+            copy["properties"] = mapped
+    items = node.get("items")
+    if isinstance(items, dict):
+        found = map_child(items, None, "[]")
+        if found is not items:
+            copy = dict(node) if copy is None else copy
+            copy["items"] = found
+    additional = node.get("additionalProperties")
+    if isinstance(additional, dict):
+        found = map_child(additional, None, "*")
+        if found is not additional:
+            copy = dict(node) if copy is None else copy
+            copy["additionalProperties"] = found
+    branches = node.get("oneOf")
+    if isinstance(branches, list):
+        found_branches = [map_child(branch, None, None) for branch in branches]
+        if any(a is not b for a, b in zip(found_branches, branches)):
+            copy = dict(node) if copy is None else copy
+            copy["oneOf"] = found_branches
+    return node if copy is None else copy
 
 
 def references_of(node: Any, resolve: Resolver) -> list[str]:

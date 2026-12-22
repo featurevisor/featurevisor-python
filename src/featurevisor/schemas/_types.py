@@ -149,21 +149,27 @@ class SchemaValidationError(ValueError):
         return flatten_issues(self.issues)
 
 
+_CONTEXT_LOCK = threading.RLock()
+
+
 class MessageInfo:
     """What a message function and a translator get besides the issue: the context validation uses."""
 
     def __init__(self, make: Callable[[], dict[str, Any]]) -> None:
         self._make = make
         self._context: dict[str, Any] | None = None
-        self._lock = threading.Lock()
 
     @property
     def context(self) -> dict[str, Any]:
         """The instance's context, with any given to the validation merged over it, merged only when read."""
-        with self._lock:
-            if self._context is None:
-                self._context = self._make()
-            return self._context
+        known = self._context
+        if known is None:
+            # One lock for every validation, taken only for the first read of each.
+            with _CONTEXT_LOCK:
+                if self._context is None:
+                    self._context = self._make()
+                known = self._context
+        return known
 
 
 @dataclass(frozen=True)

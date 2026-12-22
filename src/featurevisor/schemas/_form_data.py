@@ -40,7 +40,18 @@ def _listed_type(values: list[Any]) -> str | None:
 
 
 def _field_type(node: Any, resolve: Any) -> str | None:
-    """The rules a field's text is read by: a nullable field's are its other branch's."""
+    """The rules a field's text is read by: a nullable field's are its other branch's. Worked out once per node
+    and datafile."""
+    memo = resolve.memo("types")
+    known = memo.get(node)
+    if known is None:
+        known = (_work_out_type(node, resolve),)
+        if isinstance(node, dict):
+            memo.put(node, known)
+    return known[0]
+
+
+def _work_out_type(node: Any, resolve: Any) -> str | None:
     resolved = resolve_node(node, resolve)
     if resolved is None:
         return None
@@ -225,6 +236,34 @@ def _settle(node: Any, value: Any, resolve: Any, above: list[Any] | None = None,
     return value
 
 
+_UNSET = object()
+_MAX_PLANS = 1024
+
+
+def _plan(name: str, node: Any, resolve: Any) -> Any:
+    """What a name means for a schema, which no text changes: its steps and the most it indexes, whether an
+    empty text clears the field, and where a text goes and by what type it is read, or None for a name the
+    schema does not describe."""
+    steps = parse_path(name)
+    if not steps or len(steps) > _MAX_STEPS:
+        return None
+    field = locate(resolve, node, steps)
+    if field is None:
+        return None
+    top = max((step.index for step in steps if step.kind == "index"), default=-1)
+    clears = takes_null(field.node, resolve) and _field_type(field.node, resolve) != "array"
+    final_steps: list[Step] | None = steps
+    resolved = resolve_node(field.node, resolve)
+    # A name given several times, or written tags[], fills a list field.
+    if resolved is not None and resolved.get("type") == "array" and steps[-1].kind != "items":
+        final_steps = [*steps, ITEMS]
+        field = locate(resolve, node, final_steps)
+        if field is None:
+            final_steps = None
+    kind = _field_type(field.node, resolve) if field is not None else None
+    return steps, top, clears, final_steps, kind
+
+
 def read_form_data(node: Any, data: Any, resolve: Any) -> Any:
     """Reads names and texts by a schema's types: names such as address.city or items[0].name nest, a name given
     several times fills a list field, an empty text is absent, or None for a nullable field, numbers and booleans
@@ -234,26 +273,33 @@ def read_form_data(node: Any, data: Any, resolve: Any) -> Any:
     result: dict[str, Any] = {}
     entries = entries_of(data)
     room = _Room(len(entries))
+    forms = resolve.memo("forms")
+    plans = forms.get(node)
+    if plans is None:
+        plans = {}
+        if isinstance(node, dict):
+            forms.put(node, plans)
     for name, raw in entries:
-        steps = parse_path(name)
-        if not steps or len(steps) > _MAX_STEPS or any(step.kind == "index" and step.index >= len(entries) for step in steps):
+        plan = plans.get(name, _UNSET)
+        if plan is _UNSET:
+            plan = _plan(name, node, resolve)
+            # Names are a request's, so only so many are remembered.
+            if len(plans) < _MAX_PLANS:
+                plans[name] = plan
+        if plan is None:
             continue
-        field = locate(resolve, node, steps)
-        if field is None:
+        steps, top, clears, final_steps, final_kind = plan
+        # An index no smaller than the number of entries is one no form sends.
+        if top >= len(entries):
             continue
         if raw == "":
             # Clearing a nullable field is how a form sets it to None.
-            if takes_null(field.node, resolve) and _field_type(field.node, resolve) != "array":
+            if clears:
                 _set_at(result, steps, None, room)
             else:
                 _keep_row(result, steps, node, resolve, room)
             continue
-        resolved = resolve_node(field.node, resolve)
-        # A name given several times, or written tags[], fills a list field.
-        if resolved is not None and resolved.get("type") == "array" and steps[-1].kind != "items":
-            steps = [*steps, ITEMS]
-            field = locate(resolve, node, steps)
-            if field is None:
-                continue
-        _set_at(result, steps, _read_text(raw, _field_type(field.node, resolve)), room)
+        if final_steps is None:
+            continue
+        _set_at(result, final_steps, _read_text(raw, final_kind), room)
     return _settle(node, result, resolve)

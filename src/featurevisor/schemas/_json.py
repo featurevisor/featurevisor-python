@@ -16,6 +16,9 @@ ABSENT = MISSING
 # How deep a value is followed where the schema does not say how far it goes.
 MAX_VALUE_DEPTH = 1024
 
+_SCALARS = frozenset((str, int, float, bool, type(None)))
+_TEXT = frozenset((str,))
+
 # How deep `plain` converts, and `_is_plain` looks.
 _MAX_DEPTH = 256
 
@@ -32,13 +35,28 @@ def to_double(value: Any) -> float:
         return math.inf if value > 0 else -math.inf
 
 
+_SAFE = 9007199254740992
+
+
 def is_finite_number(value: Any) -> bool:
     """A number that is not NaN or infinite. An int that does not fit a double reads as Infinity."""
+    kind = type(value)
+    if kind is int:
+        if -_SAFE <= value <= _SAFE:
+            return True
+    elif kind is float:
+        return value - value == 0
     return is_number(value) and math.isfinite(to_double(value))
 
 
 def is_integer(value: Any) -> bool:
     """A finite number with no fraction, so 2.0 is an integer, as in JavaScript."""
+    kind = type(value)
+    if kind is int:
+        if -_SAFE <= value <= _SAFE:
+            return True
+    elif kind is float:
+        return value.is_integer()
     if not is_finite_number(value):
         return False
     return isinstance(value, int) or float(value).is_integer()
@@ -117,6 +135,14 @@ def plain(value: Any, depth: int = 0) -> Any:
     """A value as JSON decodes it: dicts with string keys, lists, strings, numbers,
     booleans and None. Tuples, other sequences and mappings, dataclasses and
     pydantic models are converted, and anything else kept, so an issue names its kind."""
+    kind = type(value)
+    if kind in _SCALARS:
+        return value
+    if kind is dict and _TEXT.issuperset(map(type, value)) and _SCALARS.issuperset(map(type, value.values())):
+        # The common value, a map of text keys to text, numbers, booleans and nulls, is judged in C.
+        return value
+    if kind is list and _SCALARS.issuperset(map(type, value)):
+        return value
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
     if depth > _MAX_DEPTH:
@@ -142,14 +168,14 @@ def plain(value: Any, depth: int = 0) -> Any:
     return value
 
 
-_SCALARS = frozenset((str, int, float, bool, type(None)))
-
-
 def _is_plain(value: Any) -> bool:
     """Whether a value is JSON as decoded all the way down. It walks a level at a time with no stack of its
     own to run out, reads a container once however often it is shared, and stops looking past the depth
     `plain` stops converting at."""
-    if type(value) in _SCALARS:
+    kind = type(value)
+    if kind in _SCALARS:
+        return True
+    if kind is dict and _TEXT.issuperset(map(type, value)) and _SCALARS.issuperset(map(type, value.values())):
         return True
     seen: set[int] = set()
     level: list[Any] = [value]

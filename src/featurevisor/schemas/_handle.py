@@ -211,8 +211,7 @@ class SchemaHandle:
         self.key = key
         """The schema's key, such as "signUp"."""
         self._steps = list(steps)
-        self.path = format_steps(self._steps)
-        """The field's path in its schema, such as "address.city" or "items[].name", or empty for the schema."""
+        self._path: str | None = None
         self._options = dict(options or {})
         self._form = form_messages(self._options.get("messages"))
         self._view = view
@@ -225,6 +224,15 @@ class SchemaHandle:
     @property
     def _store(self):
         return self._schemas._store
+
+    @property
+    def path(self) -> str:
+        """The field's path in its schema, such as "address.city" or "items[].name", or empty for the schema.
+        Made when first read, since a view's field handles are made again for every new input."""
+        text = self._path
+        if text is None:
+            text = self._path = format_steps(self._steps) if self._steps else ""
+        return text
 
     @property
     def name(self) -> str:
@@ -329,10 +337,11 @@ class SchemaHandle:
         store = self._store
         schemas = self._schemas
         context = scope.context
-        reading = (reading_of(adjuster(scope.match, store.mutated_rules, True), store)
+        matched: list[Any] = []
+        reading = (reading_of(adjuster(scope.match, store.mutated_rules, True, matched), store)
                    if store.reads_input(self.key) else None)
         return Run(self.key, Sources(self._form, schemas._messages, MessageInfo(lambda: context)), schemas._translate,
-                   scope.match, scope.read, reading)
+                   scope.match, scope.read, reading, matched=matched)
 
     def _evaluated(self, given: Mapping[str, Any] | None, callback: Callable[[Run], Any]) -> Any:
         """Runs the callback with a run in a read of the schema, so modules' beforeEvaluation
@@ -424,13 +433,13 @@ class SchemaHandle:
             return None
         view, steps = self._view, self._steps
         reading = run.reading
-        if view is None and not steps and self._plain_walk() is None:
+        if view is None and not steps and not store.always_changes(self.key):
             # The schema's own value, which a reading without a walk can only read as it is.
             read = value if reading is None else reading.read(root[0], value)
             return _Located(root[1], root[0], Lookup([]), False, None, ABSENT, False, read, read)
         inside = steps[view.start:] if view is not None else []
         values = self._read_view(root[0], place(view.values, inside, value), reading) if view is not None else None
-        walk = (Walk(values, view.start, adjuster(run.match, store.mutated_rules, True))
+        walk = (Walk(values, view.start, adjuster(run.match, store.mutated_rules, True, run.matched))
                 if view is not None else self._plain_walk())
         found = locate(store, root[0], steps, walk=walk)
         if found is None:

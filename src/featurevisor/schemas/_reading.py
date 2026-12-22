@@ -11,6 +11,9 @@ from ._variants import of_variant, resolve_node, stray_fields, variant_for, vari
 from ._views import Adjust, some_node, writes_of
 
 
+_FLAT = frozenset((str, int, float, bool))
+
+
 def _is_blank(value: Any) -> bool:
     """Whether a value says nothing was entered: None, NaN, or text that is empty or all white space."""
     if value is None:
@@ -67,9 +70,10 @@ class _Reading:
         self._resolve = resolve
         # A value that nests through references is read once for each schema it meets, however many rounds the
         # nodes around it take. Each entry keeps the value and the node it is named by.
-        self._known: dict[int, tuple[Any, dict[int, tuple[Any, Any]]]] = {}
+        # Both are made when a reference or a oneOf first needs them, which most validations never do.
+        self._known: dict[int, tuple[Any, dict[int, tuple[Any, Any]]]] | None = None
         # By the oneOf and the value, the branch that took it and how that branch read it.
-        self._taken: dict[int, tuple[Any, dict[Any, tuple[Any, Any, Any]]]] = {}
+        self._taken: dict[int, tuple[Any, dict[Any, tuple[Any, Any, Any]]]] | None = None
         self._differs = False
         self._settling = False
 
@@ -79,6 +83,10 @@ class _Reading:
         as validating follows it does not run out of Python's stack."""
         if not isinstance(node, dict):
             return value
+        # Text, a number or a boolean under a node with no reference and no oneOf reads as given, or trimmed.
+        kind = type(value)
+        if kind in _FLAT and "schema" not in node and "oneOf" not in node:
+            return trimmed(value) if kind is str and node.get("trim") is True else value
         resolve = self._resolve
         reference = node.get("schema")
         if isinstance(reference, str):
@@ -89,9 +97,12 @@ class _Reading:
             read = self._read if "mutations" in target else self._under
             if not isinstance(value, (dict, list)):
                 return read(target, value, depth + 1)
-            entry = self._known.get(id(value))
+            known = self._known
+            if known is None:
+                known = self._known = {}
+            entry = known.get(id(value))
             if entry is None:
-                entry = self._known[id(value)] = (value, {})
+                entry = known[id(value)] = (value, {})
             found = entry[1].get(id(target))
             if found is None:
                 found = entry[1][id(target)] = (target, read(target, value, depth + 1))
@@ -113,7 +124,7 @@ class _Reading:
             if branch is not None:
                 return self._read(branch, value, depth)
             if self._settling:
-                taken = self._taken.get(id(node))
+                taken = self._taken.get(id(node)) if self._taken is not None else None
                 took = taken[1].get(key_of(value)) if taken is not None and taken[0] is node else None
                 if took is not None:
                     return self._read(took[1], took[2], depth)
@@ -140,20 +151,30 @@ class _Reading:
             field = properties[key] if isinstance(properties, dict) and key in properties else additional
             if not isinstance(field, dict):
                 continue
-            absent = _is_excluded(field) or (
-                _is_blank(given) and child_of(resolve_node(field, resolve), "blank") == "absent")
-            found = None
+            if "excluded" in field and field["excluded"] is True:
+                absent = True
+            elif "schema" not in field and "oneOf" not in field:
+                # Nothing to look through, so only a field that says blank: absent can be blank.
+                absent = field.get("blank") == "absent" and _is_blank(given)
+            else:
+                absent = _is_blank(given) and child_of(resolve_node(field, resolve), "blank") == "absent"
+            read_value: Any = None
             if not absent:
-                found = given if given is None else (self._read if "mutations" in field else self._under)(
-                    field, given, depth)
-                if is_same(found, given):
+                if given is None:
+                    continue
+                kind = type(given)
+                if kind in _FLAT and "mutations" not in field and "schema" not in field and "oneOf" not in field:
+                    read_value = trimmed(given) if kind is str and field.get("trim") is True else given
+                else:
+                    read_value = (self._read if "mutations" in field else self._under)(field, given, depth)
+                if read_value is given or is_same(read_value, given):
                     continue
             if copy is None:
                 copy = dict(value)
             if absent:
                 del copy[key]
             else:
-                copy[key] = found
+                copy[key] = read_value
         return value if copy is None else copy
 
     def _read(self, node: Any, value: Any, depth: int = 0) -> Any:
@@ -197,22 +218,25 @@ class _Reading:
         return False
 
     def took(self, node: Any, value: Any, branch: Any, read: Any) -> None:
-        entry = self._taken.get(id(node))
+        taken = self._taken
+        if taken is None:
+            taken = self._taken = {}
+        entry = taken.get(id(node))
         if entry is None:
-            entry = self._taken[id(node)] = (node, {})
+            entry = taken[id(node)] = (node, {})
         entry[1][key_of(value)] = (value, branch, read)
         self._differs = self._differs or not is_same(read, value)
 
     def settled(self, node: Any, value: Any) -> Any:
         if not self._differs:
             return value
-        self._known = {}
+        self._known = None
         self._settling = True
         try:
             return self._read(node, value)
         finally:
             self._settling = False
-            self._known = {}
+            self._known = None
 
 
 def reading_of(adjust: Adjust, resolve: Resolver) -> _Reading:

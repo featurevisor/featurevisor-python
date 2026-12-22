@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Sequence, TypeGuard
+from typing import Any, Mapping, NamedTuple, Sequence, TypeGuard
 
 from ._json import is_number, number_text, stringify
 from ._paths import message_path
@@ -32,8 +32,7 @@ class Lookup:
     own: str | None = None
 
 
-@dataclass(frozen=True)
-class Sources:
+class Sources(NamedTuple):
     """What wording an instance and a form bring, for one validation."""
 
     form: Mapping[str, Mapping[str, Message]]
@@ -272,7 +271,8 @@ def choose_message(code: str, params: Mapping[str, Any], path: Sequence[Any], lo
         return fill_template(own_message, params)
     # An option source's enum names no list, so a wording that fills one in is passed over.
     listless = code == "enum" and "options" not in params and "titles" not in params
-    form = sources.form.get(SEPARATOR.join(lookup.mpath), {}).get(code)
+    # Joined only for a form that has messages.
+    form = sources.form.get(SEPARATOR.join(lookup.mpath), {}).get(code) if sources.form else None
     if _is_message(form) and _fits(form, listless):
         said = _apply(form, params, sources.info)
         if said is not None:
