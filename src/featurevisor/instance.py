@@ -972,22 +972,54 @@ class Featurevisor:
         # The entry, as the session's requester and as a failure's details, which
         # report_diagnostic copies, so nothing is built for a failure that rarely happens.
         identity = {"type": type_, "key": key} if key is not None else {"type": type_}
-        dependencies = self._get_evaluation_dependencies(request.get("context") or {})
-        session = dependencies["_evaluationSession"]
+        given = request.get("context") or {}
         modules_manager = self.modules_manager
+        # What conditions and reads need, made when one does, or at once for a module's beforeEvaluation.
+        dependencies: dict[str, Any] | None = None
+        context = self.get_context(given)
         # The first failure of an answering evaluation, kept so nothing after it can answer in part.
         failure: Exception | None = None
         module_options: dict[str, Any] | None = None
-        # One session for every condition the package answers in this evaluation.
-        with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity):
-            session.retain(dependencies)
-            evaluated = {**dependencies, "type": type_, "key": key}
+        # The session's frame and the copy of the options for conditions are made the first time a condition
+        # or a read needs them, or at once when a module's beforeEvaluation must see the evaluation. A
+        # package that matches no condition and reads nothing makes neither.
+        evaluated: dict[str, Any] | None = None
+        frame: Any = None
+
+        def enter() -> dict[str, Any]:
+            nonlocal evaluated, frame, dependencies
+            if evaluated is None:
+                if dependencies is None:
+                    dependencies = self._get_evaluation_dependencies(given)
+                    dependencies["context"] = context
+                session = dependencies["_evaluationSession"]
+                frame = session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity)
+                frame.__enter__()
+                session.retain(dependencies)
+                evaluated = {**dependencies, "type": type_, "key": key}
+            return evaluated
+
+        def leave() -> None:
+            nonlocal frame
+            if frame is not None:
+                ended, frame = frame, None
+                ended.__exit__(None, None, None)
+
+        def current() -> dict[str, Any]:
+            if evaluated is None:
+                refresh_evaluation_state(enter())
+            return evaluated  # type: ignore[return-value]
+
+        try:
             # Each phase reads the membership once, when it starts.
             membership = modules_manager.membership
             if membership.before:
-                private = {name: value for name, value in evaluated.items()
+                options = enter()
+                assert dependencies is not None
+                session = dependencies["_evaluationSession"]
+                private = {name: value for name, value in options.items()
                            if name == "_evaluationSession" or name.startswith("__featurevisor_")}
-                public = {name: value for name, value in evaluated.items() if name not in private}
+                public = {name: value for name, value in options.items() if name not in private}
                 try:
                     module_options = modules_manager.run_before_evaluation_modules(public, session.retain, membership)
                     # The SDK's own options and the instance's state, whatever a module returned, as a getter keeps them.
@@ -1006,14 +1038,15 @@ class Featurevisor:
                             "level": "error", "code": "evaluation_error", "message": "beforeEvaluation failed",
                             "originalError": error, "details": identity,
                         })
-            refresh_evaluation_state(evaluated)
+                if evaluated is not None:
+                    refresh_evaluation_state(evaluated)
 
             def match(conditions, readers=None) -> bool:
                 nonlocal failure
                 if failure is not None:
                     raise failure
                 try:
-                    return self._package_conditions_are_matched(conditions, evaluated, readers or {}, type_, key)
+                    return self._package_conditions_are_matched(conditions, current(), readers or {}, type_, key)
                 except Exception as error:
                     if strict:
                         failure = error
@@ -1029,7 +1062,7 @@ class Featurevisor:
                 if failure is not None:
                     raise failure
                 try:
-                    return self._read(source, evaluated)
+                    return self._read(source, current())
                 except Exception as error:
                     # As a condition that fails: it fails the whole of evaluate, and only itself in read.
                     if strict:
@@ -1042,11 +1075,13 @@ class Featurevisor:
                     return MISSING
 
             if not strict:
-                return callback(PackageEvaluationScope(evaluated.get("context"), match, read))
+                return callback(PackageEvaluationScope(
+                    (evaluated.get("context") if evaluated is not None else context), match, read))
 
             evaluation: dict[str, Any]
             try:
-                answer = callback(PackageEvaluationScope(evaluated.get("context"), match, read)) if failure is None else None
+                answer = callback(PackageEvaluationScope(
+                    (evaluated.get("context") if evaluated is not None else context), match, read)) if failure is None else None
                 # A failure, a module's or a condition's, fails the answer whatever the callback did with it.
                 if failure is not None:
                     raise failure
@@ -1064,7 +1099,7 @@ class Featurevisor:
                 membership = modules_manager.membership
                 if membership.after:
                     if module_options is None:
-                        module_options = {name: value for name, value in evaluated.items()
+                        module_options = {name: value for name, value in current().items()
                                           if name != "_evaluationSession" and not name.startswith("__featurevisor_")}
                     evaluation = modules_manager.run_after_evaluation_modules(evaluation, module_options, membership)
             except Exception as error:
@@ -1075,11 +1110,13 @@ class Featurevisor:
                     "level": "error", "code": "evaluation_error", "message": "Package evaluation failed",
                     "originalError": evaluation["error"], "details": identity,
                 })
+        finally:
+            leave()
         # Observed once the evaluation's session has ended, with the context after every beforeEvaluation,
         # by the observers there are now.
         observers = modules_manager.membership.observers
         if observers:
-            modules_manager.observe(evaluation, evaluated.get("context"), "application",
+            modules_manager.observe(evaluation, (evaluated.get("context") if evaluated is not None else context), "application",
                                     self.datafile.failed_observers, observers)
         return evaluation
 

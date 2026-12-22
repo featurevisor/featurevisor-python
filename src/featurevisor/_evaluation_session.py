@@ -8,9 +8,8 @@ import math
 import uuid
 from array import array
 from collections.abc import Mapping, Sequence, Set as AbstractSet
-from contextlib import contextmanager
 from operator import itemgetter
-from typing import Any, Iterator
+from typing import Any
 
 
 class RequirementInputError(ValueError):
@@ -251,6 +250,46 @@ def refresh_evaluation_state(options: dict[str, Any]) -> None:
         options["__featurevisor_initial_datafile"] = options["datafile"]
 
 
+class _Frame:
+    """A frame of an evaluation session, entered with `with`. A class rather than a generator, since every
+    evaluation of every package makes one."""
+
+    __slots__ = ("session", "options", "parent")
+
+    def __init__(self, session: "EvaluationSession", options: dict[str, Any], parent: dict[str, Any] | None) -> None:
+        self.session = session
+        self.options = options
+        self.parent = parent
+
+    def __enter__(self) -> None:
+        session = self.session
+        options = self.options
+        identity = (options.get("type"), options.get("featureKey"), options.get("variableKey"))
+        active = session.active
+        if len(active) + len(session.segments) > 256:
+            raise RequirementInputError("Evaluation dependency depth exceeded")
+        if identity in active or any(identity == session.identity(current) for current in session.current):
+            raise RequirementInputError("Circular evaluation requirement")
+        parent = self.parent if self.parent is not None else dependency_of(options)
+        active.append(identity)
+        session.current.append(parent)
+
+    def __exit__(self, *exc: Any) -> None:
+        session = self.session
+        session.active.pop()
+        session.current.pop()
+        if not session.active:
+            session.memo.clear()
+            session.sticky_refs.clear()
+            for alias in session.aliases:
+                for name in ("_evaluationSession", "__featurevisor_state_version",
+                             "__featurevisor_child_state_version", "__featurevisor_child_sticky_source",
+                             "__featurevisor_child_initial_sticky", "__featurevisor_datafile_source",
+                             "__featurevisor_initial_datafile", "__featurevisor_refreshed_state_version"):
+                    alias.pop(name, None)
+            session.aliases.clear()
+
+
 class EvaluationSession:
     """Request-local prerequisite stack and completed dependency values."""
 
@@ -266,31 +305,8 @@ class EvaluationSession:
     def identity(options: dict[str, Any]) -> tuple[Any, ...]:
         return (options.get("type"), options.get("featureKey"), options.get("variableKey"))
 
-    @contextmanager
-    def frame(self, options: dict[str, Any], parent: dict[str, Any] | None = None) -> Iterator[None]:
-        identity = self.identity(options)
-        if len(self.active) + len(self.segments) > 256:
-            raise RequirementInputError("Evaluation dependency depth exceeded")
-        if identity in self.active or any(identity == self.identity(current) for current in self.current):
-            raise RequirementInputError("Circular evaluation requirement")
-        parent = parent if parent is not None else dependency_of(options)
-        self.active.append(identity)
-        self.current.append(parent)
-        try:
-            yield
-        finally:
-            self.active.pop()
-            self.current.pop()
-            if not self.active:
-                self.memo.clear()
-                self.sticky_refs.clear()
-                for alias in self.aliases:
-                    for name in ("_evaluationSession", "__featurevisor_state_version",
-                                 "__featurevisor_child_state_version", "__featurevisor_child_sticky_source",
-                                 "__featurevisor_child_initial_sticky", "__featurevisor_datafile_source",
-                                 "__featurevisor_initial_datafile", "__featurevisor_refreshed_state_version"):
-                        alias.pop(name, None)
-                self.aliases.clear()
+    def frame(self, options: dict[str, Any], parent: dict[str, Any] | None = None) -> "_Frame":
+        return _Frame(self, options, parent)
 
     def retain(self, options: dict[str, Any]) -> None:
         self.aliases.append(options)
