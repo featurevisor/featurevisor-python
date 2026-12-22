@@ -12,6 +12,7 @@ from typing import Any
 
 from .segment_tests import assert_segment_references, prepare_segment_datafile
 from .instance import create_featurevisor
+from .schemas._paths import format_path
 from .project import FeaturevisorProject, FeaturevisorProjectError, pretty_duration, timed_build
 from .test_checks import CheckError, CheckPreflightError, evaluate_checks_result, preflight_checks
 
@@ -273,6 +274,14 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
         errors.append({"type": "schema", "message": message, "expected": expected, "actual": actual})
 
     environment, target = assertion.get("environment"), assertion.get("target")
+    expected_constraints = assertion.get("expectedConstraints")
+    expected_excluded = assertion.get("expectedExcluded")
+    # The fields the view of the value leaves out, compared once the value is validated.
+    found_excluded: list[list[Any]] = []
+    # What a form reads at each expected field, through with_input, compared once the value is validated.
+    found_constraints: list[dict[str, Any]] = []
+    # The expected entries whose path names no field, by their place in the list.
+    unnamed: set[int] = set()
     if datafile is None:
         if not environment:
             message = (f'datafile not found for target "{target}"' if target else
@@ -281,12 +290,26 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
             message = f'datafile not found for environment "{environment}"' + (f' and target "{target}"' if target else "")
         fail(message, "datafile", None)
     elif schema not in (datafile.get("schemas") or {}):
-        fail(f'Target "{target}" does not deliver schema "{schema}". Tag the schema for it, or list it in its includeSchemas.', schema, None)
+        fail(_undelivered_schema_message(schema, environment, target, datafile), schema, None)
     else:
-        sdk = create_featurevisor({"datafile": datafile, "context": assertion.get("context", {}), "logLevel": "fatal"})
+        sdk = create_featurevisor({"datafile": datafile, "context": assertion.get("context", {}),
+                                   "stickyFeatures": assertion.get("stickyFeatures"),
+                                   "stickyVariables": assertion.get("stickyVariables"), "logLevel": "fatal"})
         schemas = create_schemas(sdk)
         try:
             issues = [_describe_issue(issue) for issue in schemas.validate(schema, assertion.get("value")).issues]
+            if isinstance(expected_constraints, list) or expected_excluded is not None:
+                view = schemas.get(schema).with_input(assertion.get("value"))
+                if isinstance(expected_constraints, list):
+                    for place, expected in enumerate(expected_constraints):
+                        path = expected.get("path") if isinstance(expected, dict) else None
+                        if isinstance(path, list) and not _names_field(view, assertion.get("value"), path):
+                            unnamed.add(place)
+                            found_constraints.append({})
+                        else:
+                            found_constraints.append(_constraints_at(view, path))
+                if expected_excluded is not None:
+                    found_excluded = _excluded_in(view, assertion.get("value"), [], [])
         finally:
             schemas.close()
             sdk.close()
@@ -314,12 +337,157 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
                 differences = [f"       missing: {_compact_json(issue)}" for issue in missing]
                 differences += [f"       unexpected: {_compact_json(issue)}" for issue in left]
                 fail("The issues differ from expectedIssues:\n" + "\n".join(differences), assertion["expectedIssues"], issues)
+    if datafile is not None and isinstance(expected_constraints, list):
+        differing = _constraint_differences(expected_constraints, found_constraints, unnamed)
+        if differing:
+            fail("The constraints differ from expectedConstraints:\n" + "\n".join(differing), expected_constraints,
+                 found_constraints)
+    if datafile is not None and expected_excluded is not None:
+        # Every field listed, and no other, in any order.
+        found_text = [_compact_json(path) for path in found_excluded]
+        expected_text = [_compact_json(path) for path in (expected_excluded if isinstance(expected_excluded, list) else [])]
+        differences = [f"       missing: {path}" for path in expected_text if path not in found_text]
+        differences += [f"       unexpected: {path}" for path in found_text if path not in expected_text]
+        if differences:
+            fail("The excluded fields differ from expectedExcluded:\n" + "\n".join(differences), expected_excluded,
+                 found_excluded)
     return {
         "description": assertion.get("description", ""),
         "duration": int((time.perf_counter() - started) * 1000),
         "passed": not errors,
         "errors": errors,
     }
+
+
+def _undelivered_schema_message(schema: str, environment: Any, target: Any, datafile: dict[str, Any]) -> str:
+    """Why an assertion's datafile lacks the schema it tests, for each way it can."""
+    if target and datafile.get("schemaVersion") == "2":
+        return (f'Target "{target}" builds datafiles with schema "2", which carry no schemas. Test schema "{schema}" '
+                'without a target, or with one that builds schema "4".')
+    if target:
+        return f'Target "{target}" does not deliver schema "{schema}". Tag the schema for it, or list it in its includeSchemas.'
+    # A datafile without a target carries every schema, so this one could not be read.
+    where = f' for environment "{environment}"' if environment else ""
+    return f'The datafile{where} lacks schema "{schema}", since its file could not be read. Run lint to see why.'
+
+
+def _constraints_at(view: Any, path: Any) -> dict[str, Any]:
+    """A field's constraints as a form reads them from a view, by the names a spec gives them: the object holding
+    it lists them by key, so a row's field reads its row's, and the value itself has its own."""
+    if not isinstance(path, list):
+        raise ValueError(f"A `path` in expectedConstraints is a list, such as [address, city], not {_compact_json(path)}.")
+    if not path:
+        # The value itself, which an object's constraints, listed by field, are not about.
+        return {} if view.render_as == "object" else _constraints_named(view.constraints)
+    last = path[-1]
+    if isinstance(last, int) and not isinstance(last, bool):
+        return {}
+    # A path is walked by its keys and indexes and written as a handle writes one, never joined with dots, so a
+    # key that holds a dot is one key.
+    parent = view.field(format_path(path[:-1])) if len(path) > 1 else view
+    found = parent.field_constraints.get(format_path([last])) if isinstance(last, str) else None
+    return _constraints_named(found) if found is not None else {}
+
+
+def _refusal_message(source: str, entry: Any) -> str:
+    """What lint says of a spec it refuses: the source, the path joined with dots, and lint's message."""
+    path = entry.get("path", []) if isinstance(entry, dict) else []
+    message = entry.get("message", "") if isinstance(entry, dict) else str(entry)
+    where = ", " + ".".join(str(part) for part in path) if path else ""
+    return f"{source}{where}: {message}"
+
+
+def _excluded_in(handle: Any, value: Any, path: list[Any], found: list[list[Any]]) -> list[list[Any]]:
+    """The fields a view leaves out, as expectedExcluded lists them: every field of each object the value holds,
+    the root included, and each key it holds besides, such as one of another variant, and each row of each list
+    it holds. An excluded field is listed, and nothing inside it."""
+    is_object = isinstance(value, dict)
+    if isinstance(value, list) and handle.render_as == "list":
+        for index, row in enumerate(value):
+            if isinstance(row, (dict, list)):
+                _excluded_in(handle.field(str(index)), row, [*path, index], found)
+    elif is_object or not path:
+        keys = list(handle._field_keys)
+        if is_object:
+            keys += [key for key in value if key not in keys]
+        for key in keys:
+            child = handle._child(key)
+            own = value.get(key) if is_object else None
+            if child.excluded:
+                found.append([*path, key])
+            elif isinstance(own, (dict, list)):
+                _excluded_in(child, own, [*path, key], found)
+    return found
+
+
+def _names_field(view: Any, value: Any, path: list[Any]) -> bool:
+    """Whether each step of a path leads somewhere, so a misspelt one does not read as a field with no
+    constraints. Text is a key the value holds, a field the object lists, or a key whose values the schema
+    describes. A number is a row the value holds, or any row of a list, since a form can add it."""
+    at, held = view, value
+    for step in path:
+        is_row = isinstance(step, (int, float)) and not isinstance(step, bool)
+        if is_row:
+            holds = isinstance(held, list) and step == int(step) and 0 <= step < len(held)
+            if not holds and (at.render_as not in ("list", "multiselect") or step != int(step) or step < 0):
+                return False
+            held = held[int(step)] if holds else None
+            at = at.field(str(int(step)))
+            continue
+        key = str(step)
+        holds = isinstance(held, dict) and key in held
+        following = at._child(key)
+        if not holds and key not in at._field_keys and following.render_as is None:
+            return False
+        held = held[key] if holds else None
+        at = following
+    return True
+
+
+def _constraints_named(constraints: Any) -> dict[str, Any]:
+    named: dict[str, Any] = {}
+    if constraints.required:
+        named["required"] = True
+    for name, value in (("minLength", constraints.min_length), ("maxLength", constraints.max_length),
+                        ("min", constraints.min), ("max", constraints.max), ("step", constraints.step)):
+        if value is not None:
+            named[name] = value
+    if constraints.multiple:
+        named["multiple"] = True
+    if constraints.min_items is not None:
+        named["minItems"] = constraints.min_items
+    if constraints.max_items is not None:
+        named["maxItems"] = constraints.max_items
+    return named
+
+
+def _constraint_differences(expected: list[Any], found: list[dict[str, Any]], unnamed: set[int]) -> list[str]:
+    """A line for each constraint a spec names that a field does not have, numbers by value."""
+    from .schemas._json import same
+
+    lines: list[str] = []
+    for index, wanted in enumerate(expected):
+        if not isinstance(wanted, dict):
+            continue
+        if index in unnamed:
+            lines.append(f"       {_compact_json(wanted.get('path'))} names no field")
+            continue
+        actual = found[index] if index < len(found) else {}
+        # In one order, whatever order the spec wrote them in, so every runner says the same.
+        for member in _CONSTRAINT_ORDER:
+            if member not in wanted:
+                continue
+            want = wanted[member]
+            got = actual.get(member, False if member == "required" else _UNDEFINED)
+            if got is _UNDEFINED or not same(got, want):
+                lines.append(f"       {_compact_json(wanted.get('path'))} {member}: expected {_compact_json(want)}, "
+                             f"found {'undefined' if got is _UNDEFINED else _compact_json(got)}")
+    return lines
+
+
+_UNDEFINED = object()
+# The constraints a spec can expect, in the order a failure lists them.
+_CONSTRAINT_ORDER = ("required", "minLength", "maxLength", "min", "max", "step", "multiple", "minItems", "maxItems")
 
 
 def _describe_issue(issue: Any) -> dict[str, Any]:
@@ -806,7 +974,29 @@ def _run_test_project_set(project: FeaturevisorProject, *, key_pattern: str | No
     for test in tests:
         executed_assertions = list(test.get("assertions") or [])
         discriminators = [key for key in ("feature", "variable", "segment", "scenario", "schema") if key in test]
-        if len(discriminators) != 1:
+        refusal = (test.get("_test") or {}).get("refusal")
+        if isinstance(refusal, list) and refusal:
+            # A spec lint refuses fails every case, nothing built for it, nothing read, no getter called.
+            source = (test.get("_test") or {}).get("source", "")
+            cases = executed_assertions or [{"description": ""}]
+            executed_assertions = cases
+            owner = discriminators[0] if len(discriminators) == 1 else "test"
+
+            def refusal_errors(case: dict[str, Any]) -> list[dict[str, Any]]:
+                # The refusals that belong to a case, or every one of the spec's where the case has none.
+                own = (case.get("_case") or {}).get("refusal")
+                entries = own if isinstance(own, list) and own else refusal
+                return [{"type": "spec", "message": _refusal_message(source, entry),
+                         "path": entry.get("path", []) if isinstance(entry, dict) else [],
+                         "details": {"code": "invalid_test_spec"}} for entry in entries]
+
+            result = {
+                "type": owner, "key": test.get(owner, test.get("key", "")) if owner != "test" else test.get("key", ""),
+                "notFound": False, "passed": False, "duration": 0,
+                "assertions": [{"description": case.get("description", ""), "duration": 0, "passed": False,
+                                "errors": refusal_errors(case)} for case in cases],
+            }
+        elif len(discriminators) != 1:
             executed_assertions = [{"description": "malformed test spec"}]
             result = {
                 "type": "test", "key": test.get("key", "malformed"), "notFound": False, "passed": False, "duration": 0,

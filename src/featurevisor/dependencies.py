@@ -3,11 +3,12 @@ from __future__ import annotations
 from typing import Any
 
 from ._json import strict_json_loads
+from .conditions import is_conditions_text
 
 
 def _condition_dependencies(expression: Any, sources: dict) -> None:
     if isinstance(expression, str):
-        if expression.lstrip()[:1] in ('{', '[', '"'):
+        if is_conditions_text(expression):
             try:
                 _condition_dependencies(strict_json_loads(expression), sources)
             except (TypeError, ValueError):

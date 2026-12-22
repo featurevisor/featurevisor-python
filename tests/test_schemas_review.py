@@ -111,7 +111,7 @@ class ReleaseReviewTests(unittest.TestCase):
         self.assertEqual([i.code for i in result.issues], ["refineError"])
         self.assertEqual(diagnostics[0]["code"], "schema_reference_depth")
         self.assertEqual(diagnostics[0]["message"],
-                         'Schema "node" fails the value closed, since the value is nested more than 128 references deep.')
+                         'Schema "node" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.')
 
     def test_a_check_that_raises_reports_once_per_schema_and_check_and_revision(self) -> None:
         def broken(value, info):
@@ -163,7 +163,7 @@ class ReleaseReviewTests(unittest.TestCase):
         asyncio.run(run())
         self.assertEqual([d for d in diagnostics if d["code"] == "schema_check_error"], [])
 
-    def test_dedupe_sets_reset_when_the_revision_changes(self) -> None:
+    def test_dedupe_sets_reset_on_every_datafile_set(self) -> None:
         schemas = {"p": {"type": "string", "pattern": "(?<x>a)"}}
         f, diagnostics = make(schemas)
         s = create_schemas(f)
@@ -172,13 +172,14 @@ class ReleaseReviewTests(unittest.TestCase):
         s.validate("gone", 1)
         s.validate("gone", 1)
         self.assertEqual(sorted(d["code"] for d in diagnostics), ["schema_not_found", "schema_pattern_unsupported"])
+        # A datafile set again with the same revision is a new datafile, as fixtures often keep one revision.
         f.set_datafile(datafile("1", schemas), True)
         s.validate("p", "a")
-        self.assertEqual(len(diagnostics), 2)
+        self.assertEqual(len(diagnostics), 3)
         f.set_datafile(datafile("2", schemas), True)
         s.validate("p", "a")
         s.validate("gone", 1)
-        self.assertEqual(len(diagnostics), 4)
+        self.assertEqual(len(diagnostics), 5)
 
     def test_a_view_follows_context_and_sticky_values(self) -> None:
         schema = {"type": "object", "properties": {"tax": {"type": "string", "minLength": 1}},
@@ -238,7 +239,8 @@ class ReleaseReviewTests(unittest.TestCase):
             f.set_datafile(datafile("1", schemas), True)
             s.validate("s", {"n": 1})
         store = s._store
-        self.assertLessEqual(len(store._compiled) + len(store._compiled_before), 8)
+        compiled = store._memos["compiled"]
+        self.assertLessEqual(len(compiled._now) + len(compiled._before), 8)
 
     def test_small_floats_are_written_as_javascript_writes_them(self) -> None:
         self.assertEqual(number_text(1.2345e-5), "0.000012345")

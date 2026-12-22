@@ -2,14 +2,33 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Mapping, Sequence, Union
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence, TypeVar, Union
 
-from ._paths import parse_path
+from ._paths import format_path, parse_path
+
+T = TypeVar("T")
+_LAST = 9007199254740991
 
 Message = Union[str, Callable[[Mapping[str, Any], "MessageInfo"], str]]
 """A template such as "Use at least {minLength} characters", or a function of the params and info."""
+
+
+_SURROGATES = re.compile("[\ud800-\udfff]")
+
+
+def _encodable(value: Any) -> Any:
+    """A copy for json.dumps whose text encodes as UTF-8: a request's JSON can hold half a character, which
+    reads as U+FFFD."""
+    if isinstance(value, str):
+        return value if value.isascii() else _SURROGATES.sub("\ufffd", value)
+    if isinstance(value, Mapping):
+        return {_encodable(key): _encodable(each) for key, each in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encodable(each) for each in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -22,20 +41,35 @@ class SchemaIssue:
     """Where the issue is in the value: keys as strings and list indexes as ints. Empty for the value itself."""
     code: str
     """What went wrong, such as "required", "minLength" or "refine"."""
-    params: Mapping[str, Any]
-    """What a message can name, such as minLength and length, and the field's title."""
-    schema: str
-    """The key of the schema validated, such as "signUp"."""
+    params: Mapping[str, Any] = field(default_factory=dict)
+    """What a message can name, such as minLength and length, and the field's title. Empty for an issue of your own."""
+    schema: str = ""
+    """The key of the schema validated, such as "signUp". Empty for an issue of your own."""
     mutation: str | None = None
     """The key of the mutation that set or changed the rule, or None when none did."""
 
     @property
     def field(self) -> str:
         """The path as a field name with dots, such as "items.0.name"."""
-        return ".".join(str(part) for part in self.path)
+        return format_path(self.path)
+
+    @classmethod
+    def of(cls, path: Iterable[str | int], code: str, message: str) -> SchemaIssue:
+        """An issue of your own, such as "That email is registered" from a unique index, built from a path, a
+        code and a message, with an empty schema and no params."""
+        return cls(message, tuple(path), code)
 
     def __str__(self) -> str:
         return (f"{self.field}: " if self.path else "") + f"{self.message} ({self.code})"
+
+    def to_dict(self) -> dict[str, Any]:
+        """The issue as JavaScript has it, for json.dumps: message, path, code, params and schema, and mutation
+        only when a mutation set the rule."""
+        made: dict[str, Any] = {"message": _encodable(self.message), "path": _encodable(list(self.path)),
+                                "code": self.code, "params": _encodable(dict(self.params)), "schema": self.schema}
+        if self.mutation is not None:
+            made["mutation"] = self.mutation
+        return made
 
 
 @dataclass(frozen=True)
@@ -45,40 +79,96 @@ class FlattenedIssues:
     form_errors: list[str]
     field_errors: dict[str, list[str]]
 
+    def to_dict(self) -> dict[str, Any]:
+        """The shape JavaScript and Zod have, for json.dumps: formErrors and fieldErrors."""
+        return _encodable({"formErrors": self.form_errors, "fieldErrors": self.field_errors})
 
-def flatten_issues(issues: Sequence[SchemaIssue]) -> FlattenedIssues:
+
+def flatten_issues(issues: Iterable[Any]) -> FlattenedIssues:
+    """Groups any issues' messages by field: those of validation, and your own, such as "That email is registered",
+    which only need a path and a message."""
     form: list[str] = []
     fields: dict[str, list[str]] = {}
     for issue in issues:
         if issue.path:
-            fields.setdefault(issue.field, []).append(issue.message)
+            fields.setdefault(format_path(issue.path), []).append(issue.message)
         else:
             form.append(issue.message)
     return FlattenedIssues(form, fields)
 
 
+def order_issues(issues: Sequence[T], handle: Any) -> list[T]:
+    """Issues in the order a person reads the form, for an error summary or for focusing the first field with an
+    issue: issues about the whole value first, then by the handle's fields in their order, depth first, rows by
+    index, with a key the schema does not describe after those it does. Give it the handle with_input makes for
+    the value, when mutations or a choice bring some of the fields. Issues at one place keep the order they came
+    in. Validation itself promises no order, since each platform walks a value in its own."""
+    # Each handle's fields once, whatever number of issues ask for them.
+    listed: dict[int, tuple[Any, list[Any]]] = {}
+
+    def fields_of(at: Any) -> list[Any]:
+        known = listed.get(id(at))
+        if known is None:
+            known = listed[id(at)] = (at, list(at.fields))
+        return known[1]
+
+    def rank_of(issue: Any) -> list[int]:
+        rank: list[int] = []
+        at = handle
+        for step in issue.path:
+            if isinstance(step, int):
+                rank.append(step)
+                at = at.field(str(step)) if at is not None else None
+                continue
+            fields = fields_of(at) if at is not None else []
+            position = next((index for index, each in enumerate(fields) if each.name == step), -1)
+            if position == -1:
+                # Past every field the schema describes, and nothing below it is ordered.
+                rank.append(_LAST)
+                at = None
+            else:
+                rank.append(position)
+                at = fields[position]
+        return rank
+
+    return [issue for _rank, _index, issue in sorted(
+        ((rank_of(issue), index, issue) for index, issue in enumerate(issues)), key=lambda item: item[:2])]
+
+
 @dataclass(frozen=True)
-class ValidationResult:
+class SchemaResult:
     """What validating a value found."""
 
     value: Any
-    """The value as it was given, whether or not it passed."""
+    """The value as the rules read it when it passed: without the fields that are excluded or blank and with text
+    trimmed where the schema says, and the value as it was given where they read all of it as it is. A value that
+    failed is the value as it was given."""
     issues: tuple[SchemaIssue, ...] = ()
     """Empty when the value passes."""
 
     @property
     def valid(self) -> bool:
+        """Whether there are no issues, which the result itself also says as a boolean."""
         return not self.issues
 
     def __bool__(self) -> bool:
         return self.valid
 
-    def flatten(self) -> FlattenedIssues:
+    @property
+    def flattened(self) -> FlattenedIssues:
         """The issues by field, for showing them next to inputs or in an error response."""
         return flatten_issues(self.issues)
 
+    def to_dict(self) -> dict[str, Any]:
+        """The one shape every SDK writes, Standard Schema's, for json.dumps: {"value": ...} when it passes and
+        {"issues": [...]} when it fails, and nothing else."""
+        if self.issues:
+            return {"issues": [issue.to_dict() for issue in self.issues]}
+        from ._json import plain
+        return {"value": plain(self.value)}
 
-class SchemaValidationError(ValueError):
+
+class SchemaError(ValueError):
     """Raised by parse when a value fails, with the issues found."""
 
     def __init__(self, schema: str, issues: Sequence[SchemaIssue]) -> None:
@@ -87,8 +177,17 @@ class SchemaValidationError(ValueError):
         self.schema = schema
         self.issues = tuple(issues)
 
-    def flatten(self) -> FlattenedIssues:
+    def __reduce__(self) -> tuple[Any, ...]:
+        # An exception is rebuilt from the message alone, which is not what this one is made from.
+        return type(self), (self.schema, self.issues), self.__dict__
+
+    @property
+    def flattened(self) -> FlattenedIssues:
+        """The issues by field, as a result's are."""
         return flatten_issues(self.issues)
+
+
+_CONTEXT_LOCK = threading.RLock()
 
 
 class MessageInfo:
@@ -97,15 +196,18 @@ class MessageInfo:
     def __init__(self, make: Callable[[], dict[str, Any]]) -> None:
         self._make = make
         self._context: dict[str, Any] | None = None
-        self._lock = threading.Lock()
 
     @property
     def context(self) -> dict[str, Any]:
         """The instance's context, with any given to the validation merged over it, merged only when read."""
-        with self._lock:
-            if self._context is None:
-                self._context = self._make()
-            return self._context
+        known = self._context
+        if known is None:
+            # One lock for every validation, taken only for the first read of each.
+            with _CONTEXT_LOCK:
+                if self._context is None:
+                    self._context = self._make()
+                known = self._context
+        return known
 
 
 @dataclass(frozen=True)
@@ -166,7 +268,7 @@ class OptionSource:
 
 
 @dataclass(frozen=True)
-class Constraints:
+class FieldConstraints:
     """The HTML validation attributes a field's rules imply, such as required and maxlength. None where the rules set none."""
 
     required: bool = False
@@ -177,6 +279,10 @@ class Constraints:
     step: float | None = None
     """1 for an integer."""
     multiple: bool = False
+    min_items: int | None = None
+    """A list's minItems, so a form can count its rows."""
+    max_items: int | None = None
+    """A list's maxItems, so a form can stop adding rows at the limit."""
 
     def attributes(self) -> dict[str, Any]:
         """The constraints as HTML attributes, only those set."""
@@ -191,6 +297,24 @@ class Constraints:
             attributes["multiple"] = True
         return attributes
 
+    def to_dict(self) -> dict[str, Any]:
+        """The constraints as JavaScript names them, for json.dumps: required, minLength, maxLength, min, max, step
+        and multiple, leaving out what is unset."""
+        made: dict[str, Any] = {}
+        if self.required:
+            made["required"] = True
+        for name, value in (("minLength", self.min_length), ("maxLength", self.max_length),
+                            ("min", self.min), ("max", self.max), ("step", self.step)):
+            if value is not None:
+                made[name] = value
+        if self.multiple:
+            made["multiple"] = True
+        if self.min_items is not None:
+            made["minItems"] = self.min_items
+        if self.max_items is not None:
+            made["maxItems"] = self.max_items
+        return made
+
 
 @dataclass(frozen=True)
 class SchemaOption:
@@ -202,18 +326,76 @@ class SchemaOption:
 
     @property
     def title(self) -> str | None:
+        """What the choice is called, when the schema or the source says."""
         title = self.fields.get("title")
         return title if isinstance(title, str) else None
 
     def __getitem__(self, name: str) -> Any:
         return self.fields[name]
 
+    def to_dict(self) -> dict[str, Any]:
+        """The option as JavaScript has it, for json.dumps: its value first, then what the schema says of it."""
+        return dict(self.fields)
+
 
 def make_option(value: Any, entry: Mapping[str, Any] | None) -> SchemaOption:
-    fields = dict(entry or {})
+    """An option for a value with what is said about it. The value comes first, as a console shows it, and again
+    last, so an entry never replaces it."""
+    fields: dict[str, Any] = {"value": value}
+    fields.update(entry or {})
     fields["value"] = value
     return SchemaOption(value, fields)
 
 
-KINDS = ("text", "date-time", "version", "number", "boolean", "select", "multiselect", "object", "list")
-"""What a field's rules can make it, for choosing an input."""
+@dataclass(frozen=True)
+class SchemaProgress:
+    """What a form has yet to fill: every field required now, by dots with each row's index, such as
+    "guests.1.email", and those of them without a value."""
+
+    required: tuple[str, ...] = ()
+    missing: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """The progress as JavaScript has it, for json.dumps: required and missing as lists."""
+        return {"required": list(self.required), "missing": list(self.missing)}
+
+
+class RenderAs:
+    """What a field renders as, as the constants a switch on render_as names. The values are the strings."""
+
+    TEXT = "text"
+    DATE = "date"
+    DATE_TIME = "date-time"
+    VERSION = "version"
+    NUMBER = "number"
+    BOOLEAN = "boolean"
+    SELECT = "select"
+    MULTISELECT = "multiselect"
+    OBJECT = "object"
+    LIST = "list"
+
+
+class IssueCode:
+    """The code of an issue, as the constants a branch on issue.code names. The values are the strings on the wire."""
+
+    TYPE = "type"
+    CONST = "const"
+    ENUM = "enum"
+    MINIMUM = "minimum"
+    MAXIMUM = "maximum"
+    EXCLUSIVE_MINIMUM = "exclusiveMinimum"
+    EXCLUSIVE_MAXIMUM = "exclusiveMaximum"
+    MULTIPLE_OF = "multipleOf"
+    MIN_LENGTH = "minLength"
+    MAX_LENGTH = "maxLength"
+    PATTERN = "pattern"
+    FORMAT = "format"
+    MIN_ITEMS = "minItems"
+    MAX_ITEMS = "maxItems"
+    UNIQUE_ITEMS = "uniqueItems"
+    REQUIRED = "required"
+    ADDITIONAL_PROPERTIES = "additionalProperties"
+    ONE_OF = "oneOf"
+    REFINE = "refine"
+    REFINE_ERROR = "refineError"
+    SCHEMA_NOT_FOUND = "schemaNotFound"

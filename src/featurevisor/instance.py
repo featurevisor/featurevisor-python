@@ -13,6 +13,7 @@ from .events import get_changed_context_keys, get_params_for_datafile_set_event,
 from .helpers import get_value_by_type
 from ._json import strict_json_loads
 from .conditions import (
+    is_conditions_text,
     MISSING, get_value_from_context, _reads_are_matched, _reads_attribute, value_is_matched,
     _value_or_nothing_is_matched, _strict_equal,
 )
@@ -255,17 +256,30 @@ class Featurevisor:
         if self.closed:
             return None
         added = self.modules_manager.add(module)
-        if added is not None:
-            with self._state_lock:
-                self._state_version += 1
-        return added
+        if added is None:
+            return None
+        self._count_change()
+
+        def remove() -> None:
+            added()
+            self._count_change()
+
+        return remove
 
     def remove_module(self, name: str) -> None:
         if self.closed:
             return
         self.modules_manager.remove(name)
+        self._count_change()
+
+    def _count_change(self) -> None:
         with self._state_lock:
             self._state_version += 1
+
+    def _get_generation(self) -> int:
+        """A number that grows whenever what evaluations read can have changed: the datafile, the context,
+        sticky values or the modules. It grows before any listener hears of the change."""
+        return self._state_version
 
     def on(self, event_name, callback):
         if self.closed:
@@ -904,6 +918,8 @@ class Featurevisor:
         return {
             "getRevision": self.get_revision,
             "get_revision": self.get_revision,
+            "getGeneration": self._get_generation,
+            "get_generation": self._get_generation,
             "onDiagnostic": on_diagnostic,
             "on_diagnostic": on_diagnostic,
             "reportDiagnostic": lambda diagnostic: self.report_diagnostic(diagnostic, module),
@@ -914,9 +930,28 @@ class Featurevisor:
             "get_entry_keys": self._get_entry_keys,
             "matchConditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
             "match_conditions": lambda conditions, context=None, options=None: self._match_package_conditions(conditions, context, options, module),
+            "findUnsupportedCondition": self._find_unsupported_condition,
+            "find_unsupported_condition": self._find_unsupported_condition,
             "evaluate": lambda request, callback: self._evaluate_package(request, callback, True),
             "read": lambda request, callback: self._evaluate_package(request, callback),
         }
+
+    def _find_unsupported_condition(self, conditions: Any, options: dict[str, Any] | None = None) -> str | None:
+        """The first construct in conditions this SDK does not know, in words, or None when it knows them all,
+        with the leaves the readers name known too. Conditions given as text are parsed. It reports nothing, so
+        a package whose conditions tighten what it accepts can fail closed instead of not matching."""
+        readers = (options or {}).get("readers")
+        parsed = conditions
+        if isinstance(conditions, str):
+            if not is_conditions_text(conditions):
+                return None
+            try:
+                parsed = strict_json_loads(conditions)
+            except ValueError:
+                return None
+        if not isinstance(parsed, (dict, list)):
+            return None
+        return find_unsupported_condition(parsed, readers)
 
     def _get_entry(self, section: str, key: str) -> Any:
         """An entry of a datafile section, such as ("schemas", "signUp"), as stored, so treat it as read only, or None."""
@@ -971,22 +1006,57 @@ class Featurevisor:
         # The entry, as the session's requester and as a failure's details, which
         # report_diagnostic copies, so nothing is built for a failure that rarely happens.
         identity = {"type": type_, "key": key} if key is not None else {"type": type_}
-        dependencies = self._get_evaluation_dependencies(request.get("context") or {})
-        session = dependencies["_evaluationSession"]
+        given = request.get("context") or {}
         modules_manager = self.modules_manager
+        # What conditions and reads need, made when one does, or at once for a module's beforeEvaluation.
+        dependencies: dict[str, Any] | None = None
+        context = self.get_context(given)
         # The first failure of an answering evaluation, kept so nothing after it can answer in part.
         failure: Exception | None = None
         module_options: dict[str, Any] | None = None
-        # One session for every condition the package answers in this evaluation.
-        with session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity):
-            session.retain(dependencies)
-            evaluated = {**dependencies, "type": type_, "key": key}
+        # The session's frame and the copy of the options for conditions are made the first time a condition
+        # or a read needs them, or at once when a module's beforeEvaluation must see the evaluation. A
+        # package that matches no condition and reads nothing makes neither.
+        evaluated: dict[str, Any] | None = None
+        frame: Any = None
+
+        def enter() -> dict[str, Any]:
+            nonlocal evaluated, frame, dependencies
+            if evaluated is None:
+                if dependencies is None:
+                    # The context is the one the callback has, so it is not merged again.
+                    dependencies = self._get_evaluation_dependencies(
+                        context, {"__featurevisor_context_is_effective": True})
+                session = dependencies["_evaluationSession"]
+                entering = session.frame({"type": type_, "featureKey": None, "variableKey": key}, parent=identity)
+                entering.__enter__()
+                # Only a frame that was entered is left.
+                frame = entering
+                session.retain(dependencies)
+                evaluated = {**dependencies, "type": type_, "key": key}
+            return evaluated
+
+        def leave() -> None:
+            nonlocal frame
+            if frame is not None:
+                ended, frame = frame, None
+                ended.__exit__(None, None, None)
+
+        def current() -> dict[str, Any]:
+            if evaluated is None:
+                refresh_evaluation_state(enter())
+            return evaluated  # type: ignore[return-value]
+
+        try:
             # Each phase reads the membership once, when it starts.
             membership = modules_manager.membership
             if membership.before:
-                private = {name: value for name, value in evaluated.items()
+                options = enter()
+                assert dependencies is not None
+                session = dependencies["_evaluationSession"]
+                private = {name: value for name, value in options.items()
                            if name == "_evaluationSession" or name.startswith("__featurevisor_")}
-                public = {name: value for name, value in evaluated.items() if name not in private}
+                public = {name: value for name, value in options.items() if name not in private}
                 try:
                     module_options = modules_manager.run_before_evaluation_modules(public, session.retain, membership)
                     # The SDK's own options and the instance's state, whatever a module returned, as a getter keeps them.
@@ -1005,14 +1075,15 @@ class Featurevisor:
                             "level": "error", "code": "evaluation_error", "message": "beforeEvaluation failed",
                             "originalError": error, "details": identity,
                         })
-            refresh_evaluation_state(evaluated)
+                if evaluated is not None:
+                    refresh_evaluation_state(evaluated)
 
             def match(conditions, readers=None) -> bool:
                 nonlocal failure
                 if failure is not None:
                     raise failure
                 try:
-                    return self._package_conditions_are_matched(conditions, evaluated, readers or {}, type_, key)
+                    return self._package_conditions_are_matched(conditions, current(), readers or {}, type_, key)
                 except Exception as error:
                     if strict:
                         failure = error
@@ -1023,12 +1094,31 @@ class Featurevisor:
                     })
                     return False
 
+            def read(source):
+                nonlocal failure
+                if failure is not None:
+                    raise failure
+                try:
+                    return self._read(source, current())
+                except Exception as error:
+                    # As a condition that fails: it fails the whole of evaluate, and only itself in read.
+                    if strict:
+                        failure = error
+                        raise
+                    self.report_diagnostic({
+                        "level": "error", "code": "evaluation_error", "message": "read failed",
+                        "originalError": error, "details": identity,
+                    })
+                    return MISSING
+
             if not strict:
-                return callback(PackageEvaluationScope(evaluated.get("context"), match))
+                return callback(PackageEvaluationScope(
+                    (evaluated.get("context") if evaluated is not None else context), match, read))
 
             evaluation: dict[str, Any]
             try:
-                answer = callback(PackageEvaluationScope(evaluated.get("context"), match)) if failure is None else None
+                answer = callback(PackageEvaluationScope(
+                    (evaluated.get("context") if evaluated is not None else context), match, read)) if failure is None else None
                 # A failure, a module's or a condition's, fails the answer whatever the callback did with it.
                 if failure is not None:
                     raise failure
@@ -1046,7 +1136,7 @@ class Featurevisor:
                 membership = modules_manager.membership
                 if membership.after:
                     if module_options is None:
-                        module_options = {name: value for name, value in evaluated.items()
+                        module_options = {name: value for name, value in current().items()
                                           if name != "_evaluationSession" and not name.startswith("__featurevisor_")}
                     evaluation = modules_manager.run_after_evaluation_modules(evaluation, module_options, membership)
             except Exception as error:
@@ -1057,11 +1147,13 @@ class Featurevisor:
                     "level": "error", "code": "evaluation_error", "message": "Package evaluation failed",
                     "originalError": evaluation["error"], "details": identity,
                 })
+        finally:
+            leave()
         # Observed once the evaluation's session has ended, with the context after every beforeEvaluation,
         # by the observers there are now.
         observers = modules_manager.membership.observers
         if observers:
-            modules_manager.observe(evaluation, evaluated.get("context"), "application",
+            modules_manager.observe(evaluation, (evaluated.get("context") if evaluated is not None else context), "application",
                                     self.datafile.failed_observers, observers)
         return evaluation
 
@@ -1075,12 +1167,11 @@ class Featurevisor:
         parsed = conditions
         text = None
         if isinstance(conditions, str):
-            stripped = conditions.lstrip()
-            if stripped[:1] in ("{", "[", '"'):
+            if is_conditions_text(conditions):
                 parsed = self._package_conditions.get(conditions, MISSING)
                 if parsed is MISSING:
                     try:
-                        parsed = strict_json_loads(stripped)
+                        parsed = strict_json_loads(conditions)
                     except ValueError as error:
                         # Reported on every call, as JavaScript does, and never kept.
                         self.report_diagnostic({

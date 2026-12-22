@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from ._json import strict_json_loads
+from .conditions import is_conditions_text
 from .normalize import normalize_entity
 
 
@@ -27,7 +28,7 @@ def assert_segment_references(key, datafile, segments):
 
     def expression(value):
         if isinstance(value, str):
-            if value.lstrip()[:1] in ('{', '[', '"'):
+            if is_conditions_text(value):
                 try:
                     expression(strict_json_loads(value))
                 except ValueError:

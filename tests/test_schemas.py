@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from featurevisor import create_featurevisor
-from featurevisor.schemas import OptionSource, Refinement, SchemaValidationError, create_schemas
+from featurevisor.schemas import OptionSource, Refinement, SchemaError, create_schemas
 
 SCHEMAS = {
     "signUp": {"hash": "s1", "type": "object",
@@ -57,7 +57,7 @@ class SchemasTests(unittest.TestCase):
         f = create_featurevisor({
             "datafile": {
                 **datafile("1", {"signUp": {
-                    "hash": "s1", "type": "object",
+                    "hash": "s1", "type": "object", "required": [],
                     "properties": {"taxId": {"type": "string"}, "name": {"type": "string"}},
                     "mutations": [{"key": "dutch", "conditions": dutch,
                                    "operations": [{"op": "appendUnique", "path": ["required"], "value": "taxId"}]}],
@@ -95,11 +95,11 @@ class SchemasTests(unittest.TestCase):
     def test_parse_raises_with_the_issues_and_flattens_them(self) -> None:
         s = create_schemas(self.f)
         self.assertIs(s.parse("signUp", VALID), VALID)
-        with self.assertRaises(SchemaValidationError) as raised:
+        with self.assertRaises(SchemaError) as raised:
             s.parse("signUp", {"password": "x"})
         self.assertEqual(raised.exception.schema, "signUp")
-        self.assertEqual(str(raised.exception), 'signUp: 2 issues. Value at "username" is required.')
-        self.assertEqual(raised.exception.flatten().field_errors["password"],
+        self.assertEqual(str(raised.exception), 'signUp: 2 issues. Username is required.')
+        self.assertEqual(raised.exception.flattened.field_errors["password"],
                          ['Value at "password" must be at least 8 characters long (got 1).'])
 
     def test_words_issues_from_the_form_the_application_and_the_translator(self) -> None:
@@ -227,7 +227,8 @@ class SchemasTests(unittest.TestCase):
         s = create_schemas(self.f)
         self.assertTrue(s.is_valid("list", ["a", ["b", ["c"]]]))
         self.assertEqual([issue.code for issue in s.validate("list", [1]).issues], ["oneOf"])
-        self.assertTrue(s.is_valid("tree", "a"))
+        # A branch that leads back to the schema at the same value fails at once, so a string is taken twice.
+        self.assertEqual([issue.params for issue in s.validate("tree", "a").issues], [{"matches": 2}])
         self.assertEqual([issue.code for issue in s.validate("tree", 1).issues], ["oneOf"])
         self.assertEqual(self.diagnostics.count("schema_reference_depth"), 1)
 
@@ -243,8 +244,8 @@ class SchemasTests(unittest.TestCase):
     def test_an_application_message_that_is_not_text_or_a_function_is_passed_over(self) -> None:
         s = create_schemas(self.f, messages={"required": 5, "minLength": None})  # type: ignore[dict-item]
         messages = sorted(issue.message for issue in s.validate("signUp", {"password": "x"}).issues)
-        self.assertEqual(messages, ["Value at \"password\" must be at least 8 characters long (got 1).",
-                                    "Value at \"username\" is required."])
+        self.assertEqual(messages, ["Username is required.",
+                                    "Value at \"password\" must be at least 8 characters long (got 1)."])
         form = s.get("signUp", messages={"password": {"minLength": 5}})  # type: ignore[dict-item]
         self.assertEqual(form.validate({"username": "ada", "password": "x"}).issues[0].code, "minLength")
 
@@ -256,7 +257,7 @@ class SchemasTests(unittest.TestCase):
         by_key = {field.name: field for field in handle.fields}
         self.assertIs(by_key["2fa"], handle.field("2fa"))
         self.assertEqual(by_key["2fa"].path, "2fa")
-        self.assertEqual(by_key["2024"].path, "2024")
+        self.assertEqual(by_key["2024"].path, '["2024"]')
         self.assertEqual(by_key["2024"].render_as, "text")
 
     def test_one_compiled_validator_serves_every_view_and_field_of_an_instance(self) -> None:
@@ -269,7 +270,7 @@ class SchemasTests(unittest.TestCase):
             view = handle.with_input({"username": f"user-{index}"})
             view.field("username").validate("ada")
             view.validate(VALID)
-            counts.append(len(store._compiled))
+            counts.append(len(store._memos["compiled"]._now))
         self.assertEqual(counts[0], counts[-1])
 
     def test_a_field_named_like_a_built_in_member_is_kept_when_flattening(self) -> None:
@@ -277,7 +278,7 @@ class SchemasTests(unittest.TestCase):
             "hash": "c1", "type": "object", "properties": {"name": {"type": "string"}},
             "additionalProperties": False}}), "logLevel": "error"})
         result = create_schemas(f).validate("closed", {"constructor": 1, "__proto__": 2})
-        self.assertEqual(result.flatten().field_errors.keys(), {"constructor", "__proto__"})
+        self.assertEqual(result.flattened.field_errors.keys(), {"constructor", "__proto__"})
 
     def test_compiled_validators_survive_a_datafile_that_keeps_the_schema_and_go_after_two_that_do_not_use_it(self) -> None:
         from unittest import mock
@@ -303,8 +304,8 @@ class SchemasTests(unittest.TestCase):
         self.f.set_datafile(datafile("4", {}))
         s.validate("spaced", "a b")
         entry = store.entry("signUp")
-        self.assertNotIn(id(entry), store._compiled)
-        self.assertNotIn(id(entry), store._compiled_before)
+        self.assertNotIn(id(entry), store._memos["compiled"]._now)
+        self.assertNotIn(id(entry), store._memos["compiled"]._before)
 
     def test_validates_from_many_threads_at_once(self) -> None:
         sign_up = create_schemas(self.f).get("signUp")
