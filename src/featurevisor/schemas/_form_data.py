@@ -290,7 +290,7 @@ def _places_of(value: Any) -> Any:
     if isinstance(value, _Rows):
         order = sorted(value.by_index)
         at = {index: inner for index in order if (inner := _places_of(value.by_index[index])) is not None}
-        return {"rows": (order, at)}
+        return {"rows": ({index: place for place, index in enumerate(order)}, at)}
     if not isinstance(value, dict):
         return None
     keys = {key: inner for key, each in value.items() if (inner := _places_of(each)) is not None}
@@ -312,8 +312,8 @@ def _placed_steps(steps: Sequence[Step], places: Any) -> list[Step]:
             placed.append(step)
             continue
         rows = at.get("rows") if isinstance(at, dict) else None
-        order, positions = rows if rows is not None else ([], {})
-        position = order.index(step.index) if step.index in order else -1
+        place, positions = rows if rows is not None else ({}, {})
+        position = place.get(step.index, -1)
         at = positions.get(step.index) if rows is not None else None
         if position == -1:
             placed.append(ITEMS)
