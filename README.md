@@ -734,22 +734,22 @@ Every issue has a `message`, a `path` of object keys and list indices, the `code
 
 Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `mutation`.
 
-| Code                               | Raised when                                                           |
-| ---------------------------------- | --------------------------------------------------------------------- |
-| `type`                             | The value has another type                                            |
-| `const`, `enum`                    | The value is not one allowed                                          |
-| `minimum`, `maximum`               | A number is out of range                                              |
-| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                |
-| `multipleOf`                       | A number is not a whole multiple                                      |
-| `minLength`, `maxLength`           | A string is too short or too long                                     |
-| `pattern`, `format`                | A string has the wrong shape, or is no `date`, `date-time` or `semver` |
-| `minItems`, `maxItems`             | A list has too few or too many items                                  |
-| `uniqueItems`                      | A list repeats an item                                                |
-| `required`, `additionalProperties` | A key is missing, or there is one it does not allow. `params["dependentOn"]` names the key that brings a missing one |
-| `oneOf`                            | No branch matches, or more than one does                              |
-| `refine`                           | An `issues` entry matches, or a [check in code](#check-in-code) fails |
-| `refineError`                      | A check in code raises, a limit has no value, or the schema itself cannot be applied |
-| `schemaNotFound`                   | The datafile has no such schema or field                              |
+| Code                                   | Raised when                                                                                                          |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `type`                                 | The value has another type                                                                                           |
+| `const`, `enum`                        | The value is not one allowed                                                                                         |
+| `minimum`, `maximum`                   | A number is out of range                                                                                             |
+| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                                                                   |
+| `multipleOf`                           | A number is not a whole multiple                                                                                     |
+| `minLength`, `maxLength`               | A string is too short or too long                                                                                    |
+| `pattern`, `format`                    | A string has the wrong shape, or is no `date`, `date-time` or `semver`                                               |
+| `minItems`, `maxItems`                 | A list has too few or too many items                                                                                 |
+| `uniqueItems`                          | A list repeats an item                                                                                               |
+| `required`, `additionalProperties`     | A key is missing, or there is one it does not allow. `params["dependentOn"]` names the key that brings a missing one |
+| `oneOf`                                | No branch matches, or more than one does                                                                             |
+| `refine`                               | An `issues` entry matches, or a [check in code](#check-in-code) fails                                                |
+| `refineError`                          | A check in code raises, a limit has no value, or the schema itself cannot be applied                                 |
+| `schemaNotFound`                       | The datafile has no such schema or field                                                                             |
 
 `result.flatten()` groups the messages by field, in the shape of Zod's `flattenError`, and so does `flatten()` on a `SchemaValidationError`, for an error response.
 
@@ -775,27 +775,27 @@ sign_up = s.get("signUp")
 
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Member                                      | What it is                                                                                                         |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `validate`, `is_valid`, `parse`             | As on `s`, without the key                                                                                         |
-| `avalidate`                                 | Validation awaiting your [checks in code](#check-in-code)                                                          |
-| `field(path)`                               | The handle of one field, such as `field("displayName")`                                                            |
-| `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name`                                   |
-| `constraints`, `field_constraints`          | HTML validation attributes, `field_constraints` by field path on an object, [below](#read-constraints-and-choices) |
-| `options`, `field_options`, `option(value)` | Its choices, `field_options` by field path on an object, and one choice by value                                   |
-| `render_as`                                 | What its rules say the field renders as, such as `"select"`                                                        |
-| `annotations`                               | Its [annotations](#read-annotations)                                                                               |
-| `starting_values(saved)`                    | The values [a form starts with](#start-a-form)                                                                     |
-| `from_form_data(data)`                      | A value read from [form data](#read-form-data)                                                                     |
-| `with_input(input)`                         | The same handle with an [input](#follow-the-values-typed-so-far)                                                   |
-| `excluded`                                  | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                             |
-| `payload`                                   | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                   |
-| `progress`                                  | The fields required now, and those [without a value](#show-what-is-left)                                           |
-| `reads`                                     | The fields its rules' conditions read                                                                              |
-| `dependents(path)`                          | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                 |
+| Member                                      | What it is                                                                                                                 |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `validate`, `is_valid`, `parse`             | As on `s`, without the key                                                                                                 |
+| `avalidate`                                 | Validation awaiting your [checks in code](#check-in-code)                                                                  |
+| `field(path)`                               | The handle of one field, such as `field("displayName")`                                                                    |
+| `fields`                                    | An object's fields' handles, in [order](#read-annotations), each with its `name`                                           |
+| `constraints`, `field_constraints`          | HTML validation attributes, `field_constraints` by field path on an object, [below](#read-constraints-and-choices)         |
+| `options`, `field_options`, `option(value)` | Its choices, `field_options` by field path on an object, and one choice by value                                           |
+| `render_as`                                 | What its rules say the field renders as, such as `"select"`                                                                |
+| `annotations`                               | Its [annotations](#read-annotations)                                                                                       |
+| `starting_values(saved)`                    | The values [a form starts with](#start-a-form)                                                                             |
+| `from_form_data(data)`                      | A value read from [form data](#read-form-data)                                                                             |
+| `with_input(input)`                         | The same handle with an [input](#follow-the-values-typed-so-far)                                                           |
+| `excluded`                                  | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                     |
+| `payload`                                   | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                           |
+| `progress`                                  | The fields required now, and those [without a value](#show-what-is-left)                                                   |
+| `reads`                                     | The fields its rules' conditions read                                                                                      |
+| `dependents(path)`                          | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                         |
 | `version`, `hash`                           | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time), and the schema's hash |
-| `subscribe(listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                               |
-| `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                |
+| `subscribe(listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                                       |
+| `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                        |
 
 `field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. It goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart), and stops at any other `oneOf`. A path the schema lacks fails closed with `schemaNotFound`. Python has no "no value" for a field handle, since `None` is JSON null and a value, so a field validated alone is checked as given, and read as the rules read a field: where it says `blank: absent`, a `None` is absent, and fails only if the object around it requires it. `required` holds the keys it lists whatever `properties` holds, so an object with only `additionalProperties`, or none of either, still reports each missing key as `required`.
 
@@ -1048,19 +1048,19 @@ Keep blank values, since a name sent empty is how a form clears a field. A frame
 }
 ```
 
-| Form data                                      | Value                                         |
-| ---------------------------------------------- | --------------------------------------------- |
-| Names such as `address.city` or `items.0.name` | Nested dictionaries and lists                 |
-| A name given several times, or `tags[]`        | A list, for a list field                      |
-| An empty text                                  | Missing, or `None` for a nullable field       |
-| An `integer` or `number` field                 | The number its text spells, or the text       |
-| A number too large to hold, such as an ID      | The text, which the field's type refuses      |
-| `on` or `true` in a `boolean` field            | `True`                                        |
-| `false`, or a box left unchecked               | `False`, as a checkbox sends nothing          |
-| A name the schema does not describe            | Left out, such as a submit button's           |
-| A required list with nothing chosen            | `[]`, as a multiple select sends nothing      |
-| A row of objects with every input empty        | `{}`, so later rows keep their indices        |
-| An index not below the number of entries       | Left out                                      |
+| Form data                                      | Value                                    |
+| ---------------------------------------------- | ---------------------------------------- |
+| Names such as `address.city` or `items.0.name` | Nested dictionaries and lists            |
+| A name given several times, or `tags[]`        | A list, for a list field                 |
+| An empty text                                  | Missing, or `None` for a nullable field  |
+| An `integer` or `number` field                 | The number its text spells, or the text  |
+| A number too large to hold, such as an ID      | The text, which the field's type refuses |
+| `on` or `true` in a `boolean` field            | `True`                                   |
+| `false`, or a box left unchecked               | `False`, as a checkbox sends nothing     |
+| A name the schema does not describe            | Left out, such as a submit button's      |
+| A required list with nothing chosen            | `[]`, as a multiple select sends nothing |
+| A row of objects with every input empty        | `{}`, so later rows keep their indices   |
+| An index not below the number of entries       | Left out                                 |
 
 Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds, so one field cannot build a list of thousands. A name of more than 256 steps is left out. A handle from `with_input` reads under the mutations that match its input, so the fields a choice brings are read too.
 
