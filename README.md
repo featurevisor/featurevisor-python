@@ -1537,7 +1537,7 @@ make test-example-1
 
 ## Releasing
 
-The next release is `4.3.0`, with the evaluation contract: every evaluation observed, a `key` on each, and package evaluations that answer through every module phase. A failed variation or variable now returns the call's default whatever failed, a module's `beforeEvaluation` or `afterEvaluation`, the evaluation or its dependencies, a global variable's included, and the detailed evaluation carries it with reason `error`. Before, only a failure while evaluating returned the default, and the others returned `None`. It includes the optional OpenFeature extra and the schemas subpackage. Before tagging, run `make check`, build both distributions with `python -m build`, and validate them with `python -m twine check dist/*`. Verify a base wheel installation without OpenFeature and a separate installation with the extra. The publish workflow rejects a tag that does not match `pyproject.toml`.
+The next release is `4.4.0`, with schemas for forms, and its notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md). It includes the optional OpenFeature extra and the schemas subpackage. Before tagging, run `make check`, build both distributions with `python -m build`, and validate them with `python -m twine check dist/*`. Verify a base wheel installation without OpenFeature and a separate installation with the extra. The publish workflow rejects a tag that does not match `pyproject.toml`.
 
 - Update version in pyproject.toml
 - Push commit to main branch
