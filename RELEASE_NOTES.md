@@ -38,6 +38,11 @@ Changes for anyone upgrading, in the SDK and in the schemas subpackage.
 - `version` is the schema's hash and a digest of what its rules read outside the value in the handle's context, so a context change that none of them answers differently keeps it, and no attribute's value is in it.
 - Schema specs can expect the fields a view leaves out with `expectedExcluded`, and a list's `minItems` and `maxItems` in `expectedConstraints`.
 - The module API gains an optional `find_unsupported_condition(conditions, options)`, also `findUnsupportedCondition`, which names the first construct in conditions the SDK does not know. It is an addition, and nothing else in the main SDK changes.
+- Form data is read by the value: each row and each open value under the mutations its own value brings, a field several variants share by the variant the value chooses, an all empty row of nullable objects kept, an optional object nothing was posted for absent, an open object's keys as text, and only a box missing as `False`. An empty file posted by a form reads as an empty text, and reading starts with no input at the handle's own place and stops at the first reading seen before.
+- A key a path would read otherwise is written quoted, `labels["member.joined"]`, everywhere a path is written, and an open object's value issue carries `key` in its params.
+- A lookup keyed by a field with no value waits with no issue and no diagnostic, unless `ifMissing` gives a value. A missing discriminator names only a mutation that writes the `oneOf` or a whole branch, a saved optional object that holds no value starts as nothing saved, `readOnly` on an object reaches its fields, and progress counts a choice a lookup took away as missing.
+- `version` follows a datafile that keeps its revision, and `subscribe` follows `version`, a context change included. Checks run only for a field the rules have now, a check that reads its own field across rows has the other rows as dependents, check params must be JSON values, and `field` takes a whole number for a row.
+- A refused spec fails each case with the refusals under its own assertion and the spec's own, and `expectedConstraints` and `expectedExcluded` reach fields by walking keys and indexes, never by joining with dots.
 
 New:
 

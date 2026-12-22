@@ -727,7 +727,7 @@ else:
 - A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `type` `schema` and the schema's `key`. Context a module adds reaches every condition, as it does for flags. Its `reason` is `valid`, `invalid` or `schema_not_found`, and its `details` hold `valid`, the schema's `hash` and each issue by its `path`, `code` and `mutation`, never a value or a message. The result follows what `afterEvaluation` returns: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`. A condition that fails, such as one reading a dependency cycle, fails the value closed too. Describing a field, its constraints and choices, is a read that nothing observes.
 - `s.keys()` lists the schemas the datafile has, in name order by code point, and `s.has(key)` says whether it has one.
 
-A key the datafile does not have [fails closed](#when-validation-fails-closed): every value fails, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key until the next datafile. A target that forgot to deliver a schema is noticed rather than letting everything through.
+A lookup keyed by a field that has no value yet waits for it with no issue and no diagnostic, unless `ifMissing` gives a value. A key the datafile does not have [fails closed](#when-validation-fails-closed): every value fails, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key until the next datafile. A target that forgot to deliver a schema is noticed rather than letting everything through.
 
 A `SchemaError` has the schema's key in `schema`, its `issues`, and `flattened`, the issues by field, so one handler answers every bad request:
 
@@ -851,7 +851,7 @@ A handle is stable and reads the current datafile whenever it is used, so keep o
 | `hash`                                      | Text the build writes, which changes with the schema or what its conditions read                                   |
 | `key`, `path`, `name`                       | The schema's key, and the field's path and own name                                                                |
 
-`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike, or a whole number for a row. A key a path would read otherwise, such as one with a dot or a bracket, an empty one, `*` or digits, is written quoted, `labels["member.joined"]`, everywhere a path is written: an issue's `field`, the keys of flattened issues, `reads`, `dependents`, `progress`, constraints and messages. The reader takes escaped quotes and a `]` inside the quotes. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
 
 Form libraries validate an empty field by passing no value, and Python has none apart from `None`. So a field's handle reads `None` as the rules read it, as missing, as [Count an empty input as missing](https://featurevisor.com/docs/schemas/#count-an-empty-input-as-missing) says, unless the field says `blank: value`. `sign_up.field("taxId").validate(None)` passes, `sign_up.field("displayName").validate(None)` reports `required`, since `signUp` requires a display name, and `sign_up.field("password").validate(None)` reports `type`, since its `blank: value` keeps null as a value, which is not text. `required` holds the keys it lists whatever `properties` holds, so an object with only `additionalProperties`, or none of either, still reports each missing key.
 
@@ -939,7 +939,7 @@ sign_up.field("country").annotations["default"]  # "nl"
 
 The three fields `order` lists come first, and the rest follow in name order by code point, as in every SDK.
 
-Each field from `fields` is the handle `field` gives, with its own `name` and its `path`, the name form libraries, issues and `flatten_issues` all use. An object field's `fields` follow its own [`order`](https://featurevisor.com/docs/schemas/annotations/#order-nested-fields), a referenced schema's included, and a handle from `with_input` follows the mutations that [change it](https://featurevisor.com/docs/schemas/annotations/#change-the-order-by-condition). A field or schema the datafile lacks has no annotations, `{}`. [Schema annotations](https://featurevisor.com/docs/schemas/annotations/) writes them.
+Each field from `fields` is the handle `field` gives, with its own `name` and its `path`, the name form libraries, issues and `flatten_issues` all use. An object field's `fields` follow its own [`order`](https://featurevisor.com/docs/schemas/annotations/#order-nested-fields), a referenced schema's included, and a handle from `with_input` follows the mutations that [change it](https://featurevisor.com/docs/schemas/annotations/#change-the-order-by-condition). `readOnly` on an object reaches the fields inside it. A field or schema the datafile lacks has no annotations, `{}`. [Schema annotations](https://featurevisor.com/docs/schemas/annotations/) writes them.
 
 ### Start a form
 
@@ -960,7 +960,7 @@ sign_up.starting_values({
 - A key the schema does not have is left out, such as the record's `id`, since it would fail the whole form.
 - A field saved as `None` starts empty, never from its default, so nobody's cleared answer comes back. A record that is `None` itself is no record, and starts from the defaults.
 - A default follows the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match, in the context and for the values the form starts with. Pass the context second, by position or as `context=`, for another context.
-- An object the object around it does not require, and nothing was saved for, is left out even where defaults inside it would fill it, so an optional group starts only from a saved record.
+- A saved optional object that holds no value at all starts as nothing saved, while one that holds only excluded values keeps them. An object the object around it does not require, and nothing was saved for, is left out even where defaults inside it would fill it, so an optional group starts only from a saved record.
 - `sign_up.field("invites[]").starting_values()` is what a new row of a list starts with.
 
 It checks nothing and changes nothing you give it. Values you saved come back as they are, and defaults share nothing with the datafile. Before the datafile has arrived it gives `{}`.
@@ -1021,7 +1021,7 @@ progress.missing
 # ("email", "confirmEmail", "country", "taxId")
 ```
 
-`progress` counts the fields that take a value, and never an object: a required object's own required fields count instead, whether it holds a value yet or not. A field is missing when it has no value, when it is a list with nothing in it, or when its value, or every item of a list of choices, is no longer one of its choices. `progress.to_dict()` writes both as lists. An object's keys come in the order `required` lists them, then those `dependentRequired` brings, and then what the fields hold, by field name in order of code points, rows by index.
+`progress` counts the fields that take a value, and never an object: a required object's own required fields count instead, whether it holds a value yet or not. A field is missing when it has no value, when its value is a choice a lookup took away, when it is a list with nothing in it, or when its value, or every item of a list of choices, is no longer one of its choices. `progress.to_dict()` writes both as lists. An object's keys come in the order `required` lists them, then those `dependentRequired` brings, and then what the fields hold, by field name in order of code points, rows by index.
 
 ### Validate again at the right time
 
@@ -1033,9 +1033,9 @@ sign_up.dependents("email")  # ["confirmEmail", "displayName"]
 sign_up.dependents("invites.2.admin")  # ["invites.2.name"]
 ```
 
-A field inside an optional object has that object's own fields among its dependents, since it decides whether they are asked for. On the schema's handle, the fields a [check in code](#check-in-code) or an option source names in its `reads` are in `reads` too, and each has the field the check or source is for among its dependents, with a row's index placed.
+`subscribe` calls back whenever `version` changes, a change of the context or the sticky values its rules read included. A field inside an optional object has that object's own fields among its dependents, since it decides whether they are asked for. On the schema's handle, the fields a [check in code](#check-in-code) or an option source names in its `reads` are in `reads` too, and each has the field the check or source is for among its dependents, with a row's index placed.
 
-The rules can change while a form is open too. `version` changes when the same value could validate otherwise: with a datafile that changes the schema, and with what its rules read outside the value in the handle's context, such as a limit your application fetched late. It is the schema's hash and a digest of what those reads answer, so a locale nothing reads keeps it, and no attribute's value is in it in clear. Validate again when it does:
+The rules can change while a form is open too. `version` changes when the same value could validate otherwise: with a datafile that changes the schema, and with what its rules read outside the value in the handle's context, such as a limit your application fetched late. It changes with a datafile that keeps its revision too, when it changes a segment, flag or variable the rules read. It is the schema's hash and a digest of what those reads answer, so a locale nothing reads keeps it, and no attribute's value is in it in clear. Validate again when it does:
 
 ```python
 order = s.get("order")
@@ -1081,7 +1081,7 @@ For each issue, the first of these that words it wins:
 3. The application's, from `messages` on `create_schemas`.
 4. The default, in English.
 
-A key an open object requires is worded by its own key in `messages` and its values by `"*"`, alike when the whole value is validated and when a field's handle validates the key, and a form's messages in the same shape win over the schema's. A message function that answers no text passes to the next message. `translate` on `create_schemas` gets each issue, with the message chosen and an info that holds the context, and returns what the issue says, or `None` to keep it.
+An issue about the value of an open object carries `key` in its params, so a message can name which. A key an open object requires is worded by its own key in `messages` and its values by `"*"`, alike when the whole value is validated and when a field's handle validates the key, and a form's messages in the same shape win over the schema's. A message function that answers no text passes to the next message. `translate` on `create_schemas` gets each issue, with the message chosen and an info that holds the context, and returns what the issue says, or `None` to keep it.
 
 With translations, a project writes every message as text or every one as a key. `messages` then holds keys, such as `errors.required`, and `translate` turns each into text:
 
@@ -1120,6 +1120,7 @@ result = await sign_up.avalidate(value)
 - `info.input` is the whole value on the schema's handle, and the field's own value on a field's handle, such as `sign_up.field("displayName")`. A field's handle from [`with_input`](#follow-the-values-typed-so-far) is the exception: its checks get the whole input, with the field's value in its place. Only checks that read no other field run on a field's handle.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - It passes with `True` and fails with `False`, or with `{"params": {"slug": "ada"}}`, whose params join the issue's and fill its message, such as `{slug} is taken`, and never replace `refine` or `title`.
+- A check runs only for a field the value's rules have now, so none runs in a variant the context does not offer. Its params must be JSON values, or the check fails closed with `schema_check_error`. A check that reads its own field across rows, such as a unique email, makes the other rows' fields dependents.
 - The checks that reach one place run in the order given, a source's lookups first, and stop at the first that fails, waiting for one that answers later before the next starts, so a typo one finds is never sent to the service the next asks. Places run side by side.
 - Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
 - Its issue has code `refine` and `params["refine"]` `"nameAvailable"`, with the field's title. A check that raises gives `refineError`, and validation fails closed, with a [`schema_check_error`](#when-validation-fails-closed) diagnostic that carries the exception as `originalError`. A task that is cancelled reports nothing.
@@ -1202,7 +1203,7 @@ A mapping of names to lists, which `urllib.parse.parse_qs` gives, goes in too. A
 | An empty item of a list of values named by its index         | An empty string, which keeps its place                                 |
 | A file                                                       | Left as it is                                                          |
 
-Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. A list's rows come in index order and are numbered from 0, so a form that removed a row reads the rest in order, and a far index such as `invites.5000.email` is one row. Rows that `[]` or a name given again add come after them, in the order posted. Every row posted stays, so rows are never more than the names posted. `from_form_data(data, context)` reads under the mutations that match in the context, and where the schema has mutations it reads again under a view of what it read, until two readings agree and at most ten times, so the fields a mutation brings, such as a variant it appends, are read too.
+Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. Each row and each open value is read under the mutations its own value brings, and a field name that variants share is read by the variant the value chooses, so `0042` stays text for a bank and is 42 for a card. An all empty row of nullable objects is kept, an optional object nothing was posted for is absent, the keys of an object that allows any value are read as text, and only a box reads a missing answer as `False`, while an `enum: [True, False]` question stays missing. An empty file a form posts, with no name and size 0, reads as an empty text. A list's rows come in index order and are numbered from 0, so a form that removed a row reads the rest in order, and a far index such as `invites.5000.email` is one row. Rows that `[]` or a name given again add come after them, in the order posted. Every row posted stays, so rows are never more than the names posted. `from_form_data(data, context)` reads under the mutations that match in the context, and where the schema has mutations it reads again under a view of what it read, starting from the handle's own place with no input, until a reading comes back that was seen before, at most ten times, so the fields a mutation brings, such as a variant it appends, are read too.
 
 ### Validate on the server
 
@@ -1434,7 +1435,7 @@ See [Testing](https://featurevisor.com/docs/testing/) for authoring specs and [C
 Useful test options:
 
 - `--key-pattern=<pattern>` and `--assertion-pattern=<pattern>` filter tests.
-- A schema spec can expect the fields a view leaves out with `expectedExcluded`, a list of paths such as `[guests, 0, passportNumber]` compared in any order, and a list's `minItems` and `maxItems` in `expectedConstraints`. `list --tests` refuses a spec lint refuses, with the reason, and no test runs.
+- A schema spec can expect the fields a view leaves out with `expectedExcluded`, a list of paths such as `[guests, 0, passportNumber]` compared in any order, and a list's `minItems` and `maxItems` in `expectedConstraints`. `list --tests` lists a spec lint refuses with its refusals, and the runner fails each of its cases with the refusals under that case's own assertion and the spec's own, and runs the rest.
 - `--entity-type=scenario` selects scenarios, and `--entity-type=schema` schema specs, which validate their values with `featurevisor.schemas` as the JavaScript CLI does. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
 - `--case=<id>` reruns one expanded case. Copy the opaque ID or rerun command from a failure report.
 - `--json --pretty` produces an indented JSON report.
