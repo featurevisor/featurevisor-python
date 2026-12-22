@@ -9,10 +9,10 @@ from typing import Any, Callable, Iterator, Sequence
 from ._derived import takes_null
 from ._engine import (Matcher, Resolver, condition_tree, has_mutations, inputs_of, matching_mutations, reads_outside, required_keys,
                       sole_branch)
-from ._json import ABSENT, key_of, same
+from ._json import ABSENT, is_held, key_of, same
 from ._keywords import (READ_KEYWORDS, Reader, describe_keywords, inputs_of_source, is_default_read, read_keywords)
 from ._nodes import INLINED, MAX_REFERENCE_DEPTH, child_of, follow_node, reference_of
-from ._paths import Step, format_steps, join_key, join_paths, parse_path
+from ._paths import MAX_PATH_STEPS, Step, format_steps, join_key, join_paths, parse_path
 from ._types import SchemaProgress
 from ._variants import variant_for, variants_of
 
@@ -394,7 +394,10 @@ PLACE_PAD = 1024
 
 
 def places(values: Any, steps: Sequence[Step]) -> bool:
-    """Whether place puts a value at every step of a path, none being an index too far past its list."""
+    """Whether place puts a value at every step of a path: it is not too long, and no index is too far past
+    its list."""
+    if len(steps) > MAX_PATH_STEPS:
+        return False
     for step in steps:
         if step.kind == "index":
             length = len(values) if isinstance(values, list) else 0
@@ -407,22 +410,31 @@ def places(values: Any, steps: Sequence[Step]) -> bool:
 
 
 def place(values: Any, steps: Sequence[Step], value: Any) -> Any:
-    """A copy of values with a value at a path, so the fields around it read as they will. [] and * name no one place."""
+    """Values with a value at a path, so the fields around it read as they will: the values themselves where
+    they hold it already, as they do for every field of a form but the one that changes, or a copy. [] and *
+    name no one place."""
     if not steps:
         return value
     step, rest = steps[0], steps[1:]
     if step.kind == "key":
+        held = values.get(step.key, ABSENT) if isinstance(values, dict) else ABSENT
+        placed = place(None if held is ABSENT else held, rest, value)
+        if held is not ABSENT and is_held(placed, held):
+            return values
         copy = dict(values) if isinstance(values, dict) else {}
-        copy[step.key] = place(copy.get(step.key), rest, value)
+        copy[step.key] = placed
         return copy
     if step.kind == "index":
-        items = list(values) if isinstance(values, list) else []
+        items = values if isinstance(values, list) else []
         # An index far past the list, which a request can name, places nothing: no list grows to meet it.
         if step.index >= len(items) + PLACE_PAD:
             return values
-        while len(items) <= step.index:
-            items.append(None)
-        items[step.index] = place(items[step.index], rest, value)
+        within = step.index < len(items)
+        placed = place(items[step.index] if within else None, rest, value)
+        if within and is_held(placed, items[step.index]):
+            return values
+        items = [*items, *([None] * (step.index + 1 - len(items)))]
+        items[step.index] = placed
         return items
     return values
 
@@ -557,11 +569,10 @@ def reads_of(node: Any, resolve: Resolver) -> list[str]:
     mutations and issues name, those that bring others through dependentRequired, and those a keyword looks up
     its value by, at any depth and through references, as field takes paths: accountType, address.country or
     items[].room."""
-    reads: list[str] = []
+    reads: dict[str, None] = {}
 
     def add(path: str) -> None:
-        if path not in reads:
-            reads.append(path)
+        reads[path] = None
 
     def visit(current: Any, at: str, seen: Sequence[str], owner: str | None = None) -> None:
         if not isinstance(current, dict):
@@ -595,7 +606,7 @@ def reads_of(node: Any, resolve: Resolver) -> list[str]:
             visit(child, _child_at(at, name, many), seen, at if name or many == "*" else owner)
 
     visit(node, "", [])
-    return reads
+    return list(reads)
 
 
 def _changed_fields(operation: dict[str, Any], written: Written, listed: Callable[[str, str], list[Any]],
@@ -629,20 +640,19 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
     entry's params read too, since its message words what they read. An entry also waits while a field it reads
     is malformed, so what can change that field's rules changes the entry's answer, and any rule reads an
     excluded field as absent."""
-    index: dict[str, list[str]] = {}
+    # Each list is a dict's keys, so it keeps its order and finds a name at once.
+    index: dict[str, dict[str, None]] = {}
     entries: list[tuple[list[str], str]] = []
     # The fields whose exclusion a field decides, by that field.
-    hides: list[tuple[str, str]] = []
+    hides: dict[tuple[str, str], None] = {}
     # The places whose `required` a mutation writes, and those it writes whole, which can change what an object
     # always requires.
-    rewritten: list[str] = []
+    rewritten: set[str] = set()
 
     def add(read: str, target: str) -> None:
         if not target or target == read:
             return
-        listed = index.setdefault(read, [])
-        if target not in listed:
-            listed.append(target)
+        index.setdefault(read, {})[target] = None
 
     def visit(current: Any, at: str, seen: Sequence[str], owner: str | None = None) -> None:
         if not isinstance(current, dict):
@@ -661,13 +671,13 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
             # A field written whole is excluded, or not, as what is written says.
             excludes = not written.rest or child_of(written.part, "excluded") is not ABSENT
             if not written.rest or written.rest[0] == "required":
-                rewritten.append(_placed(at, written.at))
+                rewritten.add(_placed(at, written.at))
 
             def changed(path: str, fields: list[str] = fields, excludes: bool = excludes) -> None:
                 for changed_field in fields:
                     add(_join_dots(at, path), _placed(at, changed_field))
                     if excludes:
-                        hides.append((_join_dots(at, path), _placed(at, changed_field)))
+                        hides[(_join_dots(at, path), _placed(at, changed_field))] = None
 
             inputs_of(mutation.get("conditions"), changed)
             # What it writes reads once the mutation matches, as what the node holds does.
@@ -692,7 +702,7 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
                 for name in branch["properties"]:
                     add(by, join_key(at, name))
                     if name != variants.key:
-                        hides.append((by, join_key(at, name)))
+                        hides[(by, join_key(at, name))] = None
         if isinstance(current.get("dependentRequired"), dict):
             for trigger, brought in current["dependentRequired"].items():
                 names: list[str] = []
@@ -715,7 +725,7 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
         return isinstance(target, dict) and (target.get("type") == "object" or isinstance(target.get("properties"), dict)
                                               or isinstance(target.get("oneOf"), list))
 
-    def own_fields(current: Any, seen: Sequence[str], found: list[str]) -> list[str]:
+    def own_fields(current: Any, seen: Sequence[str], found: dict[str, None]) -> dict[str, None]:
         if not isinstance(current, dict):
             return found
         key = current.get("schema")
@@ -723,14 +733,13 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
             return own_fields(reference_of(current, resolve), [*seen, key], found) if key not in seen else found
         if isinstance(current.get("properties"), dict):
             for name in current["properties"]:
-                if name not in found:
-                    found.append(name)
+                found[name] = None
         if isinstance(current.get("oneOf"), list):
             for branch in current["oneOf"]:
                 own_fields(branch, seen, found)
         return found
 
-    def inside(current: Any, at: str, seen: Sequence[str], found: list[str]) -> None:
+    def inside(current: Any, at: str, seen: Sequence[str], found: dict[str, None]) -> None:
         if not isinstance(current, dict):
             return
         key = current.get("schema")
@@ -740,8 +749,8 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
             return
         for child, name, many in _children(current):
             path = _child_at(at, name, many)
-            if (name or many) and path not in found:
-                found.append(path)
+            if name or many:
+                found[path] = None
             inside(child, path, seen, found)
 
     def optionals(current: Any, at: str, seen: Sequence[str]) -> None:
@@ -759,8 +768,8 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
             always = (isinstance(current.get("required"), list) and name in current["required"]
                       and at not in rewritten and not takes_null(child, resolve))
             if name and not always and holds_object_field(child):
-                fields = [join_key(path, field_name) for field_name in own_fields(child, seen, [])]
-                found: list[str] = []
+                fields = [join_key(path, field_name) for field_name in own_fields(child, seen, {})]
+                found: dict[str, None] = {}
                 inside(child, path, seen, found)
                 for read in found:
                     for field_name in fields:
@@ -774,7 +783,7 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
         for read in reads:
             add(read, target)
         for changed, fields in shaped:
-            if any(field_ in reads for field_ in fields):
+            if any(read in index[changed] for read in reads):
                 add(changed, target)
     # Rules read an excluded field as absent, so what decides that decides what they answer too, through as many
     # fields as exclude one another in turn.
@@ -785,11 +794,12 @@ def dependents_of(node: Any, resolve: Resolver) -> dict[str, list[str]]:
     while hides and before != size():
         before = size()
         for by, field_ in hides:
-            for read, fields in list(index.items()):
-                if read == field_ or read.startswith(f"{field_}.") or read.startswith(f"{field_}[]"):
-                    for target in list(fields):
+            dot, bracket = f"{field_}.", f"{field_}[]"
+            for read, targets in list(index.items()):
+                if read == field_ or read.startswith(dot) or read.startswith(bracket):
+                    for target in list(targets):
                         add(by, target)
-    return index
+    return {read: list(targets) for read, targets in index.items()}
 
 
 def canonical_read(steps: Sequence[Step]) -> tuple[str, list[int]]:

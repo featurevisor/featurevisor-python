@@ -200,3 +200,33 @@ def same_step(step: Step, other: Step | None) -> bool:
 def starts_with(steps: Sequence[Step], start: Sequence[Step]) -> bool:
     """Whether steps start with the given ones, each the same."""
     return all(same_step(step, steps[at] if at < len(steps) else None) for at, step in enumerate(start))
+
+
+# The most steps of a path a form name or a field can place a value by, twice what a value can nest through
+# references, so a name a request makes up costs nothing and never runs the stack out.
+MAX_PATH_STEPS = 256
+
+
+class PathTree:
+    """Concrete paths, for asking whether any is at or inside a place without comparing each with each."""
+
+    __slots__ = ("_root", "_any")
+
+    def __init__(self) -> None:
+        self._root: dict[str, Any] = {}
+        self._any = False
+
+    def add(self, path: Sequence[Any]) -> None:
+        part = self._root
+        self._any = True
+        for step in path:
+            part = part.setdefault(str(step), {})
+
+    def reaches(self, path: Sequence[Any]) -> bool:
+        """Whether a path added is path, or one inside it."""
+        part: dict[str, Any] | None = self._root
+        for step in path:
+            part = part.get(str(step))  # type: ignore[union-attr]
+            if part is None:
+                return False
+        return self._any

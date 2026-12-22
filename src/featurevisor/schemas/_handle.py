@@ -14,10 +14,10 @@ from ._derived import (allows_other_keys, constraints_of, field_constraints_of, 
                        options_of, render_as_of)
 from ._engine import Matcher, Position, Run, Validator, missing_field, missing_params, report, translate_issues
 from ._form_data import FormReading, FormWalk, entries_of, read_form_data
-from ._json import ABSENT, is_same, plain, same, text_of
+from ._json import ABSENT, is_held, is_same, plain, same, text_of
 from ._messages import Lookup, Sources, form_messages
 from ._nodes import MAX_REFERENCE_DEPTH, annotations_of, child_of, title_of
-from ._paths import (ITEMS, Step, format_steps, is_at_or_inside, matches_steps, parse_path, reads_as_key, starts_with, steps_of)
+from ._paths import (ITEMS, MAX_PATH_STEPS, PathTree, Step, format_steps, is_at_or_inside, matches_steps, parse_path, reads_as_key, starts_with, steps_of)
 from ._reading import reading_of
 from ._store import Location, Scope, Walk, locate
 from ._types import (CheckInfo, FieldConstraints, MessageInfo, OptionSource, SchemaProgress, SchemaIssue, SchemaOption,
@@ -76,6 +76,25 @@ class _ViewShared:
         self.adjusted = Adjusted()
         self.read: tuple[Any] | None = None
         """The values as the rules read them, once a handle has asked."""
+        self.judged: _Judged | None = None
+
+
+class _Judged:
+    """What validating the fields of a view needs of its own values, worked out once while each field is
+    validated with the value the view holds for it, as a form's are, and kept for the context the rules were
+    answered with."""
+
+    def __init__(self, context: dict[str, Any], values: Any) -> None:
+        self.context = dict(context)
+        self.values = values
+        """The values as validating reads them."""
+        self.entries: PathTree | None = None
+        """Where the issue entries report in them, once a field has asked."""
+
+
+def _same_values(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
+    """Whether two contexts hold the same values."""
+    return len(one) == len(other) and all(key in other and is_held(value, other[key]) for key, value in one.items())
 
 
 @dataclass(frozen=True)
@@ -98,12 +117,26 @@ class _Whole:
     at: Position
     inside: list[Any]
     """The field's path from the view's root."""
+    judged: _Judged | None = None
+    """What is kept of the input, where the field's value is the one the view holds."""
 
 
 def _entries_around(whole: _Whole, run: Run) -> None:
     """The issues a field's own node cannot report: those the entries of the objects around it report about the
     field, or a field inside it, judged on the view's whole input. Their paths start at the field."""
-    around = replace(run, issues=[], failed=False, shapes=[], depth=0, following=[], entries_above=len(whole.inside))
+    own = replace(run, issues=[], failed=False, shapes=[], depth=0, following=[], trials=None)
+    # Every field of a form asks for the same input, so where its entries report is found once, and only the
+    # fields they report about word them.
+    judged = whole.judged
+    if judged is not None:
+        entries = judged.entries
+        if entries is None:
+            entries = PathTree()
+            whole.validate(whole.value, replace(own, entries=entries), whole.at)
+            judged.entries = entries
+        if not entries.reaches(whole.inside):
+            return
+    around = replace(own, entries_above=len(whole.inside))
     whole.validate(whole.value, around, whole.at)
     for issue in around.issues:
         if issue.code != "refine" or not is_at_or_inside(issue.path, whole.inside):
@@ -150,7 +183,7 @@ class _Described:
 @dataclass
 class _Memo:
     entry: Any
-    revision: Any
+    edition: int
     context: int | None
     made: dict[str, Any] = field(default_factory=dict)
     described: _Described | None = None
@@ -524,6 +557,16 @@ class SchemaHandle:
             node = found.node
         return reading.read(node, values)
 
+    def _judged_of(self, view: _View, context: Any, root: Any, reading: Any) -> _Judged | None:
+        """What a view keeps of its own values for validating, made again when a module gives another context."""
+        if not isinstance(context, dict):
+            return None
+        shared = self._shared_of(view)
+        judged = shared.judged
+        if judged is None or not _same_values(judged.context, context):
+            judged = shared.judged = _Judged(context, self._read_view(root, view.values, reading))
+        return judged
+
     def _values_of(self, view: _View, root: Any, adjust: Adjust, shared: _ViewShared | None = None) -> Any:
         """A view's values as its rules read them, read once for all its handles. Give the shared state asked
         for before the read began, so what a read keeps is never labelled newer than the context it read."""
@@ -549,7 +592,19 @@ class SchemaHandle:
             read = value if reading is None else reading.read(root[0], value)
             return _Located(root[1], root[0], Lookup([]), False, None, ABSENT, False, read, read)
         inside = steps[view.start:] if view is not None else []
-        values = self._read_view(root[0], place(view.values, inside, value), reading) if view is not None else None
+        # A row far past the end of its list, as a request can name, is judged alone rather than placed.
+        placeable = view is not None and places(view.values, inside)
+        given = place(view.values, inside, value) if view is not None and placeable else (
+            view.values if view is not None else None)
+        holds_entries = placeable and store.holds_entries(self.key)
+        # Reading the input and judging its entries cost as much as the whole form, so the fields that hold the
+        # view's values share them. A field's own object is handed on to the caller, which can change it, so it
+        # is read for itself.
+        judged = (self._judged_of(view, run.sources.info.context, root[0], reading)
+                  if view is not None and (reading is not None or holds_entries) and given is view.values
+                  and not isinstance(value, (dict, list)) else None)
+        values = None if view is None else (
+            judged.values if judged is not None else self._read_view(root[0], given, reading))
         walk = (Walk(values, view.start, adjuster(run.match, store.mutated_rules, True, run.matched))
                 if view is not None else self._plain_walk(run.match, True, run.matched))
         found = locate(store, root[0], steps, walk=walk)
@@ -557,11 +612,13 @@ class SchemaHandle:
             return None
         node = found.node
         # A path that names one place in a view has been read there. Any other is read alone.
-        placed = view is not None and all(step.kind in ("key", "index") for step in inside) and places(view.values, inside)
+        placed = placeable and all(step.kind in ("key", "index") for step in inside)
         read = value if reading is None else (found.value if placed else _read_alone(node, value, steps, reading))
         # An item without a title of its own takes its list's, the nearest list's where lists nest.
         list_title: str | None = None
-        for end in range(len(steps) - 1, -1, -1):
+        # Each try walks the path again, so a path longer than any form holds, such as a request makes up, takes
+        # no list's title.
+        for end in range(len(steps) - 1 if len(steps) <= MAX_PATH_STEPS else -1, -1, -1):
             if steps[end].kind not in ("index", "items"):
                 break
             above = locate(store, root[0], steps[:end], walk=walk)
@@ -570,12 +627,12 @@ class SchemaHandle:
                 break
         # The entries of the objects around a field judge the view's whole input, as validating it would.
         whole: _Whole | None = None
-        if placed and inside and store.holds_entries(self.key):
+        if placed and inside and holds_entries:
             begin = (Location(root[0], [], []) if view.start == 0 else locate(store, root[0], steps[:view.start])) \
                 if view is not None else None
             if begin is not None:
                 whole = _Whole(store.compile(begin.node), values, Position([], Lookup(list(begin.mpath), list(begin.scopes))),
-                               [step.index if step.kind == "index" else step.key for step in inside])
+                               [step.index if step.kind == "index" else step.key for step in inside], judged)
         return _Located(store.compile(node), node, Lookup(found.mpath, found.scopes), found.required,
                         found.dependent_on, found.around, found.excluded, read,
                         values if self._in_root_view() else read, list_title, whole)
@@ -664,7 +721,10 @@ class SchemaHandle:
         rule_issues = list(run.issues)
         # In a view from the root, a field's checks see the whole input with the value in its place,
         # as they would validating the schema, and the issues of the fields they read hold them back.
-        read_issues = self._root_rule_issues(located.input, given) if self._in_root_view() else rule_issues
+        read_issues: list[SchemaIssue] | None = None
+        refused = PathTree()
+        for issue in rule_issues:
+            refused.add(issue.path)
         info = CheckInfo(located.input, run.sources.info.context)
         jobs: list[tuple[_Check, list[Any], Any]] = []
         # A check runs only for a field the value's rules have now, so none runs in a variant the context does
@@ -679,11 +739,15 @@ class SchemaHandle:
 
         for check in checks:
             # An issue in a field the check reads holds back every target, so it is looked for once.
-            if any(matches_steps(issue.path, read) for read in check.reads for issue in read_issues):
-                continue
+            if check.reads:
+                if read_issues is None:
+                    read_issues = (self._root_rule_issues(located.input, given) if self._in_root_view()
+                                   else rule_issues)
+                if any(matches_steps(issue.path, read) for read in check.reads for issue in read_issues):
+                    continue
             # A check sees what the rules do, so none runs for a field that is excluded or blank.
             for path, target in ([] if located.excluded else _expand(located.value, check.steps, [], [])):
-                if not any(is_at_or_inside(issue.path, path) for issue in rule_issues) and applies(path):
+                if not refused.reaches(path) and applies(path):
                     jobs.append((check, path, target))
         return rule_issues, info, jobs
 
@@ -823,15 +887,15 @@ class SchemaHandle:
         entry = store.entry(self.key)
         if entry is None:
             return otherwise
-        revision = store.generation
+        edition = store.edition()
         reads = store.reads_values(self.key)
         follows = reads or store.context_mutates(self.key)
         # A view's is kept until the context or sticky values change too, since its mutations' conditions read
         # them, and so is that of a schema whose keywords do.
         context = store.context_version() if self._view is not None or follows else None
         memo = self._memo
-        if memo is None or memo.entry is not entry or memo.revision != revision or memo.context != context:
-            memo = self._memo = _Memo(entry, revision, context)
+        if memo is None or memo.entry is not entry or memo.edition != edition or memo.context != context:
+            memo = self._memo = _Memo(entry, edition, context)
         if kind in memo.made:
             return memo.made[kind]
         if describes and not memo.has_described:
@@ -890,9 +954,12 @@ class SchemaHandle:
         again when it changes: where a mutation's or an issue entry's conditions read it, the fields that
         mutation changes and the field that entry reports at, matching now or not. A row's path, such as
         items.2.room, gives that row's fields, items.2.price."""
+        own = parse_path(path)
+        # No form holds a field so deep, so a path a request makes up costs nothing.
+        if len(own) > MAX_PATH_STEPS:
+            return []
         index = self._derive("dependents", lambda _described: dependents_of(self._written(), self._store), None,
                              describes=False)
-        own = parse_path(path)
         read, indexes = canonical_read(own)
         found = [place_indexes(dependent, read, indexes) for dependent in (index.get(read, []) if index is not None else [])]
         # What a check in code or an option source reads makes its field one to validate again. A check reads
@@ -928,11 +995,8 @@ class SchemaHandle:
                 if within(key):
                     inner.extend(place_indexes(dependent, key, indexes) for dependent in dependents)
         inner.extend(target for each, target in checks if within(each) and (target != each or "[]" in target))
-        listed: list[str] = []
-        for dependent in [*found, *(each for each in around if outside(each)), *(each for each in inner if outside(each))]:
-            if dependent not in listed:
-                listed.append(dependent)
-        return listed
+        return list(dict.fromkeys(
+            [*found, *(each for each in around if outside(each)), *(each for each in inner if outside(each))]))
 
     @property
     def progress(self) -> SchemaProgress:

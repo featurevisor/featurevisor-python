@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 from ._derived import is_object_node, non_null_branch, nullable_of, render_as_of, takes_null
 from ._json import ABSENT, trimmed
-from ._paths import ITEMS, Step, parse_path
+from ._paths import MAX_PATH_STEPS, ITEMS, Step, parse_path
 from ._keywords import describe_keywords, read_keywords
 from ._nodes import MAX_REFERENCE_DEPTH, reference_of
 from ._store import Walk, locate
@@ -19,7 +19,6 @@ _NUMBER = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?", re.AS
 _INTEGER = re.compile(r"[+-]?[0-9]+", re.ASCII)
 _MAX_SAFE_INTEGER = 9007199254740991
 # A name with more steps than any value is read as deep is left out.
-_MAX_STEPS = 256
 
 FormData = str | bytes | Mapping[str, Sequence[str]] | Iterable[tuple[str, str]]
 """Names with their texts: a raw body, a mapping of names to lists, as urllib.parse.parse_qs gives, or name and
@@ -134,6 +133,9 @@ def _read_text(raw: Any, kind: str | None) -> Any:
             return raw
         if kind == "integer":
             # One a number cannot hold stays the text it was, which its rules refuse, rather than another number.
+            # Longer than any safe integer, so it is not even read: Python refuses one of thousands of digits.
+            if len(text.lstrip("+-0")) > 16:
+                return raw
             number = int(text)
             return number if abs(number) <= _MAX_SAFE_INTEGER else raw
         decimal = float(text)
@@ -386,7 +388,7 @@ def read_form_data(node: Any, entries: Any, resolve: Any, walk: FormWalk) -> For
     for name, entry in entries_of(entries):
         raw = "" if _is_empty_file(entry) else entry
         steps = parse_path(name)
-        if not steps or len(steps) > _MAX_STEPS or any(step.kind == "key" and step.key in _UNSAFE_KEYS for step in steps):
+        if not steps or len(steps) > MAX_PATH_STEPS or any(step.kind == "key" and step.key in _UNSAFE_KEYS for step in steps):
             continue
         field = find(steps)
         if field is None:

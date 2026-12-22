@@ -74,6 +74,54 @@ class SchemaSpecTests(unittest.TestCase):
         self.assertTrue(result["passed"], result["errors"])
         self.assertFalse(run({"value": {"name": "A"}, "expectedToBeValid": True})["passed"])
 
+    def test_a_path_that_names_no_field_fails(self) -> None:
+        order = {"schemaVersion": "4", "revision": "1", "segments": {}, "features": {}, "schemas": {"order": {
+            "hash": "o1", "type": "object", "properties": {
+                "name": {"type": "string"},
+                "items": {"type": "array", "items": {"type": "object", "properties": {"note": {"type": "string"}}}},
+                "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+                "extras": {"type": "object", "additionalProperties": True},
+                "payment": {"type": "object", "oneOf": [
+                    {"type": "object", "properties": {"method": {"const": "card"}, "cardToken": {"type": "string"}}},
+                    {"type": "object", "properties": {"method": {"const": "bank"}, "iban": {"type": "string"}}},
+                ]},
+            }}}}
+        value = {"name": "Ada", "extras": {"colour": "red"}, "payment": {"method": "card"}}
+
+        def check(paths):
+            return _run_schema_assertion("order", {"value": value, "expectedConstraints": [
+                {"path": path, "required": False} for path in paths]}, order)
+
+        # The last is another variant's field, which is excluded now and still a field.
+        named = check([[], ["name"], ["items", 7, "note"], ["labels", "any"], ["extras", "colour"],
+                       ["payment", "cardToken"], ["payment", "iban"]])
+        self.assertTrue(named["passed"], named["errors"])
+        unnamed = check([["nmae"], ["items", 7, "nte"], ["name", 0], ["name", "first"], ["items", "note"],
+                         ["extras", "size"], ["payment", "nope"]])
+        self.assertEqual(unnamed["errors"][0]["message"], "\n".join([
+            "The constraints differ from expectedConstraints:",
+            '       ["nmae"] names no field',
+            '       ["items",7,"nte"] names no field',
+            '       ["name",0] names no field',
+            '       ["name","first"] names no field',
+            '       ["items","note"] names no field',
+            '       ["extras","size"] names no field',
+            '       ["payment","nope"] names no field']))
+
+    def test_excluded_fields_of_a_schema_that_is_a_list_are_walked_by_row(self) -> None:
+        guests = {"schemaVersion": "4", "revision": "1", "segments": {}, "features": {}, "schemas": {"guests": {
+            "hash": "g1", "type": "array", "items": {"type": "object", "properties": {
+                "kind": {"type": "string"}, "age": {"type": "integer", "excluded": True}}}}}}
+
+        def check(value, excluded):
+            return _run_schema_assertion("guests", {"value": value, "expectedExcluded": excluded}, guests)
+
+        passing = check([{"kind": "child", "age": 7}, {"kind": "adult"}], [[0, "age"], [1, "age"]])
+        self.assertTrue(passing["passed"], passing["errors"])
+        failing = check([{"kind": "adult"}], [])
+        self.assertEqual(failing["errors"][0]["message"],
+                         'The excluded fields differ from expectedExcluded:\n       unexpected: [0,"age"]')
+
     def test_a_datafile_without_the_schema_says_why(self) -> None:
         for assertion, file, message in (
             ({"target": "web", "value": {}}, datafile(schemas={}),

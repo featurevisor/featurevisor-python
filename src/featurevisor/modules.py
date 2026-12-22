@@ -4,6 +4,8 @@ import threading
 import uuid
 from typing import Any, Callable
 
+from .conditions import MISSING
+
 DiagnosticHandler = Callable[[dict[str, Any]], None]
 
 
@@ -16,7 +18,8 @@ class PackageEvaluationScope:
     since its conditions answer in that one session. Separate package
     evaluations are safe from many threads."""
 
-    def __init__(self, context: Any, match: Callable[..., bool], read: Callable[[dict[str, Any]], Any]) -> None:
+    def __init__(self, context: Any, match: Callable[..., bool],
+                 read: Callable[[dict[str, Any]], Any] = lambda source: MISSING) -> None:
         # A dict, unless a module's beforeEvaluation returned a context of another kind.
         self.context: Any = context
         self._match = match

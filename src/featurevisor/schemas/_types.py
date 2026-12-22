@@ -160,6 +160,10 @@ class SchemaError(ValueError):
         self.schema = schema
         self.issues = tuple(issues)
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        # An exception is rebuilt from the message alone, which is not what this one is made from.
+        return type(self), (self.schema, self.issues), self.__dict__
+
     @property
     def flattened(self) -> FlattenedIssues:
         return flatten_issues(self.issues)

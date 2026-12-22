@@ -12,7 +12,7 @@ from typing import Any, Callable, Sequence
 
 from ..modules import FeaturevisorModule
 from ._derived import nullable_of
-from ._engine import ANY_VALUE, Matcher, Resolver, Validator, compile_node, mutated_rules, required_keys
+from ._engine import ANY_VALUE, MAX_COMBINATIONS, Matcher, Resolver, Validator, compile_node, mutated_rules, required_keys
 from ._json import ABSENT
 from ._keywords import Reader
 from ._messages import Scope as MessageScope
@@ -26,7 +26,6 @@ from ._views import reads_form_again, outside_reads_of, context_mutates, holds_e
 SECTION = "schemas"
 NAME = "@featurevisor/schemas"
 _MAX_REPORTED = 1024
-CONTEXT_EVENTS = ("context_set", "sticky_features_set", "sticky_variables_set")
 
 # Featurevisor instances whose schemas module holds the package's name, which only one module on an instance can.
 _named: "weakref.WeakSet[Any]" = weakref.WeakSet()
@@ -58,18 +57,23 @@ class Store:
         self._memos = {name: NodeCache() for name in ("compiled", "mutated", "uses", "variants", "types")}
         # What reading form data works out per name, kept for a few nodes so a view's copies cannot fill it.
         self._memos["forms"] = NodeCache(256)
-        # What a schema's rules say of it, worked out once per datafile, by what it is and the schema's key.
+        # What a schema's rules say of it, worked out once per edition, by what it is and the schema's key.
         # Asked on every validation, so it makes no text to look one up.
-        self._facts: dict[str, dict[str, bool]] = {}
+        # Each is kept with the entry and the edition it was worked out from, so it is never older than either.
+        self._facts: dict[str, dict[str, tuple[Any, int, bool, int]]] = {}
+        # The schema entries of the edition, and the SDK's count when they were last compared.
+        self._edition = 0
+        self._entries: list[Any] = []
+        self._revision: str | None = None
+        self._seen: int | None = None
+        self._editions = threading.Lock()
         # What was reported for the datafile of this revision, dropped for a new one.
         # Moves on every datafile set, whatever its revision says, which fixtures often keep the same.
         self.generation = 0
         # What each schema reads from outside its value, and the version each last made of it.
-        self._outside: dict[str, tuple[Any, Any]] = {}
+        self._outside: dict[str, tuple[Any, int, Any]] = {}
         self._fingerprints: dict[str, tuple[str, Any, str]] = {}
         self._reported: set[str] = set()
-        self._context_changes = 0
-        self._watching = False
         self._stops: list[Callable[[], None]] = []
         api: dict[str, Any] = {}
         with _named_lock:
@@ -139,9 +143,10 @@ class Store:
             return kept[2]
         node = self.entry(key)
         fact = self._outside.get(key)
-        if fact is None or fact[0] is not node:
-            fact = self._outside[key] = (node, outside_reads_of(node, self))
-        reads = fact[1]
+        edition = self.edition()
+        if fact is None or fact[0] is not node or fact[1] != edition:
+            fact = self._outside[key] = (node, edition, outside_reads_of(node, self))
+        reads = fact[2]
 
         def answers(scope: Scope) -> list[Any]:
             def answer(work: Callable[[], Any]) -> Any:
@@ -189,18 +194,40 @@ class Store:
             self.generation += 1
             self._reported.clear()
 
+    def edition(self) -> int:
+        """A number that changes when any schema does, whatever revision the datafile gives, since what is kept
+        of one schema can rest on those it references. Nothing is compared while the SDK counts no change."""
+        now = self.api["get_generation"]()
+        if now != self._seen:
+            with self._editions:
+                entries = [self.api["get_entry"](SECTION, key) for key in self.api["get_entry_keys"](SECTION)]
+                revision = self.api["getRevision"]()
+                if (revision != self._revision or len(entries) != len(self._entries)
+                        or any(one is not other for one, other in zip(entries, self._entries))):
+                    self._entries, self._revision = entries, revision
+                    # The kind each node reads a text as rests on what it references.
+                    self._memos["types"] = NodeCache()
+                    self._edition += 1
+                # Marked last, so another thread that finds it marked finds the new edition.
+                self._seen = now
+        return self._edition
+
     def _fact(self, name: str, key: str, work: Callable[[Any, Resolver], bool]) -> bool:
+        # Read before the entry, so an older entry is never kept as the newer count's.
+        now = self.api["get_generation"]()
         facts = self._facts
         by_key = facts.get(name)
         if by_key is None:
             by_key = facts.setdefault(name, {})
-        found = by_key.get(key)
-        if found is None:
-            entry = self.entry(key)
-            found = work(entry, self)
-            # A key the datafile lacks leaves nothing behind, whatever a request names.
-            if entry is not None:
-                by_key[key] = found
+        kept = by_key.get(key)
+        if kept is not None and kept[1] == now:
+            return kept[2]
+        edition = self.edition()
+        entry = self.entry(key)
+        found = kept[2] if kept is not None and kept[0] is entry and kept[3] == edition else work(entry, self)
+        # A key the datafile lacks leaves nothing behind, whatever a request names.
+        if entry is not None:
+            by_key[key] = (entry, now, found, edition)
         return found
 
     def reads_values(self, key: str) -> bool:
@@ -242,19 +269,9 @@ class Store:
         return self._fact("context", key, follows_context)
 
     def context_version(self) -> int:
-        """A number that changes when the instance's context or sticky values do, which a view's conditions
-        read. It listens from the first call on, so an instance without a view is never watched."""
-        # Listening first and marking after, under the lock, so a caller that finds it marked finds it listening.
-        with self._lock:
-            if not self._watching:
-                for event in CONTEXT_EVENTS:
-                    self._stops.append(self.f.on(event, lambda _details: self._context_changed()))
-                self._watching = True
-            return self._context_changes
-
-    def _context_changed(self) -> None:
-        with self._lock:
-            self._context_changes += 1
+        """A number that changes whenever what evaluations read can have: the context, sticky values, the
+        datafile or the modules. The SDK counts a change before any listener hears of it."""
+        return self.api["get_generation"]()
 
     def compile(self, node: Any) -> Validator:
         """A node's validator, compiled once for this instance, however many handles and views reach it."""
@@ -267,12 +284,19 @@ class Store:
         return validate
 
     def mutated_rules(self, node: dict[str, Any], mutation_id: str) -> dict[str, Any]:
-        """A node's rules with the mutations an id names applied, the same object for the same id."""
+        """A node's rules with the mutations an id names applied, the same object for the same id while
+        the node keeps it."""
         cache = self._memos["mutated"]
-        rules = cache.get(node, mutation_id)
+        by_id = cache.get(node)
+        if by_id is None:
+            by_id = {}
+            cache.put(node, by_id)
+        rules = by_id.get(mutation_id)
         if rules is None:
             rules = mutated_rules(node, mutation_id)
-            cache.put(node, rules, mutation_id)
+            if len(by_id) >= MAX_COMBINATIONS:
+                by_id.clear()
+            by_id[mutation_id] = rules
         return rules
 
     def pattern(self, source: str) -> Any:

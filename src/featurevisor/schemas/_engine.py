@@ -19,7 +19,7 @@ from ._keywords import (Reader, read_input, read_keywords, read_source, resolve_
 from ._messages import Lookup, Scope, Sources, choose_message
 from ._nodes import (INLINED, MAX_REFERENCE_DEPTH, OVERRIDES, NodeCache, annotations_of, child_of,
                      own_scopes, own_title, reference_of, title_of)
-from ._paths import is_at_or_inside
+from ._paths import PathTree, is_at_or_inside
 from ._types import SchemaIssue
 from ._variants import resolve_node, variant_for, variants_of
 
@@ -75,11 +75,18 @@ class Run:
     matched: list[Any] = field(default_factory=list)
     """The mutations that matched each node and value this validation asked about, as node, value and id in
     turn, so reading a value and judging it ask the SDK once."""
+    trials: dict[Any, tuple[Any, ...]] | None = None
+    """What each branch of a oneOf tried said of an object or a list: whether it failed, and the value as it
+    read it, beside what the answer is named by, which keeps those objects and so their identities."""
+    entries: PathTree | None = None
+    """With it, a validation only notes where an issue entry reports, without wording anything."""
 
     def trial_run(self) -> Run:
+        if self.trials is None:
+            self.trials = {}
         return Run(self.schema, self.sources, self.translate, self.match, self.read, self.reading, trial=True,
                    depth=self.depth, following=self.following, matched=self.matched, unsupported=self.unsupported,
-                   entries_above=self.entries_above)
+                   entries_above=self.entries_above, trials=self.trials)
 
 
 class Position:
@@ -215,6 +222,10 @@ def report(run: Run, at: Position, code: str, params: dict[str, Any], own: str |
         run.shapes.append(list(at.path))
     if run.trial:
         return
+    if run.entries is not None:
+        if code == "refine":
+            run.entries.add(at.path)
+        return
     lookup = at.lookup
     # The field's title, so a message can say {title} is required, or for an item without one its list's.
     # An open object's value's key, so a message can name which, never over a key of the issue's own.
@@ -333,7 +344,7 @@ def _compile_one_of(node: dict[str, Any], resolve: Resolver) -> Validator:
     if fixed and is_const_list(node, resolve):
         return _compile_const_list(node, resolve)
     listed_consts = None if fixed else _compile_const_list(node, resolve)
-    branches = [compile_node(branch, resolve) for branch in branch_nodes]
+    branches = [resolve.compile(branch) for branch in branch_nodes]
     # The nodes the branches resolved to when the kinds were last worked out, and the branch that takes each kind
     # of value when no two branches take the same kind, otherwise None.
     cached: tuple[list[dict[str, Any] | None], dict[str, int] | None] | None = None
@@ -389,21 +400,55 @@ def _compile_one_of(node: dict[str, Any], resolve: Resolver) -> Validator:
         matches = 0
         taken: tuple[Any, Any] | None = None
         reading = run.reading
+        # Branches that lead to the same schema again, as a filter's or a tree's do, would try what is inside
+        # the value once for each branch around it, twice as often with every level. So a branch tries an
+        # object or a list once, and answers the same from then on. Only a oneOf inside a branch can be asked
+        # again, so the outermost remembers nothing. The loop takes no frame of its own, which a value nested
+        # deep would take for each level.
+        nests = run.trial and isinstance(value, (dict, list))
+        if nests:
+            # A reference followed at this very value is one a branch cannot come back to.
+            followed: list[Any] = []
+            last = len(run.following) - 2
+            while last >= 0 and run.following[last + 1] == at.level:
+                followed.append(run.following[last])
+                last -= 2
+            where = (id(value), at.level, run.depth, tuple(followed))
         for index, branch in enumerate(branches):
+            branch_node = branch_nodes[index]
+            if nests:
+                # What is beside the value counts only where the branch can read it.
+                around = at.around if _looks_beside(branch_node, resolve) else None
+                named = (id(branch_node), id(around), where)
+                kept = run.trials.get(named)  # type: ignore[union-attr]
+                if kept is not None:
+                    if not kept[0]:
+                        matches += 1
+                        taken = (branch_node, kept[1])
+                    continue
             trial = run.trial_run()
             # Each branch can exclude, trim or leave blank other fields than the next.
-            read = reading.read(branch_nodes[index], value) if reading is not None else value
+            read = reading.read(branch_node, value) if reading is not None else value
             branch(read, trial, at)
+            if nests:
+                run.trials[named] = (trial.failed, read, value, around, branch_node)  # type: ignore[index]
             if trial.failed:
                 continue
             matches += 1
-            taken = (branch_nodes[index], read)
+            taken = (branch_node, read)
         if matches != 1:
             report(run, at, "oneOf", {"matches": matches})
         elif reading is not None and taken is not None:
             reading.took(node, value, taken[0], taken[1])
 
     return validate
+
+
+def _looks_beside(branch: Any, resolve: Resolver) -> bool:
+    """Whether a branch can read what is beside its value, as a limit looked up by a field there does."""
+    node = resolve_node(branch, resolve)
+    return node is not None and bool(isinstance(node.get("oneOf"), list) or node.get("mutations")
+                                     or read_keywords(node))
 
 
 def _number_keyword(node: dict[str, Any], key: str) -> Any:
@@ -512,7 +557,7 @@ def _repeated_at(items: list[Any]) -> int:
 
 def _compile_array(node: dict[str, Any], resolve: Resolver, strict: bool = False) -> Typed:
     own = (_number_keyword(node, "minItems"), _number_keyword(node, "maxItems"))
-    items = compile_node(node["items"], resolve) if "items" in node else None
+    items = resolve.compile(node["items"]) if "items" in node else None
     unique = node.get("uniqueItems") is True
 
     def validate(value: list[Any], run: Run, at: Position, rules: dict[str, Any]) -> None:
@@ -582,7 +627,7 @@ def missing_params(key: str, depends_on: str | None = None) -> dict[str, Any]:
 
 def _compile_object(node: dict[str, Any], resolve: Resolver, strict: bool = False) -> Typed:
     properties = node["properties"] if isinstance(node.get("properties"), dict) else None
-    compiled = {key: compile_node(property_, resolve) for key, property_ in (properties or {}).items()}
+    compiled = {key: resolve.compile(property_) for key, property_ in (properties or {}).items()}
     # Without dependentRequired, what an object requires is the same for every value.
     fixed = None if isinstance(node.get("dependentRequired"), dict) else [
         (key, depends_on) for key, depends_on in required_keys(node, {}).items()
@@ -591,7 +636,7 @@ def _compile_object(node: dict[str, Any], resolve: Resolver, strict: bool = Fals
     required_set = frozenset(key for key, _ in fixed) if fixed is not None else frozenset()
     has_additional = "additionalProperties" in node
     additional = node.get("additionalProperties")
-    compiled_additional = compile_node(additional, resolve) if isinstance(additional, dict) else None
+    compiled_additional = resolve.compile(additional) if isinstance(additional, dict) else None
     # Anything but true or a schema, false included, takes no key beyond properties.
     closed = has_additional and additional is not True and compiled_additional is None
 
@@ -1164,10 +1209,50 @@ def mutated_rules(node: dict[str, Any], mutation_id: str) -> dict[str, Any]:
     return rules
 
 
+# How many combinations of matching mutations a node keeps, since values choose them and their number doubles
+# with each mutation. Another one starts again, and shares the validators of every field its mutations leave
+# alone.
+MAX_COMBINATIONS = 256
+
+
+def _parts_of(node: Any, known: dict[int, Any]) -> dict[int, Any]:
+    """The maps and lists of a node that known lacks, by identity, without looking inside one it holds."""
+    found: dict[int, Any] = {}
+    stack = [node]
+    while stack:
+        each = stack.pop()
+        if not isinstance(each, (dict, list)) or id(each) in known or id(each) in found:
+            continue
+        found[id(each)] = each
+        stack.extend(each.values() if isinstance(each, dict) else each)
+    return found
+
+
+class _Combination:
+    """What compiles one combination of a node's mutations. The nodes the mutations made are compiled here, so
+    they go when the combination does, and every other one by the store, which all of them share."""
+
+    def __init__(self, resolve: Resolver, made: dict[int, Any]) -> None:
+        self._resolve = resolve
+        self._made = made
+        self._compiled: dict[int, Validator] = {}
+
+    def compile(self, node: Any) -> Validator:
+        if id(node) not in self._made:
+            return self._resolve.compile(node)
+        validate = self._compiled.get(id(node))
+        if validate is None:
+            validate = self._compiled[id(node)] = compile_node(node, self)
+        return validate
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._resolve, name)
+
+
 def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
     """A node whose rules change under conditions: each value is validated against
     the node with every mutation whose conditions match applied, in order. Each
-    combination of matches compiles once and is kept for the node. An issue whose
+    combination of matches compiles once while the node keeps it. An issue whose
     rule a matching mutation set or changed names the last such mutation."""
     mutations = node["mutations"]
     # The operations of each mutation, read once.
@@ -1177,6 +1262,8 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
     # By the matches' id. Two threads that find one first both make it, and either serves, so reading and
     # writing a key needs no lock.
     variants: dict[str, tuple[Validator | None, dict[str, Any], list[int], Exception | None]] = {}
+    # The maps and lists of the node as written, found when a combination first compiles.
+    written: dict[int, Any] = {}
 
     def validate(value: Any, run: Run, at: Position) -> None:
         mutation_id = matching_mutations(node, value, run.match, run.matched)
@@ -1185,9 +1272,13 @@ def _compile_mutations(node: dict[str, Any], resolve: Resolver) -> Validator:
             matched = matched_of(mutation_id)
             try:
                 rules = resolve.mutated_rules(node, mutation_id)
-                variant = (compile_node(rules, resolve), rules, matched, None)
+                if not written:
+                    written.update(_parts_of(node, {}))
+                variant = (compile_node(rules, _Combination(resolve, _parts_of(rules, written))), rules, matched, None)
             except Exception as refused:  # noqa: BLE001
                 variant = (None, {}, [], refused)
+            if len(variants) >= MAX_COMBINATIONS:
+                variants.clear()
             variants[mutation_id] = variant
         compiled, rules, matched, failure = variant
         if compiled is None:

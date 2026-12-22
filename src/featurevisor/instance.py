@@ -256,17 +256,30 @@ class Featurevisor:
         if self.closed:
             return None
         added = self.modules_manager.add(module)
-        if added is not None:
-            with self._state_lock:
-                self._state_version += 1
-        return added
+        if added is None:
+            return None
+        self._count_change()
+
+        def remove() -> None:
+            added()
+            self._count_change()
+
+        return remove
 
     def remove_module(self, name: str) -> None:
         if self.closed:
             return
         self.modules_manager.remove(name)
+        self._count_change()
+
+    def _count_change(self) -> None:
         with self._state_lock:
             self._state_version += 1
+
+    def _get_generation(self) -> int:
+        """A number that grows whenever what evaluations read can have changed: the datafile, the context,
+        sticky values or the modules. It grows before any listener hears of the change."""
+        return self._state_version
 
     def on(self, event_name, callback):
         if self.closed:
@@ -905,6 +918,8 @@ class Featurevisor:
         return {
             "getRevision": self.get_revision,
             "get_revision": self.get_revision,
+            "getGeneration": self._get_generation,
+            "get_generation": self._get_generation,
             "onDiagnostic": on_diagnostic,
             "on_diagnostic": on_diagnostic,
             "reportDiagnostic": lambda diagnostic: self.report_diagnostic(diagnostic, module),

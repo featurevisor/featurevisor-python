@@ -275,6 +275,19 @@ def is_same(first: Any, second: Any) -> bool:
     return first == second or (first != first and second != second)
 
 
+def is_held(given: Any, held: Any) -> bool:
+    """Whether what is held is what was given, as JavaScript's Object.is tells: the same object, or the same
+    text or number, so one can stand in for the other."""
+    if given is held:
+        return True
+    kind = type(given)
+    if kind is not type(held) or kind not in (str, int, float):
+        return False
+    if kind is float:
+        return math.copysign(1, given) == math.copysign(1, held) and (given == held or (given != given and held != held))
+    return given == held
+
+
 def key_of(value: Any) -> Any:
     """What names a value in a cache: a container by where it lives, any other value by itself."""
     return id(value) if isinstance(value, (dict, list)) else (type(value), value)

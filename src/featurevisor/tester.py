@@ -280,6 +280,8 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
     found_excluded: list[list[Any]] = []
     # What a form reads at each expected field, through with_input, compared once the value is validated.
     found_constraints: list[dict[str, Any]] = []
+    # The expected entries whose path names no field, by their place in the list.
+    unnamed: set[int] = set()
     if datafile is None:
         if not environment:
             message = (f'datafile not found for target "{target}"' if target else
@@ -299,8 +301,13 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
             if isinstance(expected_constraints, list) or expected_excluded is not None:
                 view = schemas.get(schema).with_input(assertion.get("value"))
                 if isinstance(expected_constraints, list):
-                    found_constraints = [_constraints_at(view, expected.get("path") if isinstance(expected, dict) else None)
-                                         for expected in expected_constraints]
+                    for place, expected in enumerate(expected_constraints):
+                        path = expected.get("path") if isinstance(expected, dict) else None
+                        if isinstance(path, list) and not _names_field(view, assertion.get("value"), path):
+                            unnamed.add(place)
+                            found_constraints.append({})
+                        else:
+                            found_constraints.append(_constraints_at(view, path))
                 if expected_excluded is not None:
                     found_excluded = _excluded_in(view, assertion.get("value"), [], [])
         finally:
@@ -331,7 +338,7 @@ def _run_schema_assertion(schema: str, assertion: dict[str, Any], datafile: dict
                 differences += [f"       unexpected: {_compact_json(issue)}" for issue in left]
                 fail("The issues differ from expectedIssues:\n" + "\n".join(differences), assertion["expectedIssues"], issues)
     if datafile is not None and isinstance(expected_constraints, list):
-        differing = _constraint_differences(expected_constraints, found_constraints)
+        differing = _constraint_differences(expected_constraints, found_constraints, unnamed)
         if differing:
             fail("The constraints differ from expectedConstraints:\n" + "\n".join(differing), expected_constraints,
                  found_constraints)
@@ -395,7 +402,11 @@ def _excluded_in(handle: Any, value: Any, path: list[Any], found: list[list[Any]
     the root included, and each key it holds besides, such as one of another variant, and each row of each list
     it holds. An excluded field is listed, and nothing inside it."""
     is_object = isinstance(value, dict)
-    if is_object or not path:
+    if isinstance(value, list) and handle.render_as == "list":
+        for index, row in enumerate(value):
+            if isinstance(row, (dict, list)):
+                _excluded_in(handle.field(str(index)), row, [*path, index], found)
+    elif is_object or not path:
         keys = list(handle._field_keys)
         if is_object:
             keys += [key for key in value if key not in keys]
@@ -406,11 +417,31 @@ def _excluded_in(handle: Any, value: Any, path: list[Any], found: list[list[Any]
                 found.append([*path, key])
             elif isinstance(own, (dict, list)):
                 _excluded_in(child, own, [*path, key], found)
-    elif isinstance(value, list) and handle.render_as == "list":
-        for index, row in enumerate(value):
-            if isinstance(row, (dict, list)):
-                _excluded_in(handle.field(str(index)), row, [*path, index], found)
     return found
+
+
+def _names_field(view: Any, value: Any, path: list[Any]) -> bool:
+    """Whether each step of a path leads somewhere, so a misspelt one does not read as a field with no
+    constraints. Text is a key the value holds, a field the object lists, or a key whose values the schema
+    describes. A number is a row the value holds, or any row of a list, since a form can add it."""
+    at, held = view, value
+    for step in path:
+        is_row = isinstance(step, (int, float)) and not isinstance(step, bool)
+        if is_row:
+            holds = isinstance(held, list) and step == int(step) and 0 <= step < len(held)
+            if not holds and (at.render_as not in ("list", "multiselect") or step != int(step) or step < 0):
+                return False
+            held = held[int(step)] if holds else None
+            at = at.field(str(int(step)))
+            continue
+        key = str(step)
+        holds = isinstance(held, dict) and key in held
+        following = at._child(key)
+        if not holds and key not in at._field_keys and following.render_as is None:
+            return False
+        held = held[key] if holds else None
+        at = following
+    return True
 
 
 def _constraints_named(constraints: Any) -> dict[str, Any]:
@@ -430,13 +461,16 @@ def _constraints_named(constraints: Any) -> dict[str, Any]:
     return named
 
 
-def _constraint_differences(expected: list[Any], found: list[dict[str, Any]]) -> list[str]:
+def _constraint_differences(expected: list[Any], found: list[dict[str, Any]], unnamed: set[int]) -> list[str]:
     """A line for each constraint a spec names that a field does not have, numbers by value."""
     from .schemas._json import same
 
     lines: list[str] = []
     for index, wanted in enumerate(expected):
         if not isinstance(wanted, dict):
+            continue
+        if index in unnamed:
+            lines.append(f"       {_compact_json(wanted.get('path'))} names no field")
             continue
         actual = found[index] if index < len(found) else {}
         # In one order, whatever order the spec wrote them in, so every runner says the same.
