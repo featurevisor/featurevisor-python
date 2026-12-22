@@ -746,12 +746,35 @@ class CLITests(unittest.TestCase):
             self.assertEqual(create.call_count, 1)
         self.assertFalse(refused[0]["passed"])
         self.assertEqual(len(refused[0]["cases"]), 2)
+        # A case without its own refusals gets every one of the spec's.
         for case in refused[0]["cases"]:
             self.assertEqual([error["message"] for error in case["errors"]], [
                 'tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value "row.plan"',
                 "tests/segments/paidMatrix.spec.yml: Something about the whole spec",
             ])
         self.assertTrue(refused[1]["passed"], refused[1])
+
+    def test_each_case_of_a_refused_spec_carries_its_own_refusals(self) -> None:
+        project = Mock(spec=FeaturevisorProject)
+        project.set_name = None
+        project.get_config.return_value = {"environments": False}
+        project.list_features.return_value = []
+        project.list_segments.return_value = [{"key": "paid"}]
+        project.list_targets.return_value = []
+        project.build_datafile_json.return_value = {"schemaVersion": "4", "revision": "1", "segments": {}, "features": {}, "variables": {}}
+        project.list_tests.return_value = [{
+            "segment": "paid",
+            "assertions": [
+                {"description": "First", "_case": {"refusal": [{"path": ["assertions", 0, "description"], "message": "Unknown"}]}},
+                {"description": "Second", "_case": {"refusal": [{"path": ["assertions", 1], "message": "Not run, since lint refuses this spec at assertions.0.description"}]}},
+            ],
+            "_test": {"source": "tests/paid.spec.yml", "set": None, "entityType": "segment",
+                      "refusal": [{"path": ["assertions", 0, "description"], "message": "Unknown"}]},
+        }]
+        result = _run_test_project_set(project, json_output=True)[0]
+        self.assertEqual([[error["message"] for error in case["errors"]] for case in result["cases"]], [
+            ["tests/paid.spec.yml, assertions.0.description: Unknown"],
+            ["tests/paid.spec.yml, assertions.1: Not run, since lint refuses this spec at assertions.0.description"]])
 
     def test_named_check_metadata_is_validated_and_keeps_operand_evidence(self) -> None:
         class Evaluator:

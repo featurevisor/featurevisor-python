@@ -12,6 +12,7 @@ from typing import Any
 
 from .segment_tests import assert_segment_references, prepare_segment_datafile
 from .instance import create_featurevisor
+from .schemas._paths import format_path
 from .project import FeaturevisorProject, FeaturevisorProjectError, pretty_duration, timed_build
 from .test_checks import CheckError, CheckPreflightError, evaluate_checks_result, preflight_checks
 
@@ -374,8 +375,10 @@ def _constraints_at(view: Any, path: Any) -> dict[str, Any]:
     last = path[-1]
     if isinstance(last, int) and not isinstance(last, bool):
         return {}
-    parent = view.field(".".join(str(part) for part in path[:-1])) if len(path) > 1 else view
-    found = parent.field_constraints.get(last) if isinstance(last, str) else None
+    # A path is walked by its keys and indexes and written as a handle writes one, never joined with dots, so a
+    # key that holds a dot is one key.
+    parent = view.field(format_path(path[:-1])) if len(path) > 1 else view
+    found = parent.field_constraints.get(format_path([last])) if isinstance(last, str) else None
     return _constraints_named(found) if found is not None else {}
 
 
@@ -941,17 +944,23 @@ def _run_test_project_set(project: FeaturevisorProject, *, key_pattern: str | No
         if isinstance(refusal, list) and refusal:
             # A spec lint refuses fails every case, nothing built for it, nothing read, no getter called.
             source = (test.get("_test") or {}).get("source", "")
-            errors = [{"type": "spec", "message": _refusal_message(source, entry),
-                       "path": entry.get("path", []) if isinstance(entry, dict) else [],
-                       "details": {"code": "invalid_test_spec"}} for entry in refusal]
             cases = executed_assertions or [{"description": ""}]
             executed_assertions = cases
             owner = discriminators[0] if len(discriminators) == 1 else "test"
+
+            def refusal_errors(case: dict[str, Any]) -> list[dict[str, Any]]:
+                # The refusals that belong to a case, or every one of the spec's where the case has none.
+                own = (case.get("_case") or {}).get("refusal")
+                entries = own if isinstance(own, list) and own else refusal
+                return [{"type": "spec", "message": _refusal_message(source, entry),
+                         "path": entry.get("path", []) if isinstance(entry, dict) else [],
+                         "details": {"code": "invalid_test_spec"}} for entry in entries]
+
             result = {
                 "type": owner, "key": test.get(owner, test.get("key", "")) if owner != "test" else test.get("key", ""),
                 "notFound": False, "passed": False, "duration": 0,
                 "assertions": [{"description": case.get("description", ""), "duration": 0, "passed": False,
-                                "errors": [dict(error) for error in errors]} for case in cases],
+                                "errors": refusal_errors(case)} for case in cases],
             }
         elif len(discriminators) != 1:
             executed_assertions = [{"description": "malformed test spec"}]
