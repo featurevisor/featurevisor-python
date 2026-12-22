@@ -15,6 +15,10 @@ Changes for anyone upgrading, in the SDK and in the schemas subpackage.
 - A package's evaluation details list an issue of an `issues` entry with the entry's key as `refine`, so two entries at one path are told apart.
 - `PackageEvaluationScope` is built with a `read` as well as a `match`, so only code that builds one itself notices.
 - Schema specs name why a datafile lacks the schema in three ways, as the JavaScript runner does: a target that builds schema 2 datafiles, a target that does not deliver the schema, and a datafile without a target whose file could not be read.
+- Issues, flattened issues, constraints, options and progress have `to_dict()` in the JavaScript shape, `formErrors` and `fieldErrors` included, for `json.dumps`. Attribute names stay in snake case.
+- `flatten_issues` and `order_issues` are exported from `featurevisor.schemas` for any list of issues, and a `SchemaIssue` of your own needs only a message, a path and a code, since `params` and `schema` default to empty.
+- `IssueCode` holds the issue codes as constants, and `KINDS` is now `RENDER_AS`, the name JavaScript uses. Values are the same strings.
+- A key the datafile lacks leaves nothing behind in what a schema works out per key, however many a request names.
 
 New:
 

@@ -154,7 +154,11 @@ class Store:
             by_key = facts.setdefault(name, {})
         found = by_key.get(key)
         if found is None:
-            found = by_key[key] = work(self.entry(key), self)
+            entry = self.entry(key)
+            found = work(entry, self)
+            # A key the datafile lacks leaves nothing behind, whatever a request names.
+            if entry is not None:
+                by_key[key] = found
         return found
 
     def reads_values(self, key: str) -> bool:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeVar, Union
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence, TypeVar, Union
 
 from ._paths import parse_path
 
@@ -25,10 +25,10 @@ class SchemaIssue:
     """Where the issue is in the value: keys as strings and list indexes as ints. Empty for the value itself."""
     code: str
     """What went wrong, such as "required", "minLength" or "refine"."""
-    params: Mapping[str, Any]
-    """What a message can name, such as minLength and length, and the field's title."""
-    schema: str
-    """The key of the schema validated, such as "signUp"."""
+    params: Mapping[str, Any] = field(default_factory=dict)
+    """What a message can name, such as minLength and length, and the field's title. Empty for an issue of your own."""
+    schema: str = ""
+    """The key of the schema validated, such as "signUp". Empty for an issue of your own."""
     mutation: str | None = None
     """The key of the mutation that set or changed the rule, or None when none did."""
 
@@ -40,6 +40,15 @@ class SchemaIssue:
     def __str__(self) -> str:
         return (f"{self.field}: " if self.path else "") + f"{self.message} ({self.code})"
 
+    def to_dict(self) -> dict[str, Any]:
+        """The issue as JavaScript has it, for json.dumps: message, path, code, params and schema, and mutation
+        only when a mutation set the rule."""
+        made: dict[str, Any] = {"message": self.message, "path": list(self.path), "code": self.code,
+                                "params": dict(self.params), "schema": self.schema}
+        if self.mutation is not None:
+            made["mutation"] = self.mutation
+        return made
+
 
 @dataclass(frozen=True)
 class FlattenedIssues:
@@ -48,13 +57,19 @@ class FlattenedIssues:
     form_errors: list[str]
     field_errors: dict[str, list[str]]
 
+    def to_dict(self) -> dict[str, Any]:
+        """The shape JavaScript and Zod have, for json.dumps: formErrors and fieldErrors."""
+        return {"formErrors": list(self.form_errors), "fieldErrors": {name: list(each) for name, each in self.field_errors.items()}}
 
-def flatten_issues(issues: Sequence[SchemaIssue]) -> FlattenedIssues:
+
+def flatten_issues(issues: Iterable[Any]) -> FlattenedIssues:
+    """Groups any issues' messages by field: those of validation, and your own, such as "That email is registered",
+    which only need a path and a message."""
     form: list[str] = []
     fields: dict[str, list[str]] = {}
     for issue in issues:
         if issue.path:
-            fields.setdefault(issue.field, []).append(issue.message)
+            fields.setdefault(".".join(map(str, issue.path)), []).append(issue.message)
         else:
             form.append(issue.message)
     return FlattenedIssues(form, fields)
@@ -234,6 +249,20 @@ class Constraints:
             attributes["multiple"] = True
         return attributes
 
+    def to_dict(self) -> dict[str, Any]:
+        """The constraints as JavaScript names them, for json.dumps: required, minLength, maxLength, min, max, step
+        and multiple, leaving out what is unset."""
+        made: dict[str, Any] = {}
+        if self.required:
+            made["required"] = True
+        for name, value in (("minLength", self.min_length), ("maxLength", self.max_length),
+                            ("min", self.min), ("max", self.max), ("step", self.step)):
+            if value is not None:
+                made[name] = value
+        if self.multiple:
+            made["multiple"] = True
+        return made
+
 
 @dataclass(frozen=True)
 class SchemaOption:
@@ -250,6 +279,10 @@ class SchemaOption:
 
     def __getitem__(self, name: str) -> Any:
         return self.fields[name]
+
+    def to_dict(self) -> dict[str, Any]:
+        """The option as JavaScript has it, for json.dumps: its value first, then what the schema says of it."""
+        return dict(self.fields)
 
 
 def make_option(value: Any, entry: Mapping[str, Any] | None) -> SchemaOption:
@@ -269,6 +302,36 @@ class Progress:
     required: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
 
+    def to_dict(self) -> dict[str, Any]:
+        """The progress as JavaScript has it, for json.dumps: required and missing as lists."""
+        return {"required": list(self.required), "missing": list(self.missing)}
 
-KINDS = ("text", "date", "date-time", "version", "number", "boolean", "select", "multiselect", "object", "list")
-"""What a field's rules can make it, for choosing an input."""
+
+RENDER_AS = ("text", "date", "date-time", "version", "number", "boolean", "select", "multiselect", "object", "list")
+"""What a field's rules can make it, for choosing an input: the values render_as answers with."""
+
+
+class IssueCode:
+    """The code of an issue, as the constants a branch on issue.code names. The values are the strings on the wire."""
+
+    TYPE = "type"
+    CONST = "const"
+    ENUM = "enum"
+    MINIMUM = "minimum"
+    MAXIMUM = "maximum"
+    EXCLUSIVE_MINIMUM = "exclusiveMinimum"
+    EXCLUSIVE_MAXIMUM = "exclusiveMaximum"
+    MULTIPLE_OF = "multipleOf"
+    MIN_LENGTH = "minLength"
+    MAX_LENGTH = "maxLength"
+    PATTERN = "pattern"
+    FORMAT = "format"
+    MIN_ITEMS = "minItems"
+    MAX_ITEMS = "maxItems"
+    UNIQUE_ITEMS = "uniqueItems"
+    REQUIRED = "required"
+    ADDITIONAL_PROPERTIES = "additionalProperties"
+    ONE_OF = "oneOf"
+    REFINE = "refine"
+    REFINE_ERROR = "refineError"
+    SCHEMA_NOT_FOUND = "schemaNotFound"

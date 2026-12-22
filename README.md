@@ -753,6 +753,28 @@ Validation reports every issue it finds, so a form can mark every field at once.
 
 `result.flatten()` groups the messages by field, in the shape of Zod's `flattenError`, and so does `flatten()` on a `SchemaValidationError`, for an error response.
 
+Issues, flattened issues, constraints, options and progress have `to_dict()`, which answers the JavaScript shape for `json.dumps`, so a Python server and a JavaScript client read the same body. An issue is `{"message", "path", "code", "params", "schema"}` with `"mutation"` only when a mutation set the rule, flattened issues are `{"formErrors": [...], "fieldErrors": {...}}`, and constraints use `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, leaving out what is unset. Attribute names stay in snake case.
+
+```python
+import json
+
+json.dumps(result.flatten().to_dict())
+# '{"formErrors": [], "fieldErrors": {"displayName": ["Display name is required."]}}'
+```
+
+`flatten_issues` and `order_issues` are functions of the package, for any issues: those of validation and your own. A `SchemaIssue` takes a message, a path and a code, with empty `params` and `schema`, so the server's "That email is registered" from a unique index goes beside the schema's, ordered by the form and flattened like them:
+
+```python
+from featurevisor.schemas import SchemaIssue, flatten_issues, order_issues
+
+taken = SchemaIssue("That email is registered", ("email",), "unique")
+ordered = order_issues([taken, *result.issues], s.get("signUp"))
+
+flatten_issues(ordered).to_dict()
+```
+
+`IssueCode` names the codes of the table above, such as `IssueCode.REQUIRED` and `IssueCode.MIN_LENGTH`, which are the strings themselves, and `RENDER_AS` lists the values `render_as` answers with.
+
 Validation promises no order. `order_issues` sorts issues as people read the form, by a handle's fields in their [order](#read-annotations), for a summary at the top or for focusing the first field with one:
 
 ```python

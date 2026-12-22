@@ -32,25 +32,23 @@ def portable(issue):
 
 
 def constraints_of(value):
-    names = (("required", value.required or None), ("minLength", value.min_length), ("maxLength", value.max_length),
-             ("min", value.min), ("max", value.max), ("step", value.step), ("multiple", value.multiple or None))
-    return {name: item for name, item in names if item is not None}
+    return value.to_dict()
 
 
 def described(handle):
     """What a handle says of itself, as the fixture records it."""
     if handle.render_as == "object":
         constraints = {key: constraints_of(value) for key, value in handle.field_constraints.items()}
-        options = {key: [dict(option.fields) for option in found] for key, found in handle.field_options.items()}
+        options = {key: [option.to_dict() for option in found] for key, found in handle.field_options.items()}
     else:
         constraints = constraints_of(handle.constraints)
-        options = [dict(option.fields) for option in handle.options]
+        options = [option.to_dict() for option in handle.options]
     progress = handle.progress
     return {
         "path": handle.path, "fieldKeys": [field.name for field in handle.fields], "constraints": constraints,
         "options": options, "renderAs": handle.render_as, "reads": handle.reads, "annotations": handle.annotations,
         "hash": handle.hash, "dependents": {read: handle.dependents(read) for read in handle.reads},
-        "progress": {"required": list(progress.required), "missing": list(progress.missing)},
+        "progress": progress.to_dict(),
         "excluded": handle.excluded, "startingValues": handle.starting_values(), "payload": handle.payload,
     }
 
