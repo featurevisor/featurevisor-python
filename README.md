@@ -1026,7 +1026,7 @@ progress.missing
 
 ### Validate again at the right time
 
-One field's change can make another wrong. `dependents` gives the fields whose rules read a field, whether or not they match now, so a form validates those again and no others:
+One field's change can make another wrong. `dependents` gives the fields to validate again when a field changes, whether or not the rules that read it match now, so a form checks those and no others:
 
 ```python
 sign_up.dependents("accountType")  # ["taxId"]
@@ -1036,9 +1036,21 @@ sign_up.dependents("invites.2.admin")  # ["invites.2.name"]
 
 A row's field gives that row's fields, and a key of an object that takes any key gives that key's, so `labels.nl.text` answers `labels.nl.note`.
 
-`subscribe` calls back whenever `version` changes, a change of the context or the sticky values its rules read included. A field inside an optional object has that object's own fields among its dependents, since it decides whether they are asked for. An object its parent always requires is there whatever its fields hold, so its fields do not list each other, unless a mutation can change what the parent requires, or the object can be null. On the schema's handle, the fields a [check in code](#check-in-code) or an option source names in its `reads` are in `reads` too, and each has the field the check or source is for among its dependents, with a row's index placed.
+What a [check in code](#check-in-code) or an [option source](#options-from-your-application) says it reads is in `reads` too, and the field it checks is one of their dependents. So a city looked up by country is looked up again when the country changes.
 
-A change to a field also changes what it sits in, and a change to a group or a list changes everything inside it. So a check that reads `lines` is a dependent of `lines.0.qty`, and a rule that asks whether `other` exists is one of `other.city`, since filling the city in is what makes the group exist. A form that saves a whole group, or removes a row, needs the fields that read what is inside too. `dependents` gives what reads the path itself, then what reads around it, the nearest group first, then what reads a field inside it, then what checks in code read there. It leaves out the fields at or inside the path, since validating the path covers them. For `invites.0`, a unique email check that reads `invites[].email` still gives `invites[].email`, since it names the other rows, and a dependent such as `invites.0.name` is left out.
+`dependents` keeps one promise: validate the field that changed and those it names, and every issue is right again. Some of the names can surprise:
+
+| When this changes                    | This is a dependent                           | Why                                                 |
+| ------------------------------------ | --------------------------------------------- | --------------------------------------------------- |
+| `lines.0.qty`                        | The field of a check that reads `lines`       | What is inside a list or a group is part of it      |
+| `other.city`                         | A field required while `other` exists         | Filling in the city makes the group exist           |
+| `address.city`, in an optional group | `address.zip`, which the group requires       | A group nobody filled in requires nothing           |
+| `tags.0`                             | `tags`, when its items may not repeat         | The list holds that issue, not the item             |
+| `country`, which sets postcode rules | The field of a check that reads the postcode  | A check waits while a field it reads is malformed   |
+| `invites.0.email`                    | `invites[].email`, checked for a unique email | A check's field keeps its `[]`, for every other row |
+| Any field                            | `""`, when a check has no path                | It judges the whole value                           |
+
+It names what reads the field itself first, then what reads the groups around it, the nearest first, then what reads the fields inside it, and last the fields of checks in code. It leaves out the fields at or inside the one that changed, since validating it covers them.
 
 The rules can change while a form is open too. `version` changes when the same value could validate otherwise: with a datafile that changes the schema, and with what its rules read outside the value in the handle's context, such as a limit your application fetched late. It changes with a datafile that keeps its revision too, when it changes a segment, flag or variable the rules read. It is the schema's hash and a digest of what those reads answer, so a locale nothing reads keeps it, and no attribute's value is in it in clear. Validate again when it does:
 
@@ -1233,7 +1245,7 @@ JavaScript also has `formAction`, which answers a form posted to a server action
 
 ### Listen for changes
 
-`subscribe` calls back when a new datafile changes the schema, through a schema it references too, and returns a function that stops it. So does a change to a segment, flag or global variable its conditions read, since a schema's [`hash`](#get-a-handle) covers them:
+`subscribe` calls back when the handle's [`version`](#validate-again-at-the-right-time) changes, and returns a function that stops it. A new datafile that changes the schema counts, and so does a change to a schema it references, to a segment, flag or global variable its conditions read, or to the context or the sticky values its rules read:
 
 ```python
 country = s.get("signUp").field("country")
@@ -1241,7 +1253,7 @@ country = s.get("signUp").field("country")
 stop = country.subscribe(lambda: render_choices(country.options))
 ```
 
-A datafile that changes none of these calls nothing. `s.close()`, or leaving a `with create_schemas(f) as s:` block, stops every listener the instance started and removes its module from the Featurevisor instance.
+A datafile or a context that changes none of these, such as a locale nothing reads, calls nothing. `s.close()`, or leaving a `with create_schemas(f) as s:` block, stops every listener the instance started and removes its module from the Featurevisor instance.
 
 ### Values in other shapes
 

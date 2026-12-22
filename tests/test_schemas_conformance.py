@@ -127,6 +127,37 @@ class BuiltDatafileTests(unittest.TestCase):
                                 for issue in result.issues)
                 self.assertEqual(actual, sorted(canonical(issue) for issue in case["issues"]))
 
+    def test_tells_the_same_diagnostics_as_javascript_does(self) -> None:
+        fixture = self.expected["diagnostics"]
+        self.assertTrue(fixture["cases"])
+        for case in fixture["cases"]:
+            with self.subTest(schema=case["schema"]):
+                told: list[str] = []
+
+                def hear(diagnostic) -> None:
+                    if diagnostic["code"].startswith("schema_"):
+                        told.append(canonical({key: diagnostic[key] for key in ("level", "code", "details")}))
+
+                f = create_featurevisor({"datafile": fixture["first"], "context": fixture["context"],
+                                         "logLevel": "debug", "onDiagnostic": hear})
+                s = create_schemas(f)
+
+                def validate():
+                    told.clear()
+                    issues = s.validate(case["schema"], case["value"]).issues
+                    return issues, sorted(told)
+
+                issues, first = validate()
+                self.assertEqual(first, sorted(canonical(each) for each in case["first"]))
+                self.assertEqual(sorted(canonical({"message": issue.message, "path": list(issue.path), "code": issue.code,
+                                                   "params": dict(issue.params), "schema": issue.schema,
+                                                   **({"mutation": issue.mutation} if issue.mutation else {})})
+                                        for issue in issues),
+                                 sorted(canonical(issue) for issue in case["issues"]))
+                self.assertEqual(validate()[1], sorted(canonical(each) for each in case["again"]))
+                f.set_datafile(fixture["second"])
+                self.assertEqual(validate()[1], sorted(canonical(each) for each in case["renewed"]))
+
     def test_describes_fields_as_javascript_does(self) -> None:
         s = self.schemas()
         sign_up = s.get("signUp")
@@ -378,7 +409,9 @@ class BuiltDatafileTests(unittest.TestCase):
                 ], option_sources=[
                     OptionSource(key=each["key"], path=each["path"], reads=each.get("reads", ()),
                                  message=each.get("message"),
-                                 lookup=told(each["key"], "found" if each["finds"] else None))
+                                 # One that says nothing of finding only searches.
+                                 **({"lookup": told(each["key"], "found" if each["finds"] else None)}
+                                    if "finds" in each else {"search": lambda _query, _info: []}))
                     for each in case["optionSources"]
                 ])
                 one = handle.with_input(case["input"]) if "input" in case else handle
@@ -388,6 +421,7 @@ class BuiltDatafileTests(unittest.TestCase):
                 self.assertEqual([canonical(issue.to_dict()) for issue in result.issues],
                                  [canonical(issue) for issue in case["issues"]])
                 self.assertEqual(sorted(map(canonical, asked)), sorted(map(canonical, case["asked"])))
+                self.assertEqual(sorted(handle.reads), sorted(case["reads"]))
                 for path, dependents in case["dependents"].items():
                     self.assertEqual(handle.dependents(path), dependents, path)
 

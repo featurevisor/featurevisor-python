@@ -8,8 +8,9 @@ import json
 import math
 import threading
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 
+from ._dependents import Dependents, canonical_read, dependents_of, place_dependent
 from ._derived import (allows_other_keys, constraints_of, field_constraints_of, field_keys_of, field_options_of,
                        options_of, render_as_of)
 from ._engine import Matcher, Position, Run, Validator, missing_field, missing_params, report, translate_issues
@@ -22,8 +23,8 @@ from ._reading import reading_of
 from ._store import Location, Scope, Store, Walk, locate, with_open_keys
 from ._types import (CheckInfo, FieldConstraints, MessageInfo, OptionSource, SchemaProgress, SchemaIssue, SchemaOption,
                      SchemaError, SchemaResult, make_option)
-from ._views import (Adjust, Adjusted, adjust_once, adjuster, canonical_read, context_only, dependents_of, place, place_dependent, places,
-                     progress_of, reads_of, references_of, resolve_tree)
+from ._views import (Adjust, Adjusted, adjust_once, adjuster, context_only, place, places, progress_of, reads_of,
+                     references_of, resolve_tree)
 
 if TYPE_CHECKING:
     from . import Schemas
@@ -106,6 +107,18 @@ class _Check:
     steps: Sequence[Step]
     reads: Sequence[Sequence[Step]]
     run: Callable[[Any, CheckInfo], Any]
+
+
+@dataclass(frozen=True)
+class _CheckPaths:
+    """The paths of a check in code or an option source, for the reads and dependents of its schema."""
+
+    steps: Sequence[Step]
+    reads: Sequence[Sequence[Step]]
+    target: str
+    """The field it is on, as steps are written."""
+    heads: frozenset[str] | None
+    """The key each of its paths starts with, or None where one starts with anything else."""
 
 
 @dataclass
@@ -199,6 +212,21 @@ def _reaches(step: Step, own: Step) -> bool:
     if step.kind == "key":
         return own.kind == "key" and own.key == step.key
     return own.kind == "index" and own.index == step.index
+
+
+def _meets(steps: Sequence[Step], others: Sequence[Step]) -> bool:
+    """Whether steps lead to, around or inside what others do, where [] is every index and * every key."""
+    return all(_reaches(step, other) or _reaches(other, step) for step, other in zip(steps, others))
+
+
+def _heads_of(paths: Iterable[Sequence[Step]]) -> frozenset[str] | None:
+    """The keys paths start with, or None where one is empty or starts with anything else."""
+    heads = set()
+    for steps in paths:
+        if not steps or steps[0].kind != "key":
+            return None
+        heads.add(steps[0].part)
+    return frozenset(heads)
 
 
 def _expand(value: Any, steps: Sequence[Step], path: list[Any], found: list[tuple[list[Any], Any]]) -> list[tuple[list[Any], Any]]:
@@ -303,6 +331,39 @@ def _found(answer: Any) -> bool:
     return answer is not None and answer is not False
 
 
+def _named(known: Dependents, index: Mapping[str, Sequence[str]], own: Sequence[Step], general: Sequence[Step],
+           read: str) -> dict[str, Sequence[Step]]:
+    """The fields one of the two maps names for a change at own, each with its steps: what reads that field,
+    what reads around it and what reads inside it. read is general, the path as reads_of writes it."""
+    found: dict[str, Sequence[Step]] = {}
+
+    def take(key: str, key_steps: Sequence[Step], itself: str | None) -> None:
+        for dependent in index.get(key, ()):
+            placed = place_dependent(known.steps(dependent), key_steps, own)
+            # The fields at or inside this one are covered by validating it.
+            if itself is None and starts_with(placed, own):
+                continue
+            text = format_steps(placed)
+            if text != itself:
+                found[text] = placed
+
+    if read in index:
+        take(read, known.steps(read), format_steps(own))
+    # A change inside what a rule reads changes what it reads, so what reads around this field is a dependent
+    # too, the nearest first and never the whole value. Only the prefixes are looked up, not the whole index.
+    for length in range(len(own) - 1, 0, -1):
+        key = canonical_read(general[:length])
+        if key in index:
+            take(key, known.steps(key), None)
+    # A change here changes everything inside it, so what reads a field inside is a dependent too.
+    canonical = parse_path(read)
+    for key in index:
+        if (len(key) > len(read) and key.startswith(read) and key[len(read)] in ".["
+                and starts_with(known.steps(key), canonical)):
+            take(key, known.steps(key), None)
+    return found
+
+
 class SchemaHandle:
     """A schema's handle, or a field's. Everything it does reads the current datafile
     when it is used, so one handle stays right for the life of an application."""
@@ -321,6 +382,7 @@ class SchemaHandle:
         self._handles: dict[str, SchemaHandle] = {}
         self._memo: _Memo | None = None
         self._parsed_checks: list[_Check] | None = None
+        self._kept_check_paths: list[_CheckPaths] | None = None
 
     @property
     def _store(self):
@@ -929,20 +991,24 @@ class SchemaHandle:
         schema's handle what its checks in code and option sources say they read."""
         own = list(self._derive("reads", lambda _described: reads_of(self._written(), self._store), [],
                                 describes=False))
-        for read, _target in self._check_reads():
-            if read not in own:
-                own.append(read)
+        for check in self._check_paths():
+            for read in map(canonical_read, check.reads):
+                if read not in own:
+                    own.append(read)
         return own
 
-    def _check_reads(self) -> list[tuple[str, str]]:
-        """What the checks of the schema's handle read, each beside the field it checks, as canonical paths."""
+    def _check_paths(self) -> list[_CheckPaths]:
+        """The paths of the checks of the schema's handle, parsed once."""
         if self._steps:
             return []
-        found: list[tuple[str, str]] = []
-        for owner in [*(self._options.get("option_sources") or ()), *(self._options.get("refine") or ())]:
-            target = canonical_read(parse_path(owner.path))
-            for read in owner.reads:
-                found.append((canonical_read(parse_path(read)), target))
+        found = self._kept_check_paths
+        if found is None:
+            found = []
+            for owner in [*(self._options.get("option_sources") or ()), *(self._options.get("refine") or ())]:
+                steps = parse_path(owner.path)
+                reads = [parse_path(read) for read in owner.reads]
+                found.append(_CheckPaths(steps, reads, format_steps(steps), _heads_of([steps, *reads])))
+            self._kept_check_paths = found
         return found
 
     @property
@@ -964,52 +1030,51 @@ class SchemaHandle:
     def dependents(self, path: str) -> list[str]:
         """The fields, relative to this handle, whose rules read the field at path, so a form validates them
         again when it changes: where a mutation's or an issue entry's conditions read it, the fields that
-        mutation changes and the field that entry reports at, matching now or not. A row's path, such as
+        mutation changes and the field that entry reports at, matching now or not. A field told of what is
+        inside it, such as a list whose items may not repeat, is one of what is inside. A row's path, such as
         items.2.room, gives that row's fields, items.2.price, and a key of an open object that key's."""
         own = parse_path(path)
         # No form holds a field so deep, so a path a request makes up costs nothing.
         if len(own) > MAX_PATH_STEPS:
             return []
-        index = self._derive("dependents", lambda _described: dependents_of(self._written(), self._store), None,
+        known = self._derive("dependents", lambda _described: dependents_of(self._written(), self._store), None,
                              describes=False)
         general = with_open_keys(own, self._written(), self._store)
         read = canonical_read(general)
-        found = [place_dependent(dependent, read, own) for dependent in (index.get(read, []) if index is not None else [])]
-        # What a check in code or an option source reads makes its field one to validate again. A check reads
-        # every row its reads name, so its field stays every row's, and one that reads its own field across
-        # rows, such as a unique email, makes the other rows' fields dependents.
-        checks = self._check_reads()
-        for each, target in checks:
-            if each == read and (target != read or "[]" in target):
-                found.append(target)
-        # A change here changes everything inside it, so what reads a field inside is a dependent too,
-        # except the fields at or inside this one, which validating it covers.
-        canonical = parse_path(read)
+        found = _named(known, known.index, own, general, read) if known is not None else {}
+        names = list(found)
+        # What a check in code or an option source reads makes its field one to validate again, named as the
+        # check names it. One that reads its own field across rows or keys, such as a unique email, makes the
+        # fields of the others dependents. A check can name any one row or key, which a schema's rules cannot,
+        # so its paths are compared by step.
+        checks = self._check_paths()
+        if checks:
+            changed = list(found.values())
+            reached = list(_named(known, known.reaching, own, general, read).values()) if known is not None else []
 
-        def within(inner: str) -> bool:
-            return (len(inner) > len(read) and inner.startswith(read) and inner[len(read)] in ".["
-                    and starts_with(parse_path(inner), canonical))
+            # A check also waits while a field it reads, or its own, is malformed, so what changes the rules
+            # there changes its answer.
+            def waits_for(steps: Sequence[Step]) -> bool:
+                return (any(len(at) >= len(steps) and _meets(steps, at) for at in changed)
+                        or any(_meets(steps, at) for at in reached))
 
-        def outside(dependent: str) -> bool:
-            return not starts_with(parse_path(dependent), own)
-
-        # A change inside what a rule reads changes what it reads, so what reads around this field is a
-        # dependent too, the nearest first and never the whole value. Only the prefixes are looked up.
-        around: list[str] = []
-        for length in range(len(own) - 1, 0, -1):
-            key = canonical_read(general[:length])
-            if index is not None:
-                around.extend(place_dependent(dependent, key, own) for dependent in index.get(key, []))
-            around.extend(target for each, target in checks
-                          if each == key and (target != key or "[]" in target))
-        inner: list[str] = []
-        if index is not None:
-            for key, dependents in index.items():
-                if within(key):
-                    inner.extend(place_dependent(dependent, key, own) for dependent in dependents)
-        inner.extend(target for each, target in checks if within(each) and (target != each or "[]" in target))
-        return list(dict.fromkeys(
-            [*found, *(each for each in around if outside(each)), *(each for each in inner if outside(each))]))
+            # Asked for every row or key at once, the field of the others is the field itself.
+            others = read if any(step.kind in ("items", "values") for step in own) else None
+            seen = set(names)
+            heads = _heads_of([own, *changed, *reached])
+            for check in checks:
+                # Paths that start with other keys never meet, so most checks of a large form are passed over.
+                if heads is not None and check.heads is not None and heads.isdisjoint(check.heads):
+                    continue
+                target = check.target
+                if target in seen or not (target == others or not starts_with(check.steps, own)):
+                    continue
+                if (any(_meets(at, own) or waits_for(at) for at in check.reads)
+                        or (len(check.steps) < len(own) and _meets(check.steps, own))
+                        or waits_for(check.steps)):
+                    seen.add(target)
+                    names.append(target)
+        return names
 
     @property
     def progress(self) -> SchemaProgress:
