@@ -27,6 +27,7 @@ Changes for anyone upgrading, in the SDK and in the schemas subpackage.
 - `ValidationResult.to_dict()` is Standard Schema's shape, `{"value": ...}` when it passes and `{"issues": [...]}` when it fails.
 - `SchemaIssue.of(path, code, message)` builds an issue of your own, and `RenderAs` holds the render kinds as constants beside `IssueCode`.
 - `starting_values` takes its context by position as well as by keyword, as `validate` and `with_input` do.
+- The README's schemas section follows the JavaScript page, in its sections and order, with `signUp` as its one running example and its outputs, the issue code table with its params, the `render_as` table, the translation and server context notes, one table of schema diagnostics and the bounds in one place. The stale second table of contents block is gone.
 
 New:
 
