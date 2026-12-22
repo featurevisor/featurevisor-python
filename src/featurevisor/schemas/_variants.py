@@ -19,8 +19,8 @@ class Variants:
 
 @dataclass
 class Known:
-    nodes: list[dict[str, Any] | None]
-    """The nodes the branches led to, since a reference can lead to another schema in a later datafile."""
+    edition: int
+    """The edition of the schemas it was found in, since the branches and their fields can reference any of them."""
     found: Variants | None
     settled: dict[int, dict[str, Any]] = field(default_factory=dict)
 
@@ -59,14 +59,16 @@ def _known_of(node: dict[str, Any], resolve: Resolver) -> Known | None:
     branches = node.get("oneOf")
     if not isinstance(branches, list):
         return None
-    nodes = [follow_node(branch, resolve) for branch in branches]
-    # A branch that is the node itself would be a variant of itself without end, which lint refuses.
-    if any(each is node for each in nodes):
-        return None
     cache = resolve.memo("variants")
+    # Read before the schemas are, so what an older one says is never kept as the newer edition's.
+    edition = resolve.edition()
     entry = cache.get(node)
-    if entry is None or any(a is not b for a, b in zip(entry.nodes, nodes)):
-        entry = Known(nodes, _find(nodes, resolve))
+    if entry is None or entry.edition != edition:
+        nodes = [follow_node(branch, resolve) for branch in branches]
+        # A branch that is the node itself would be a variant of itself without end, which lint refuses.
+        if any(each is node for each in nodes):
+            return None
+        entry = Known(edition, _find(nodes, resolve))
         cache.put(node, entry)
     return entry
 

@@ -195,6 +195,8 @@ class Resolver(Protocol):
 
     def memo(self, name: str) -> NodeCache: ...
 
+    def edition(self) -> int: ...
+
     def mutated_rules(self, node: dict[str, Any], mutation_id: str) -> dict[str, Any]: ...
 
     def pattern(self, source: str) -> Any:
@@ -345,19 +347,16 @@ def _compile_one_of(node: dict[str, Any], resolve: Resolver) -> Validator:
         return _compile_const_list(node, resolve)
     listed_consts = None if fixed else _compile_const_list(node, resolve)
     branches = [resolve.compile(branch) for branch in branch_nodes]
-    # The nodes the branches resolved to when the kinds were last worked out, and the branch that takes each kind
-    # of value when no two branches take the same kind, otherwise None.
-    cached: tuple[list[dict[str, Any] | None], dict[str, int] | None] | None = None
+    # The edition of the schemas the kinds were last worked out in, and the branch that takes each kind of value
+    # when no two branches take the same kind, otherwise None.
+    cached: tuple[int, dict[str, int] | None] | None = None
 
     def kinds_now() -> dict[str, int] | None:
-        """Read each time, since a branch's reference can resolve to another schema, and kept until it does."""
+        """Kept while no schema changes, since a branch, or what it holds, can reference any of them."""
         nonlocal cached
         current = cached
-        # Branches written in place lead nowhere else, so what they take is worked out once.
-        if current is not None and fixed:
-            return current[1]
-        nodes = [resolve_node(branch, resolve) for branch in branch_nodes]
-        if current is not None and all(a is b for a, b in zip(current[0], nodes)):
+        edition = resolve.edition()
+        if current is not None and current[0] == edition:
             return current[1]
         # Disjoint when every branch can say what it takes and no kind repeats across them.
         select: dict[str, int] = {}
@@ -368,7 +367,7 @@ def _compile_one_of(node: dict[str, Any], resolve: Resolver) -> Validator:
                 disjoint = False
                 break
             select.update({kind: index for kind in kinds})
-        cached = (nodes, select if disjoint else None)
+        cached = (edition, select if disjoint else None)
         return cached[1]
 
     def validate(value: Any, run: Run, at: Position) -> None:
@@ -447,8 +446,15 @@ def _compile_one_of(node: dict[str, Any], resolve: Resolver) -> Validator:
 def _looks_beside(branch: Any, resolve: Resolver) -> bool:
     """Whether a branch can read what is beside its value, as a limit looked up by a field there does."""
     node = resolve_node(branch, resolve)
-    return node is not None and bool(isinstance(node.get("oneOf"), list) or node.get("mutations")
-                                     or read_keywords(node))
+    # What is beside a list is beside its items too, however many lists are in one another.
+    for depth in range(MAX_REFERENCE_DEPTH + 1):
+        if node is None:
+            return False
+        if isinstance(node.get("oneOf"), list) or node.get("mutations") or read_keywords(node):
+            return True
+        if depth < MAX_REFERENCE_DEPTH:
+            node = resolve_node(node.get("items"), resolve)
+    return True
 
 
 def _number_keyword(node: dict[str, Any], key: str) -> Any:

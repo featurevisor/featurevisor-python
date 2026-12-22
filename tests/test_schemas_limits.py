@@ -12,7 +12,7 @@ from unittest import mock
 
 from featurevisor import create_featurevisor
 from featurevisor.modules import PackageEvaluationScope
-from featurevisor.schemas import Refinement, SchemaError, SchemaIssue, create_schemas
+from featurevisor.schemas import Refinement, SchemaError, SchemaIssue, create_schemas, flatten_issues
 from featurevisor.schemas import _engine
 
 FIXTURE = json.loads((Path(__file__).resolve().parent.parent / "conformance" / "schemas-datafile.json").read_text())
@@ -299,6 +299,42 @@ class ReferencedSchemaTests(unittest.TestCase):
         f.set_datafile(case["merge"])
         self.assertEqual(checked, [True])
         check(case["after"])
+
+
+    def test_a_branch_takes_another_kind_once_a_schema_inside_it_changes(self):
+        pair = {"oneOf": [
+            {"type": "object", "properties": {"in": {"schema": "inner"}, "a": {"type": "string"}},
+             "required": ["in", "a"]},
+            {"type": "object", "properties": {"in": {"const": "x"}, "b": {"type": "string"}}, "required": ["in"]},
+        ]}
+        outer = {"hash": "o", "oneOf": [pair, {"type": "string"}]}
+
+        def datafile(inner):
+            return {"schemaVersion": "4", "revision": "1", "segments": {}, "features": {}, "schemas": inner}
+
+        f = create_featurevisor({"datafile": datafile({"outer": outer, "inner": {"hash": "s", "type": "string"}}),
+                                 "logLevel": "fatal"})
+        s = create_schemas(f)
+        # No constant tells the two apart yet, so the pair cannot say what it takes.
+        self.assertEqual([issue.code for issue in s.validate("outer", {"in": "p"}).issues], ["oneOf"])
+        f.set_datafile(datafile({"inner": {"hash": "p", "const": "p"}}))
+        self.assertEqual([(issue.code, list(issue.path)) for issue in s.validate("outer", {"in": "p"}).issues],
+                         [("required", ["a"])])
+
+
+class EncodingTests(unittest.TestCase):
+    def test_an_issue_about_half_a_character_encodes_as_utf_8(self):
+        half = "a\udcff"
+        schema = {"hash": "m", "type": "object", "additionalProperties": {"type": "string", "maxLength": 1}}
+        s = create_schemas(create_featurevisor({"logLevel": "fatal", "datafile": {
+            "schemaVersion": "4", "revision": "1", "segments": {}, "features": {}, "schemas": {"m": schema}}}))
+        issues = [*s.validate("m", {half: "long"}).issues, *s.get("m").field(half).validate("long").issues]
+        self.assertEqual(len(issues), 2)
+        made = [issue.to_dict() for issue in issues]
+        self.assertEqual([each["path"] for each in made], [["a\ufffd"], []])
+        self.assertEqual([each["params"]["key"] for each in made], ["a\ufffd", "a\ufffd"])
+        json.dumps(made, ensure_ascii=False).encode()
+        json.dumps(flatten_issues(issues).to_dict(), ensure_ascii=False).encode()
 
 
 class ListenersRegisteredBeforeTests(unittest.TestCase):

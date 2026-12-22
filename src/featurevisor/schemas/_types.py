@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence, TypeVar, Union
@@ -13,6 +14,21 @@ _LAST = 9007199254740991
 
 Message = Union[str, Callable[[Mapping[str, Any], "MessageInfo"], str]]
 """A template such as "Use at least {minLength} characters", or a function of the params and info."""
+
+
+_SURROGATES = re.compile("[\ud800-\udfff]")
+
+
+def _encodable(value: Any) -> Any:
+    """A copy for json.dumps whose text encodes as UTF-8: a request's JSON can hold half a character, which
+    reads as U+FFFD."""
+    if isinstance(value, str):
+        return value if value.isascii() else _SURROGATES.sub("\ufffd", value)
+    if isinstance(value, Mapping):
+        return {_encodable(key): _encodable(each) for key, each in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encodable(each) for each in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -49,8 +65,8 @@ class SchemaIssue:
     def to_dict(self) -> dict[str, Any]:
         """The issue as JavaScript has it, for json.dumps: message, path, code, params and schema, and mutation
         only when a mutation set the rule."""
-        made: dict[str, Any] = {"message": self.message, "path": list(self.path), "code": self.code,
-                                "params": dict(self.params), "schema": self.schema}
+        made: dict[str, Any] = {"message": _encodable(self.message), "path": _encodable(list(self.path)),
+                                "code": self.code, "params": _encodable(dict(self.params)), "schema": self.schema}
         if self.mutation is not None:
             made["mutation"] = self.mutation
         return made
@@ -65,7 +81,7 @@ class FlattenedIssues:
 
     def to_dict(self) -> dict[str, Any]:
         """The shape JavaScript and Zod have, for json.dumps: formErrors and fieldErrors."""
-        return {"formErrors": list(self.form_errors), "fieldErrors": {name: list(each) for name, each in self.field_errors.items()}}
+        return _encodable({"formErrors": self.form_errors, "fieldErrors": self.field_errors})
 
 
 def flatten_issues(issues: Iterable[Any]) -> FlattenedIssues:

@@ -10568,11 +10568,94 @@
           "properties": {
             "name": {
               "schema": "name"
+            },
+            "contact": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "by": {
+                      "schema": "email"
+                    },
+                    "address": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "by",
+                    "address"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "by": {
+                      "const": "phone"
+                    },
+                    "number": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "by",
+                    "number"
+                  ]
+                }
+              ]
+            },
+            "signer": {
+              "oneOf": [
+                {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "by": {
+                          "schema": "role"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "by",
+                        "name"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "by": {
+                          "const": "self"
+                        },
+                        "since": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "by",
+                        "since"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ]
             }
           }
         },
         "name": {
           "hash": "n1",
+          "type": "string"
+        },
+        "email": {
+          "hash": "e1",
+          "const": "email"
+        },
+        "role": {
+          "hash": "r1",
           "type": "string"
         }
       }
@@ -10588,6 +10671,14 @@
           "type": "string",
           "trim": true,
           "minLength": 2
+        },
+        "email": {
+          "hash": "e2",
+          "const": "mail"
+        },
+        "role": {
+          "hash": "r2",
+          "const": "parent"
         }
       }
     },
@@ -10597,11 +10688,40 @@
       },
       {
         "name": "A"
+      },
+      {
+        "contact": {
+          "by": "email"
+        }
+      },
+      {
+        "contact": {
+          "by": "mail"
+        }
+      },
+      {
+        "contact": {
+          "by": "mail",
+          "address": "a@b.co"
+        }
+      },
+      {
+        "signer": {
+          "by": "parent"
+        }
+      },
+      {
+        "signer": "Ada"
       }
     ],
     "before": {
       "constraints": {
-        "name": {}
+        "name": {},
+        "contact": {},
+        "contact.by": {
+          "required": true
+        },
+        "signer": {}
       },
       "results": [
         {
@@ -10615,6 +10735,79 @@
             "name": "A"
           },
           "issues": []
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"contact.address\" is required.",
+              "path": [
+                "contact",
+                "address"
+              ],
+              "code": "required",
+              "params": {
+                "key": "address"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"contact.by\" must equal \"email\".",
+              "path": [
+                "contact",
+                "by"
+              ],
+              "code": "const",
+              "params": {
+                "const": "email"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"contact.by\" must equal \"email\".",
+              "path": [
+                "contact",
+                "by"
+              ],
+              "code": "const",
+              "params": {
+                "const": "email"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"signer\" does not match any of the allowed shapes.",
+              "path": [
+                "signer"
+              ],
+              "code": "oneOf",
+              "params": {
+                "matches": 0
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": {
+            "signer": "Ada"
+          },
+          "issues": []
         }
       ]
     },
@@ -10622,7 +10815,12 @@
       "constraints": {
         "name": {
           "minLength": 2
-        }
+        },
+        "contact": {},
+        "contact.by": {
+          "required": true
+        },
+        "signer": {}
       },
       "results": [
         {
@@ -10647,6 +10845,72 @@
               "schema": "guest"
             }
           ]
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"contact.by\" must equal \"mail\".",
+              "path": [
+                "contact",
+                "by"
+              ],
+              "code": "const",
+              "params": {
+                "const": "mail"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"contact.address\" is required.",
+              "path": [
+                "contact",
+                "address"
+              ],
+              "code": "required",
+              "params": {
+                "key": "address"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": {
+            "contact": {
+              "by": "mail",
+              "address": "a@b.co"
+            }
+          },
+          "issues": []
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"signer.name\" is required.",
+              "path": [
+                "signer",
+                "name"
+              ],
+              "code": "required",
+              "params": {
+                "key": "name"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": {
+            "signer": "Ada"
+          },
+          "issues": []
         }
       ]
     }
@@ -10857,6 +11121,105 @@
             }
           }
         },
+        "labels": {
+          "hash": "l1",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": {
+                  "lookup": {
+                    "table": {
+                      "small": 1,
+                      "large": 9
+                    }
+                  },
+                  "key": {
+                    "input": "size"
+                  }
+                }
+              }
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          ]
+        },
+        "sized": {
+          "hash": "s1",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "size": {
+                  "type": "string"
+                },
+                "labels": {
+                  "schema": "labels"
+                }
+              },
+              "required": []
+            },
+            {
+              "type": "object",
+              "properties": {
+                "size": {
+                  "type": "string",
+                  "trim": true
+                },
+                "labels": {
+                  "schema": "labels"
+                }
+              },
+              "required": []
+            }
+          ]
+        },
+        "short": {
+          "hash": "s2",
+          "type": "string",
+          "trim": true,
+          "minLength": 2
+        },
+        "again": {
+          "hash": "s3",
+          "schema": "short"
+        },
+        "trims": {
+          "hash": "s4",
+          "type": "object",
+          "properties": {
+            "name": {
+              "schema": "again"
+            },
+            "nick": {
+              "oneOf": [
+                {
+                  "schema": "short"
+                },
+                {
+                  "const": null
+                }
+              ]
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "schema": "short"
+              }
+            },
+            "more": {
+              "type": "object",
+              "additionalProperties": {
+                "schema": "short"
+              }
+            }
+          }
+        },
         "nest": {
           "hash": "n1",
           "type": "object",
@@ -10964,6 +11327,122 @@
             "schema": "rows"
           }
         ]
+      },
+      {
+        "schema": "sized",
+        "value": {
+          "size": " small ",
+          "labels": [
+            "a"
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": []
+      },
+      {
+        "schema": "sized",
+        "value": {
+          "size": "small",
+          "labels": [
+            "a"
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value must match exactly one of the allowed shapes (matched 2).",
+            "path": [],
+            "code": "oneOf",
+            "params": {
+              "matches": 2
+            },
+            "schema": "sized"
+          }
+        ]
+      },
+      {
+        "schema": "trims",
+        "value": {
+          "name": " x ",
+          "nick": " x ",
+          "tags": [
+            " x "
+          ],
+          "more": {
+            "a": " x "
+          }
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value at \"name\" must be at least 2 characters long (got 1).",
+            "path": [
+              "name"
+            ],
+            "code": "minLength",
+            "params": {
+              "minLength": 2,
+              "length": 1
+            },
+            "schema": "trims"
+          },
+          {
+            "message": "Value at \"nick\" must be at least 2 characters long (got 1).",
+            "path": [
+              "nick"
+            ],
+            "code": "minLength",
+            "params": {
+              "minLength": 2,
+              "length": 1
+            },
+            "schema": "trims"
+          },
+          {
+            "message": "Value at \"tags.0\" must be at least 2 characters long (got 1).",
+            "path": [
+              "tags",
+              0
+            ],
+            "code": "minLength",
+            "params": {
+              "minLength": 2,
+              "length": 1
+            },
+            "schema": "trims"
+          },
+          {
+            "message": "Value at \"more.a\" must be at least 2 characters long (got 1).",
+            "path": [
+              "more",
+              "a"
+            ],
+            "code": "minLength",
+            "params": {
+              "minLength": 2,
+              "length": 1,
+              "key": "a"
+            },
+            "schema": "trims"
+          }
+        ]
+      },
+      {
+        "schema": "trims",
+        "value": {
+          "name": " xy ",
+          "nick": null,
+          "tags": [],
+          "more": {
+            "a": " xy "
+          }
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": []
       }
     ],
     "names": [
