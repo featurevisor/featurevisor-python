@@ -379,6 +379,14 @@ def _constraints_at(view: Any, path: Any) -> dict[str, Any]:
     return _constraints_named(found) if found is not None else {}
 
 
+def _refusal_message(source: str, entry: Any) -> str:
+    """What lint says of a spec it refuses: the source, the path joined with dots, and lint's message."""
+    path = entry.get("path", []) if isinstance(entry, dict) else []
+    message = entry.get("message", "") if isinstance(entry, dict) else str(entry)
+    where = ", " + ".".join(str(part) for part in path) if path else ""
+    return f"{source}{where}: {message}"
+
+
 def _excluded_in(handle: Any, value: Any, path: list[Any], found: list[list[Any]]) -> list[list[Any]]:
     """The fields a view leaves out, as expectedExcluded lists them: every field of each object the value holds,
     the root included, and each key it holds besides, such as one of another variant, and each row of each list
@@ -929,7 +937,23 @@ def _run_test_project_set(project: FeaturevisorProject, *, key_pattern: str | No
     for test in tests:
         executed_assertions = list(test.get("assertions") or [])
         discriminators = [key for key in ("feature", "variable", "segment", "scenario", "schema") if key in test]
-        if len(discriminators) != 1:
+        refusal = (test.get("_test") or {}).get("refusal")
+        if isinstance(refusal, list) and refusal:
+            # A spec lint refuses fails every case, nothing built for it, nothing read, no getter called.
+            source = (test.get("_test") or {}).get("source", "")
+            errors = [{"type": "spec", "message": _refusal_message(source, entry),
+                       "path": entry.get("path", []) if isinstance(entry, dict) else [],
+                       "details": {"code": "invalid_test_spec"}} for entry in refusal]
+            cases = executed_assertions or [{"description": ""}]
+            executed_assertions = cases
+            owner = discriminators[0] if len(discriminators) == 1 else "test"
+            result = {
+                "type": owner, "key": test.get(owner, test.get("key", "")) if owner != "test" else test.get("key", ""),
+                "notFound": False, "passed": False, "duration": 0,
+                "assertions": [{"description": case.get("description", ""), "duration": 0, "passed": False,
+                                "errors": [dict(error) for error in errors]} for case in cases],
+            }
+        elif len(discriminators) != 1:
             executed_assertions = [{"description": "malformed test spec"}]
             result = {
                 "type": "test", "key": test.get("key", "malformed"), "notFound": False, "passed": False, "duration": 0,
